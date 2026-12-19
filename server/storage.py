@@ -64,6 +64,15 @@ class S3Store:
     def delete(self, key: str):
         self.s3.delete_object(Bucket=self.bucket, Key=self._k(key))
 
+    def presign_put(self, key: str, length: int, content_type: str, expires: int = 600) -> str:
+        """A short-lived URL the browser can PUT one file to, so uploads skip the server."""
+        return self.s3.generate_presigned_url(
+            "put_object", ExpiresIn=expires,
+            Params={"Bucket": self.bucket, "Key": self._k(key), "ContentLength": length, "ContentType": content_type})
+
+    def size(self, key: str) -> int:
+        return self.s3.head_object(Bucket=self.bucket, Key=self._k(key))["ContentLength"]
+
     def copy(self, src: str, dst: str):
         # Server-side copy: the bytes never leave the bucket.
         self.s3.copy_object(Bucket=self.bucket, Key=self._k(dst), CopySource={"Bucket": self.bucket, "Key": self._k(src)})

@@ -129,10 +129,23 @@ $("redact").addEventListener("click", async () => {
 $("save").addEventListener("click", async () => {
   $("err").textContent = ""; $("save").disabled = true;
   try {
-    const res = await fetch("/api/draft", { method: "POST",
-      headers: { "Content-Type": "application/json", "X-CSRF": root.dataset.csrf },
-      body: JSON.stringify({ title: $("title").value, notes: $("notes").value, outcome: $("outcome").value,
-        kind: $("kind").value, content: $("out").value }) });
+    const headers = { "Content-Type": "application/json", "X-CSRF": root.dataset.csrf };
+    const meta = { title: $("title").value, notes: $("notes").value, outcome: $("outcome").value, kind: $("kind").value };
+    const file = new Blob([$("out").value], { type: "application/x-ndjson" });
+    // With a bucket, the file goes straight to it and only the metadata comes here.
+    const up = await fetch("/api/upload", { method: "POST", headers, body: JSON.stringify({ bytes: file.size }) });
+    if (up.ok) {
+      const u = await up.json();
+      status("Uploading…");
+      const put = await fetch(u.url, { method: "PUT", headers: u.headers, body: file });
+      if (!put.ok) throw new Error("the upload to storage failed (" + put.status + "), try again");
+      meta.key = u.key;
+    } else if (up.status === 404) {
+      meta.content = $("out").value;
+    } else {
+      throw new Error((await up.json()).error || up.statusText);
+    }
+    const res = await fetch("/api/draft", { method: "POST", headers, body: JSON.stringify(meta) });
     const d = await res.json();
     if (!res.ok) throw new Error(d.error || res.statusText);
     location.href = d.review_url;

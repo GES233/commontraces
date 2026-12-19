@@ -21,6 +21,7 @@ import os
 import re
 import secrets as _secrets
 import sys
+import urllib.error
 import urllib.request
 
 __version__ = "0.1.0"
@@ -735,10 +736,23 @@ def main(argv=None):
             sys.exit("Set CPL_TOKEN to the token on your profile page, or pass --token.")
         with open(a.file, encoding="utf-8") as f:
             content = f.read()
-        body = json.dumps({"title": a.title, "notes": a.notes, "outcome": a.outcome, "content": content,
-                           "kind": "trace"}).encode()
-        req = urllib.request.Request(a.site.rstrip("/") + "/api/draft", data=body, method="POST",
-                                     headers={"Content-Type": "application/json", "Authorization": f"Bearer {a.token}"})
+        site = a.site.rstrip("/")
+        auth = {"Content-Type": "application/json", "Authorization": f"Bearer {a.token}"}
+        meta = {"title": a.title, "notes": a.notes, "outcome": a.outcome, "kind": "trace"}
+        data = content.encode("utf-8")
+        try:  # with a bucket, the file goes straight to it and only the metadata goes to the site
+            req = urllib.request.Request(site + "/api/upload", data=json.dumps({"bytes": len(data)}).encode(),
+                                         method="POST", headers=auth)
+            with urllib.request.urlopen(req) as r:
+                up = json.loads(r.read())
+            put = urllib.request.Request(up["url"], data=data, method="PUT", headers=up["headers"])
+            urllib.request.urlopen(put).close()
+            meta["key"] = up["key"]
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+            meta["content"] = content
+        req = urllib.request.Request(site + "/api/draft", data=json.dumps(meta).encode(), method="POST", headers=auth)
         with urllib.request.urlopen(req) as r:
             res = json.loads(r.read())
         print("Saved as a private draft. Read it and publish it here:", a.site.rstrip("/") + res["review_url"])

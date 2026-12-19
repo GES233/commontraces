@@ -100,6 +100,16 @@ def test_public_bucket(monkeypatch):
     assert r.status_code == 302 and r.headers["location"] == f"https://files.example.org/{key}"
     r = anon.get("/dump.jsonl", follow_redirects=False)
     assert r.headers["location"] == "https://files.example.org/exports/all.jsonl.gz"
+    # an admin hiding it moves the file off its public address
+    with A.db() as c:
+        c.execute("update users set is_admin=1 where name='dana'")
+    d.post(f"/item/{iid}/flag", data={"csrf": cd})
+    with A.db() as c:
+        hidden = c.execute("select blob_key, dead from items where id=?", (iid,)).fetchone()
+    assert hidden["dead"] and hidden["blob_key"].startswith("hidden/")
+    with pytest.raises(FileNotFoundError):
+        A.store.get(key)
+    assert 'data-src="/item/%d.jsonl"' % iid in d.get(f"/item/{iid}").text
 
 
 def test_turnstile(monkeypatch):
@@ -119,3 +129,32 @@ def test_turnstile(monkeypatch):
     assert "bot+check" in r.headers["location"]
     r = c.post("/signup", data={"name": "person1", "pw": "password123", "cf-turnstile-response": "good"}, follow_redirects=False)
     assert r.headers["location"] == "/"
+
+
+def test_direct_upload(monkeypatch):
+    import pytest, boto3, storage
+    moto = pytest.importorskip("moto")
+    os.environ.update(AWS_ACCESS_KEY_ID="x", AWS_SECRET_ACCESS_KEY="x", AWS_DEFAULT_REGION="us-east-1")
+    with moto.mock_aws():
+        boto3.client("s3").create_bucket(Bucket="cp-up")
+        s3 = storage.S3Store("cp-up")
+        monkeypatch.setattr(A, "store", s3)
+        e, ce = client("erin")
+        h = {"X-CSRF": ce}
+        body = trace("direct upload")
+        up = e.post("/api/upload", json={"bytes": len(body.encode())}, headers=h).json()
+        assert up["key"].startswith("incoming/") and "Signature" in up["url"] and "incoming" in up["url"]
+        assert e.post("/api/upload", json={"bytes": 50_000_000}, headers=h).status_code == 413
+        s3.put(up["key"], body.encode())  # stands in for the browser's PUT to the bucket
+        f, cf = client("frank")
+        assert f.post("/api/draft", json={"title": "not mine", "key": up["key"]}, headers={"X-CSRF": cf}).status_code == 400
+        r = e.post("/api/draft", json={"title": "direct upload", "key": up["key"]}, headers=h)
+        assert r.status_code == 200, r.text
+        keys = [o["Key"] for o in boto3.client("s3").list_objects_v2(Bucket="cp-up").get("Contents", [])]
+        assert not any(k.startswith("incoming/") for k in keys) and any(k.startswith("drafts/") for k in keys)
+        assert e.post("/api/draft", json={"title": "again", "key": up["key"]}, headers=h).status_code == 400
+
+
+def test_upload_needs_bucket():
+    g, cg = client("gwen")
+    assert g.post("/api/upload", json={"bytes": 10}, headers={"X-CSRF": cg}).status_code == 404

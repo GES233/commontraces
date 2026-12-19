@@ -1,12 +1,12 @@
 """Write every published trace, with its feedback, to one gzipped JSONL file in
-the store (exports/all.jsonl.gz and exports/YYYY-MM-DD.jsonl.gz). Run daily from cron.
+the store (exports/all.jsonl.gz). Run daily from cron. It overwrites the last
+one, so traces that were deleted or hidden drop out of the next export.
 
   python export.py
 """
 import gzip
 import io
 import json
-import time
 
 import app
 
@@ -19,8 +19,7 @@ def main():
             gz.write(line.encode())
             n += 1
     data = buf.getvalue()
-    for key in ("exports/all.jsonl.gz", time.strftime("exports/%Y-%m-%d.jsonl.gz", time.gmtime())):
-        app.store.put(key, data, "application/gzip")
+    app.store.put(app.EXPORT_KEY, data, "application/gzip")
     print(f"exported {n} items, {len(data) / 1e6:.1f} MB")
 
 

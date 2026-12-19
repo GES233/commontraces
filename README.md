@@ -62,7 +62,8 @@ That uses SQLite and a local folder. For production:
 
 - **Database:** set `DATABASE_URL` to Postgres (Supabase works). It holds accounts, metadata and the search index.
 - **Files:** set `CP_BUCKET` to an S3-compatible bucket for trace files. We use Cloudflare R2, which doesn't charge for downloads.
-- **Downloads straight from the bucket:** give the bucket a public domain, set `CP_PUBLIC_URL` to it, and allow `GET` from your site in the bucket's CORS settings. Trace pages, downloads and `/dump.jsonl` then read from the bucket, so the server only sends small HTML pages. Drafts stay on random, unlisted keys until they're published.
+- **Uploads straight to the bucket:** with `CP_BUCKET` set, the site and `cpl` get a short-lived signed URL and send the file to the bucket themselves. The server reads it back once to check it for secrets and convert it, then saves the compressed result. In the bucket's CORS settings, allow `PUT` with a `Content-Type` header from your site, and add a rule that deletes `incoming/` after a day.
+- **Downloads straight from the bucket:** give the bucket a public domain, set `CP_PUBLIC_URL` to it, and allow `GET` from your site in CORS too. Trace pages, downloads and `/dump.jsonl` then read from the bucket, so the server only sends small HTML pages. Drafts stay on random, unlisted keys until they're published.
 - **Full export:** run `python export.py` daily. It writes `exports/all.jsonl.gz`, which `/dump.jsonl` points to.
 - **Bot check (optional):** set `CP_TURNSTILE_SITEKEY` and `CP_TURNSTILE_SECRET` to add Cloudflare Turnstile to sign-up.
 

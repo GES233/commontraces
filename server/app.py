@@ -153,7 +153,7 @@ def public_url(key: str) -> str:
 
 def trace_src(it) -> str:
     """Where the browser reads a trace from: the bucket if it's public and published, else this server."""
-    if PUBLIC_URL and it["published"] is not None:
+    if PUBLIC_URL and it["published"] is not None and not it["dead"]:
         return public_url(it["blob_key"])
     return f"/item/{it['id']}.jsonl"
 
@@ -224,7 +224,7 @@ def item(request: Request, iid: int):
 def raw(request: Request, iid: int):
     with db() as c:
         it, _, _ = load_item(c, iid, request)
-        if PUBLIC_URL and it["published"] is not None:
+        if PUBLIC_URL and it["published"] is not None and not it["dead"]:
             return RedirectResponse(public_url(it["blob_key"]), 302)
         return PlainTextResponse(content_of(it), media_type="application/x-ndjson",
                                  headers={"Content-Disposition": f'attachment; filename="{SITE_NAME}-{iid}.jsonl"'})
@@ -414,6 +414,53 @@ def daily_cap(u) -> int:
     return 3 if time.time() - u["created"] < NEW_ACCOUNT else 30
 
 
+UPLOAD_TYPE = "application/x-ndjson"
+
+
+@app.post("/api/upload")
+async def api_upload(request: Request):
+    """Step one of a direct upload: hand out a short-lived URL for the bucket.
+
+    The browser (or cpl) PUTs the cleaned file straight to the bucket, then calls
+    /api/draft with the key. The file never passes through this server on the way in.
+    Without a bucket, this returns 404 and clients send the file to /api/draft instead.
+    """
+    if not hasattr(store, "presign_put"):
+        raise HTTPException(404, "direct uploads need a bucket")
+    with db() as c:
+        u = require_user(request, c)
+    try:
+        n = int((await request.json()).get("bytes") or 0)
+    except (ValueError, TypeError, json.JSONDecodeError):
+        raise HTTPException(400, "send JSON with the file's size in bytes")
+    if not 0 < n <= MAX_BYTES:
+        raise HTTPException(413, "traces are capped at 10 MB")
+    if limited(f"upload:{u['id']}", 60, 3600):
+        raise HTTPException(429, "slow down a little: 60 uploads an hour")
+    key = f"incoming/{u['id']}/{secrets.token_urlsafe(18)}.jsonl"
+    return {"key": key, "url": store.presign_put(key, n, UPLOAD_TYPE), "headers": {"Content-Type": UPLOAD_TYPE}}
+
+
+def take_upload(u, key: str) -> str:
+    """Read a file the client put in the bucket, then remove it. Reading from R2 is free."""
+    if not re.fullmatch(rf"incoming/{u['id']}/[A-Za-z0-9_\-]+\.jsonl", key or ""):
+        raise HTTPException(400, "that upload isn't yours")
+    try:
+        if store.size(key) > MAX_BYTES:
+            raise HTTPException(413, "traces are capped at 10 MB")
+        data = store.get(key)
+    except HTTPException:
+        store.delete(key)
+        raise
+    except Exception:
+        raise HTTPException(400, "couldn't find that upload; try again")
+    store.delete(key)
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise HTTPException(400, "the file isn't UTF-8 text")
+
+
 @app.post("/api/draft")
 async def api_draft(request: Request):
     body = await request.body()
@@ -427,11 +474,11 @@ async def api_draft(request: Request):
         except json.JSONDecodeError:
             raise HTTPException(400, "send JSON")
         title = (d.get("title") or "").strip()[:120]
-        content = d.get("content") or ""
-        kind = "artifact" if d.get("kind") == "artifact" else "trace"
-        outcome = d.get("outcome") if d.get("outcome") in ("worked", "partly", "failed", "unsure") else "unsure"
         if len(title) < 4:
             raise HTTPException(400, "give it a title")
+        content = take_upload(u, d["key"]) if d.get("key") else (d.get("content") or "")
+        kind = "artifact" if d.get("kind") == "artifact" else "trace"
+        outcome = d.get("outcome") if d.get("outcome") in ("worked", "partly", "failed", "unsure") else "unsure"
         leftover = cpl.scan_secrets(content)
         if leftover:
             lines = sorted({h["line"] for h in leftover})[:10]
@@ -533,6 +580,13 @@ def flag(request: Request, iid: int, csrf: str = Form("")):
             c.execute("update items set dead=1 where id=?", (iid,))
         else:
             c.execute("update items set dead=1 where id=? and flags>=?", (iid, FLAGS_TO_HIDE))
+        it = c.execute("select dead, blob_key from items where id=?", (iid,)).fetchone()
+        if it and it["dead"] and it["blob_key"].startswith("traces/"):
+            # Move a hidden trace off its public address in the bucket.
+            key = f"hidden/{secrets.token_urlsafe(24)}.jsonl.gz"
+            store.copy(it["blob_key"], key)
+            store.delete(it["blob_key"])
+            c.execute("update items set blob_key=? where id=?", (key, iid))
         return RedirectResponse("/", 303)
 
 
