@@ -67,7 +67,7 @@ That uses SQLite and a local folder. For production:
 - **Full export:** run `python export.py` daily. It writes `exports/all.jsonl.gz`, which `/dump.jsonl` points to.
 - **Bot check (optional):** set `CP_TURNSTILE_SITEKEY` and `CP_TURNSTILE_SECRET` to add Cloudflare Turnstile to sign-up.
 
-See [`server/.env.example`](server/.env.example) for every setting.
+See [`server/.env.example`](server/.env.example) for every setting, and [DEPLOY.md](DEPLOY.md) for a full Railway, Supabase and R2 setup.
 
 ## Layout
 

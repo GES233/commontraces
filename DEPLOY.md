@@ -1,0 +1,72 @@
+# Deploying
+
+One way to run commonplace in public: the app on [Railway](https://railway.com), the database on [Supabase](https://supabase.com), trace files on [Cloudflare R2](https://developers.cloudflare.com/r2/), and Cloudflare in front. Uploads and downloads go straight between browsers and R2, so the app server only sends HTML.
+
+You need a domain on Cloudflare. Below, `example.org` is the site and `files.example.org` is the bucket.
+
+## 1. Supabase (database)
+
+1. Create a project. The free plan pauses after a week without use, so a public site wants Pro.
+2. Open **Connect** and copy the **Session pooler** connection string (port 5432). Supabase's direct connection uses IPv6 by default, and the pooler also works over IPv4, which is what most hosts use.
+3. Put your database password into the string. This is `DATABASE_URL`.
+
+The app creates its tables on start. Row level security is on for every table with no policies, so Supabase's public API keys can't read anything; only the app's own connection can.
+
+## 2. R2 (trace files)
+
+1. Create a bucket, e.g. `commonplace`.
+2. **Settings → Custom Domains:** connect `files.example.org`. This is `CP_PUBLIC_URL`. (Don't use the `r2.dev` address in production; it's rate limited.)
+3. **Settings → CORS policy:**
+
+   ```json
+   [
+     {
+       "AllowedOrigins": ["https://example.org"],
+       "AllowedMethods": ["GET", "PUT"],
+       "AllowedHeaders": ["Content-Type"],
+       "MaxAgeSeconds": 3600
+     }
+   ]
+   ```
+
+4. **Settings → Object lifecycle rules:** add a rule for prefix `incoming/` that deletes objects after 1 day. These are uploads that were never saved as drafts.
+5. **R2 → Manage API tokens:** create a token with **Object Read & Write** on this bucket only. Note the access key ID, the secret, and the S3 endpoint (`https://<account id>.r2.cloudflarestorage.com`).
+
+## 3. Turnstile (optional bot check on sign-up)
+
+In Cloudflare, **Turnstile → Add widget** for `example.org`. Note the site key and secret key.
+
+## 4. Railway (app)
+
+1. **New project → Deploy from GitHub repo** and pick this repo.
+2. In the service's **Variables**, set:
+
+   | Variable | Value |
+   |---|---|
+   | `RAILWAY_DOCKERFILE_PATH` | `server/Dockerfile` |
+   | `CP_SECRET` | output of `openssl rand -hex 32` |
+   | `CP_SECURE` | `1` |
+   | `DATABASE_URL` | from step 1 |
+   | `CP_BUCKET` | `commonplace` |
+   | `CP_S3_ENDPOINT` | `https://<account id>.r2.cloudflarestorage.com` |
+   | `CP_S3_REGION` | `auto` |
+   | `AWS_ACCESS_KEY_ID` | from step 2 |
+   | `AWS_SECRET_ACCESS_KEY` | from step 2 |
+   | `CP_PUBLIC_URL` | `https://files.example.org` |
+   | `CP_NAME` | the site's name |
+   | `CP_SOURCE_URL` | this repo's URL |
+   | `CP_TURNSTILE_SITEKEY`, `CP_TURNSTILE_SECRET` | from step 3, optional |
+
+3. **Settings → Networking → Custom domain:** add `example.org`. Railway shows a CNAME target; add it in Cloudflare DNS with the proxy on (orange cloud).
+4. Deploy. **Sign up straight away: the first account becomes the admin.**
+
+## 5. Nightly export
+
+`/dump.jsonl` points at `exports/all.jsonl.gz` in the bucket, which `export.py` writes. In the same Railway project, add a second service from the same repo with the same variables, `RAILWAY_DOCKERFILE_PATH=server/Dockerfile`, start command `python export.py`, and cron schedule `0 6 * * *`.
+
+## Costs, roughly
+
+- Supabase Pro: $25 a month.
+- R2: free up to 10 GB, then a little under 2 cents per GB a month. No charge for downloads.
+- Railway: Hobby is $5 a month including $5 of usage; a small service fits in about that.
+- Cloudflare proxy and Turnstile: free.
