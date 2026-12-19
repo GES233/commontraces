@@ -31,7 +31,7 @@
 <p>That's on you. Some model providers limit what their outputs can be used for, so read their terms. And don't share work sessions your employer hasn't okayed. Each trace records which agent and model made it, so people can filter by source.</p>
 
 <h2>Which agents work?</h2>
-<p>Claude Code, Codex, Gemini CLI, Qwen Code, GitHub Copilot CLI, Cline, Roo Code, Kilo, Continue and Pi. Upload the session file as it is. Run <code>python3 <a href="/commontraces.py">commontraces.py</a> list</code> to find the ones on your machine. Everything is stored in <a href="https://huggingface.co/docs/hub/en/session-traces-format">Hugging Face's trace format</a>, so downloads open in their trace viewer.</p>
+<p>Claude Code, Codex, Gemini CLI, Qwen Code, GitHub Copilot CLI, Cline, Roo Code, Kilo, Continue and Pi: upload the session file as it is. Cursor, OpenCode and Goose keep every session in one database, so use the cli for those; it pulls out one session at a time. Run <code>python3 <a href="/commontraces.py">commontraces.py</a> list</code> to find the ones on your machine. Everything is stored in <a href="https://huggingface.co/docs/hub/en/session-traces-format">Hugging Face's trace format</a>, so downloads open in their trace viewer.</p>
 <p>We drop the instructions agents quietly add to your messages, like CLAUDE.md and AGENTS.md, and metadata like your working directory and git branch.</p>
 
 <h2>Do you review uploads?</h2>

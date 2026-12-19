@@ -35,8 +35,12 @@ The server re-checks every upload for secrets and refuses any that still match, 
 | Cline, Roo Code, Kilo | your editor's `globalStorage/*/tasks` |
 | Continue | `~/.continue/sessions` |
 | Pi, Factory Droid | `~/.pi/agent/sessions`, `~/.factory/sessions` |
+| Cursor (editor) | `Cursor/User/globalStorage/state.vscdb` in your app data folder |
+| Cursor CLI | `~/.cursor/chats` |
+| OpenCode | `~/.local/share/opencode/opencode.db` |
+| Goose | `~/.local/share/goose/sessions/sessions.db` |
 
-OpenAI-style message lists and Hugging Face trace files work too. Cursor, OpenCode and Goose keep sessions in SQLite and aren't supported yet.
+OpenAI-style message lists and Hugging Face trace files work too. Cursor, OpenCode and Goose keep many sessions in one SQLite database, so use the cli for them: `commontraces list` shows each session, and `prep` reads the database without changing it.
 
 ## How good is the scrubbing?
 

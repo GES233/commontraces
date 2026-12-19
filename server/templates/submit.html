@@ -3,7 +3,7 @@
 {% block main %}
 <div id="submit" data-csrf="{{ csrf }}">
 <p>Pick a session file or paste one in. We clean it on your computer first. Nothing is sent until you save a draft, and the draft stays private until you publish it.</p>
-<p class="dim">Claude Code keeps sessions in <code>~/.claude/projects</code>, Codex in <code>~/.codex/sessions</code>, Gemini CLI in <code>~/.gemini/tmp/*/chats</code>, Cline and Roo in VS Code's <code>globalStorage/*/tasks</code>. Or run <code>python3 <a href="/commontraces.py">commontraces.py</a> list</code> to find them.</p>
+<p class="dim">Claude Code keeps sessions in <code>~/.claude/projects</code>, Codex in <code>~/.codex/sessions</code>, Gemini CLI in <code>~/.gemini/tmp/*/chats</code>, Cline and Roo in VS Code's <code>globalStorage/*/tasks</code>. Cursor, OpenCode and Goose keep sessions in a database, so use the cli for those. To find sessions of any kind, run <code>python3 <a href="/commontraces.py">commontraces.py</a> list</code>.</p>
 
 <p><input type="file" id="file" accept=".jsonl,.json,.txt,.md,.log,.diff,.patch"></p>
 <p><textarea id="paste" rows="4" placeholder="or paste here"></textarea></p>

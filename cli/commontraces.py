@@ -18,8 +18,10 @@ import hashlib
 import json
 import math
 import os
+import pathlib
 import re
 import secrets as _secrets
+import sqlite3
 import sys
 import urllib.error
 import urllib.request
@@ -81,7 +83,7 @@ RULES = [
     {"id": "ssn", "kind": "pii", "label": "ID_NUMBER",
      "pattern": r"(?<![\w\-])\d{3}-\d{2}-\d{4}(?![\w\-])"},
     {"id": "card", "kind": "pii", "label": "CARD", "check": "luhn",
-     "pattern": r"(?<![\w\-])(?:\d[ \-]?){12,18}\d(?![\w\-])"},
+     "pattern": r"(?<![\w\-.])(?:\d[ \-]?){12,18}\d(?![\w\-]|\.\d)"},
     {"id": "ipv4", "kind": "pii", "label": "IP", "check": "public_ip",
      "pattern": r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])"},
     {"id": "home_user", "kind": "pii", "label": "USER", "group": 1, "check": "not_generic_user",
@@ -178,8 +180,12 @@ class Redactor:
             self.map[value] = f"[{label}_{self.counts[label]}]"
         return self.map[value]
 
-    def apply_rules(self, text: str) -> str:
-        spans = sorted(find(text), key=lambda s: (s[0], -(s[1] - s[0])))
+    def apply_rules(self, text: str, prefix: str = "") -> str:
+        """prefix is context the rules may read but not change: a JSON key,
+        so that {"api_key": "..."} is still seen as an assigned secret."""
+        n = len(prefix)
+        spans = sorted(((a - n, b - n, v, r) for a, b, v, r in find(prefix + text) if a >= n),
+                       key=lambda s: (s[0], -(s[1] - s[0])))
         out, pos = [], 0
         for start, end, value, rule in spans:
             if start < pos:  # overlaps an earlier, longer match
@@ -190,6 +196,18 @@ class Redactor:
             pos = end
         out.append(text[pos:])
         return "".join(out)
+
+    def apply_structured(self, text: str) -> str:
+        """Redact JSON or JSONL string by string, after decoding escapes. On the
+        raw text a key or email right after a "\\n" escape is missed or cut
+        through the escape, which breaks the JSON. Other text: apply_rules."""
+        rows = _json_rows(text)
+        if rows is None:
+            return self.apply_rules(text)
+        walk = lambda o: _map_strings(o, self.apply_rules)
+        if rows and rows[0] is _WHOLE:
+            return json.dumps(walk(rows[1]), ensure_ascii=False)
+        return "\n".join(json.dumps(walk(r), ensure_ascii=False) for r in rows) + "\n"
 
     def apply_values(self, text: str, values: list[tuple[str, str]], source: str) -> str:
         """Replace exact strings (from a model) everywhere. Skips values that
@@ -207,14 +225,62 @@ class Redactor:
         return text
 
 
+_WHOLE = object()
+
+
+def _json_rows(text: str):
+    """JSONL rows, or [_WHOLE, obj] for one JSON document, or None."""
+    rows = _lines(text)
+    if rows:
+        return rows
+    try:
+        return [_WHOLE, json.loads(text)]
+    except (TypeError, ValueError):
+        return None
+
+
+def _map_strings(o, fn):
+    if isinstance(o, str):
+        return fn(o)
+    if isinstance(o, list):
+        return [_map_strings(x, fn) for x in o]
+    if isinstance(o, dict):  # a string value is read with its key, as `key=value`
+        return {fn(k): fn(v, prefix=k + "=") if isinstance(v, str) else _map_strings(v, fn) for k, v in o.items()}
+    return o
+
+
+def _strings(o):
+    if isinstance(o, str):
+        yield o
+    elif isinstance(o, list):
+        for x in o:
+            yield from _strings(x)
+    elif isinstance(o, dict):
+        for k, v in o.items():
+            yield k
+            if isinstance(v, str):
+                yield f"{k}={v}"
+            else:
+                yield from _strings(v)
+
+
 def scan_secrets(text: str) -> list[dict]:
-    """Server-side gate: secrets that survived redaction."""
+    """Server-side gate: secrets that survived redaction. JSON is checked
+    string by string, after decoding escapes, the same way it's redacted."""
+    rows = _json_rows(text)
+    if rows is None:
+        chunks = [(1, text)]
+    elif rows and rows[0] is _WHOLE:
+        chunks = [(1, "\n".join(_strings(rows[1])))]
+    else:
+        chunks = [(i, "\n".join(_strings(r))) for i, r in enumerate(rows, 1)]
     hits = []
-    for start, _end, _v, rule in find(text, kinds=("secret",)):
-        line = text.count("\n", 0, start) + 1
-        hits.append({"rule": rule["id"], "label": rule["label"], "line": line})
-        if len(hits) >= 20:
-            break
+    for base, chunk in chunks:
+        for start, _end, _v, rule in find(chunk, kinds=("secret",)):
+            line = base if rows is not None else chunk.count("\n", 0, start) + 1
+            hits.append({"rule": rule["id"], "label": rule["label"], "line": line})
+            if len(hits) >= 20:
+                return hits
     return hits
 
 
@@ -636,6 +702,526 @@ def to_sts(harness: str, model: str | None, msgs: list[dict], name: str = "") ->
 
 
 # ---------------------------------------------------------------------------
+# Harnesses that keep sessions in SQLite: Cursor, OpenCode and Goose.
+# One database holds many sessions, so a session is named "<database>#<id>".
+# The database is opened read-only and never changed.
+# ---------------------------------------------------------------------------
+def _open_db(path: str):
+    uri = pathlib.Path(os.path.abspath(path)).as_uri()
+    try:
+        db = sqlite3.connect(uri + "?mode=ro", uri=True, timeout=5)
+        db.execute("select count(*) from sqlite_master").fetchone()
+        return db
+    except sqlite3.Error:  # no write access next to it for the -shm file: read it as a snapshot
+        return sqlite3.connect(uri + "?immutable=1", uri=True)
+
+
+def _tables(db) -> set:
+    return {r[0] for r in db.execute("select name from sqlite_master where type='table'")}
+
+
+def _j(v):
+    if v is None:
+        return None
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        v = bytes(v).decode("utf-8", "replace")
+    try:
+        return json.loads(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _ms(v) -> float:
+    """Unix seconds from a millisecond number or an ISO / SQLite timestamp."""
+    if isinstance(v, (int, float)):
+        return v / 1000 if v > 1e11 else float(v)
+    if isinstance(v, str) and v:
+        import datetime as _dt
+        try:
+            t = _dt.datetime.fromisoformat(v.replace("Z", "+00:00").replace(" ", "T", 1))
+            if t.tzinfo is None:
+                t = t.replace(tzinfo=_dt.timezone.utc)
+            return t.timestamp()
+        except ValueError:
+            return 0.0
+    return 0.0
+
+
+# OpenCode -------------------------------------------------------------------
+# 1.x keeps `session`, `message` and `part`; 2.x keeps `session_v2` and
+# `session_message` (assistant content inline, or in `session_part`).
+def opencode_sessions(path: str, include_sub: bool = False):
+    db = _open_db(path)
+    t, out, seen = _tables(db), [], set()
+    if {"session_v2", "session_message"} <= t:
+        size = dict(db.execute("select session_id, sum(length(data)) from session_message group by session_id"))
+        if "session_part" in t:
+            for sid, n in db.execute("select session_id, sum(length(data)) from session_part group by session_id"):
+                size[sid] = size.get(sid, 0) + (n or 0)
+        for sid, title, upd, parent in db.execute("select id, title, time_updated, parent_id from session_v2"):
+            seen.add(sid)
+            if (parent and not include_sub) or not size.get(sid):
+                continue
+            out.append((_ms(upd), sid, title or "", size[sid]))
+    if {"session", "message", "part"} <= t:
+        size = dict(db.execute("select session_id, sum(length(data)) from part group by session_id"))
+        for sid, title, upd, parent in db.execute("select id, title, time_updated, parent_id from session"):
+            if sid in seen or (parent and not include_sub) or not size.get(sid):
+                continue
+            out.append((_ms(upd), sid, title or "", size[sid]))
+    db.close()
+    return out
+
+
+def _oc_content(c) -> str:
+    if isinstance(c, list):
+        c = [{"type": "text", "text": f"[file: {b.get('name') or b.get('mime') or ''}]"}
+             if isinstance(b, dict) and b.get("type") == "file" else b for b in c]
+    return _text_of(c)
+
+
+def _oc_tool_output(state: dict) -> str:
+    st = state.get("status")
+    if st == "completed":
+        return _text_of(state.get("output")) if "output" in state else _oc_content(state.get("content"))
+    if st == "error":
+        err = state.get("error")
+        return "Error: " + (err.get("message", "") if isinstance(err, dict) else str(err or ""))
+    return "[" + (st or "no result") + "]"
+
+
+def from_opencode_v1(db, sid):
+    parts = {}
+    for mid, data in db.execute("select message_id, data from part where session_id=? order by message_id, id", (sid,)):
+        p = _j(data)
+        if isinstance(p, dict):
+            parts.setdefault(mid, []).append(p)
+    msgs, model = [], None
+    for mid, data in db.execute("select id, data from message where session_id=? order by time_created, id", (sid,)):
+        info = _j(data) or {}
+        ps = parts.get(mid, [])
+        if info.get("role") == "user":
+            text = []
+            for p in ps:
+                pt = p.get("type")
+                if pt == "text" and not p.get("ignored"):
+                    text.append(p.get("text", ""))
+                elif pt == "file":
+                    text.append(f"[file: {p.get('filename') or p.get('mime') or ''}]")
+                elif pt == "agent":
+                    text.append("@" + str(p.get("name", "")))
+                elif pt == "subtask":
+                    text.append(p.get("prompt", ""))
+            m = _msg("user", "\n".join(x for x in text if x))
+            if m["content"]:
+                msgs.append(m)
+            continue
+        if info.get("role") != "assistant":
+            continue
+        mod = info.get("modelID")
+        model = mod or model
+        cur = {"text": [], "think": [], "calls": [], "results": []}
+
+        def flush():
+            if cur["text"] or cur["think"] or cur["calls"]:
+                msgs.append(_msg("assistant", "\n".join(cur["text"]), reasoningContent="\n".join(cur["think"]),
+                                 toolCalls=list(cur["calls"]), model=mod))
+                msgs.extend(cur["results"])
+            for v in cur.values():
+                v.clear()
+
+        for p in ps:  # one message spans several model calls; each "step" is one
+            pt = p.get("type")
+            if pt == "step-start":
+                flush()
+            elif pt == "text" and not p.get("ignored") and p.get("text"):
+                cur["text"].append(p["text"])
+            elif pt == "reasoning" and p.get("text"):
+                cur["think"].append(p["text"])
+            elif pt == "tool":
+                st = p.get("state") or {}
+                cur["calls"].append({"id": p.get("callID"), "function": {"name": p.get("tool"), "arguments": _args(st.get("input", {}))}})
+                cur["results"].append(_msg("tool", _oc_tool_output(st), toolCallId=p.get("callID")))
+        flush()
+    return msgs, model
+
+
+def from_opencode_v2(db, sid, has_parts):
+    msgs, model = [], None
+    rows = db.execute("select id, type, data from session_message where session_id=? order by seq", (sid,)).fetchall()
+    for mid, typ, data in rows:
+        d = _j(data) or {}
+        if typ == "user":
+            text = [d.get("text") or ""] + [f"[file: {f.get('name') or f.get('mime') or ''}]"
+                                           for f in d.get("files") or [] if isinstance(f, dict)]
+            m = _msg("user", "\n".join(x for x in text if x))
+            if m["content"]:
+                msgs.append(m)
+        elif typ in ("synthetic", "skill") and d.get("text"):
+            msgs.append(_msg("user", d["text"]))
+        elif typ == "system" and d.get("text"):
+            msgs.append(_msg("system", d["text"]))
+        elif typ == "shell":
+            out = d.get("output")
+            out = out.get("output", "") if isinstance(out, dict) else (out or "")
+            msgs.append(_msg("user", f"$ {d.get('command', '')}\n{out}".strip()))
+        elif typ == "assistant":
+            mod = (d.get("model") or {}).get("id") if isinstance(d.get("model"), dict) else d.get("model")
+            model = mod or model
+            content = d.get("content")
+            if not content and has_parts:
+                content = [_j(x) for (x,) in db.execute(
+                    "select data from session_part where message_id=? order by ordinal", (mid,))]
+            text, think, calls, results = [], [], [], []
+            for c in content or []:
+                if not isinstance(c, dict):
+                    continue
+                if c.get("type") == "text" and c.get("text"):
+                    text.append(c["text"])
+                elif c.get("type") == "reasoning" and c.get("text"):
+                    think.append(c["text"])
+                elif c.get("type") == "tool":
+                    st = c.get("state") or {}
+                    calls.append({"id": c.get("id"), "function": {"name": c.get("name"), "arguments": _args(st.get("input", {}))}})
+                    results.append(_msg("tool", _oc_tool_output(st), toolCallId=c.get("id")))
+            if text or think or calls:
+                msgs.append(_msg("assistant", "\n".join(text), reasoningContent="\n".join(think), toolCalls=calls, model=mod))
+                msgs.extend(results)
+    return msgs, model
+
+
+def from_opencode(path: str, sid: str):
+    db = _open_db(path)
+    t = _tables(db)
+    try:
+        if "session_v2" in t and db.execute("select 1 from session_v2 where id=?", (sid,)).fetchone():
+            return from_opencode_v2(db, sid, "session_part" in t)
+        return from_opencode_v1(db, sid)
+    finally:
+        db.close()
+
+
+# Goose ----------------------------------------------------------------------
+def goose_sessions(path: str, include_sub: bool = False):
+    db = _open_db(path)
+    size = dict(db.execute("select session_id, sum(length(content_json)) from messages group by session_id"))
+    out = []
+    for sid, name, upd, kind in db.execute("select id, name, updated_at, session_type from sessions"):
+        if (kind in ("sub_agent", "hidden") and not include_sub) or not size.get(sid):
+            continue
+        out.append((_ms(upd), sid, name or "", size[sid]))
+    db.close()
+    return out
+
+
+def _goose_result(r) -> str:
+    if not isinstance(r, dict):
+        return _text_of(r)
+    if r.get("status") == "error":
+        return "Error: " + _text_of(r.get("error"))
+    v = r.get("value")
+    return _text_of(v.get("content") if isinstance(v, dict) else v)
+
+
+def from_goose(path: str, sid: str):
+    db = _open_db(path)
+    try:
+        row = db.execute("select model_config_json from sessions where id=?", (sid,)).fetchone()
+        model = (_j(row[0]) or {}).get("model_name") if row else None
+        rows = db.execute("select role, content_json, metadata_json from messages where session_id=? "
+                          "order by created_timestamp, id", (sid,)).fetchall()
+    finally:
+        db.close()
+    msgs = []
+    for role, cj, meta in rows:
+        if (_j(meta) or {}).get("agentVisible") is False:  # shown in the app, never sent to the model
+            continue
+        text, think, calls = [], [], []
+        for b in _j(cj) or []:
+            bt = b.get("type") if isinstance(b, dict) else None
+            if bt == "text":
+                text.append(b.get("text", ""))
+            elif bt == "thinking":
+                think.append(b.get("thinking", ""))
+            elif bt == "redactedThinking":
+                think.append("[redacted thinking]")
+            elif bt == "image":
+                text.append("[image]")
+            elif bt == "document":
+                text.append(f"[document: {b.get('name') or b.get('mimeType', '')}]")
+            elif bt == "toolRequest":
+                tc = b.get("toolCall") or {}
+                v = tc.get("value") if tc.get("status") == "success" else {}
+                calls.append({"id": b.get("id"), "function": {"name": (v or {}).get("name"),
+                                                              "arguments": _args((v or {}).get("arguments", {}))}})
+            elif bt == "toolResponse":
+                msgs.append(_msg("tool", _goose_result(b.get("toolResult")), toolCallId=b.get("id")))
+        if role == "assistant":
+            if text or think or calls:
+                msgs.append(_msg("assistant", "\n".join(x for x in text if x), reasoningContent="\n".join(think),
+                                 toolCalls=calls, model=model))
+        else:
+            m = _msg("user", "\n".join(x for x in text if x))
+            if m["content"]:
+                msgs.append(m)
+    return msgs, model
+
+
+# Cursor (the editor) ----------------------------------------------------------
+# Global state.vscdb, table cursorDiskKV: "composerData:<chat>" lists the
+# chat's bubbles, and each bubble is "bubbleId:<chat>:<bubble>" (type 1 user,
+# type 2 assistant). Old chats keep the bubbles inline under "conversation".
+def cursor_sessions(path: str, include_sub: bool = False):
+    db = _open_db(path)
+    out = []
+    if "cursorDiskKV" in _tables(db):
+        for key, val in db.execute("select key, value from cursorDiskKV where key >= 'composerData:' and key < 'composerData;'"):
+            d = _j(val)
+            if not isinstance(d, dict):
+                continue
+            n = len(d.get("fullConversationHeadersOnly") or d.get("conversation") or [])
+            if n < 2:
+                continue
+            out.append((_ms(d.get("lastUpdatedAt") or d.get("createdAt")), key.split(":", 1)[1],
+                        d.get("name") or "", n * 2048))  # bubbles aren't read here, so size is a guess
+    db.close()
+    return out
+
+
+def from_cursor(path: str, cid: str):
+    db = _open_db(path)
+    try:
+        row = db.execute("select value from cursorDiskKV where key=?", ("composerData:" + cid,)).fetchone()
+        d = (_j(row[0]) if row else None) or {}
+        heads = d.get("fullConversationHeadersOnly")
+        if heads:
+            bubbles = []
+            for h in heads:
+                r = db.execute("select value from cursorDiskKV where key=?", (f"bubbleId:{cid}:{h.get('bubbleId')}",)).fetchone()
+                if r and isinstance(_j(r[0]), dict):
+                    bubbles.append(_j(r[0]))
+        else:
+            bubbles = [b for b in d.get("conversation") or [] if isinstance(b, dict)]
+    finally:
+        db.close()
+    model = (d.get("modelConfig") or {}).get("modelName")
+    msgs = []
+    for b in bubbles:
+        if b.get("type") == 1:
+            m = _msg("user", b.get("text") or "")
+            if m["content"]:
+                msgs.append(m)
+            continue
+        if b.get("type") != 2:
+            continue
+        mod = (b.get("modelInfo") or {}).get("modelName") or None
+        model = mod or model
+        th = b.get("thinking")
+        think = (th.get("text") if isinstance(th, dict) else th) or ""
+        text = b.get("text") or ""
+        tf = b.get("toolFormerData") if isinstance(b.get("toolFormerData"), dict) else {}
+        call = None
+        if tf.get("name"):
+            cid_ = tf.get("toolCallId") or b.get("bubbleId")
+            call = {"id": cid_, "function": {"name": tf["name"], "arguments": _args(tf.get("rawArgs") or tf.get("params") or {})}}
+        if not (text or think or call):
+            continue
+        prev = msgs[-1] if msgs else None
+        if prev and prev["role"] == "assistant" and not prev.get("toolCalls"):
+            if text:  # Cursor stores text, thinking and each tool call as separate bubbles
+                prev["content"] = "\n".join(x for x in [prev["content"], text] if x)
+            if think:
+                prev["reasoningContent"] = "\n".join(x for x in [prev.get("reasoningContent", ""), think] if x)
+            if call:
+                prev["toolCalls"] = [call]
+        else:
+            msgs.append(_msg("assistant", text, reasoningContent=think, toolCalls=[call] if call else [], model=mod))
+        if call:
+            res = tf.get("result")
+            val = _j(res) if isinstance(res, str) and res[:1] in "{[" else res
+            if isinstance(val, dict) and isinstance(val.get("contents"), str):
+                val = val["contents"]
+            out = (_text_of(val) or (res if isinstance(res, str) else _args(res))) if res else ""
+            msgs.append(_msg("tool", out or f"[{tf.get('status') or 'no result'}]", toolCallId=call["id"]))
+    return msgs, model
+
+
+# Cursor CLI (cursor-agent) ----------------------------------------------------
+# ~/.cursor/chats/<hash>/<chat>/store.db: `meta` row "0" is hex-encoded JSON,
+# `blobs` holds JSON messages plus protobuf "root" blobs listing them in order.
+def _proto_fields(buf: bytes):
+    out, pos = [], 0
+
+    def varint(p):
+        r, s = 0, 0
+        while p < len(buf):
+            b = buf[p]
+            p += 1
+            r |= (b & 0x7F) << s
+            if b < 0x80:
+                return r, p
+            s += 7
+            if s > 63:
+                return None
+        return None
+
+    while pos < len(buf):
+        k = varint(pos)
+        if not k:
+            return None
+        key, pos = k
+        field, wire = key >> 3, key & 7
+        if wire == 0:
+            v = varint(pos)
+            if not v:
+                return None
+            out.append((field, v[0]))
+            pos = v[1]
+        elif wire == 2:
+            n = varint(pos)
+            if not n or n[1] + n[0] > len(buf):
+                return None
+            out.append((field, buf[n[1]:n[1] + n[0]]))
+            pos = n[1] + n[0]
+        elif wire == 1:
+            pos += 8
+        elif wire == 5:
+            pos += 4
+        else:
+            return None
+    return out if pos == len(buf) else None
+
+
+def _cursor_cli_meta(db) -> dict:
+    row = db.execute("select value from meta where key='0'").fetchone()
+    try:
+        v = row[0]
+        return json.loads(bytes.fromhex(v if isinstance(v, str) else bytes(v).decode()).decode("utf-8")) if row else {}
+    except (ValueError, TypeError):
+        return {}
+
+
+def cursor_cli_sessions(path: str, include_sub: bool = False):
+    try:
+        db = _open_db(path)
+        meta = _cursor_cli_meta(db)
+        db.close()
+    except sqlite3.Error:
+        return []
+    return [(os.path.getmtime(path), "", meta.get("name") or "", os.path.getsize(path))]
+
+
+_USER_QUERY = re.compile(r"<user_query>\s*([\s\S]*?)\s*</user_query>")
+
+
+def from_cursor_cli(path: str, sid: str = ""):
+    db = _open_db(path)
+    try:
+        model = _cursor_cli_meta(db).get("lastUsedModel")
+        rows = db.execute("select id, data from blobs order by rowid").fetchall()
+    finally:
+        db.close()
+    blobs, roots = {}, []
+    for bid, data in rows:
+        data = bytes(data) if not isinstance(data, str) else data.encode()
+        if data[:1] == b"{":
+            blobs[bid] = data
+        else:
+            roots.append(data)
+    order, seen = [], set()
+    for data in roots:  # every root still stored, oldest first: the newest alone drops summarized turns
+        f = _proto_fields(data)
+        if not f or not any(k == 26 and isinstance(v, int) for k, v in f):
+            continue
+        ids = [v.hex() for k, v in f if k == 1 and isinstance(v, bytes) and len(v) == 32]
+        if not ids or not all(i in blobs for i in ids):
+            continue
+        for i in ids:
+            if i not in seen:
+                seen.add(i)
+                order.append(i)
+    msgs = []
+    for i in order:
+        m = _j(blobs[i])
+        if not isinstance(m, dict) or ((m.get("providerOptions") or {}).get("cursor") or {}).get("isSummary"):
+            continue
+        role, content = m.get("role"), m.get("content")
+        blocks = content if isinstance(content, list) else [{"type": "text", "text": content or ""}]
+        if role == "user":
+            text = _text_of([b for b in blocks if isinstance(b, dict) and b.get("type") == "text"])
+            q = _USER_QUERY.findall(text)  # the typed request; the rest is machine details
+            m2 = _msg("user", "\n".join(q) if q else text)
+            if m2["content"]:
+                msgs.append(m2)
+        elif role == "assistant":
+            text, think, calls = [], [], []
+            for b in blocks:
+                bt = b.get("type") if isinstance(b, dict) else None
+                if bt == "text" and b.get("text"):
+                    text.append(b["text"])
+                elif bt in ("reasoning", "redacted-reasoning"):
+                    think.append(b.get("text") or "[redacted thinking]")
+                elif bt == "tool-call":
+                    calls.append({"id": b.get("toolCallId"), "function": {"name": b.get("toolName"),
+                                                                       "arguments": _args(b.get("args", b.get("input", {})))}})
+            if text or think or calls:
+                msgs.append(_msg("assistant", "\n".join(text), reasoningContent="\n".join(think), toolCalls=calls))
+        elif role == "tool":
+            for b in blocks:
+                if isinstance(b, dict) and b.get("type") == "tool-result":
+                    out = b.get("result", b.get("output"))
+                    if isinstance(out, dict) and "value" in out:
+                        out = out["value"]
+                    msgs.append(_msg("tool", out if isinstance(out, str) else _text_of(out) or _args(out),
+                                     toolCallId=b.get("toolCallId")))
+    return msgs, model
+
+
+SQLITE = {  # harness: (sessions in a database, converter)
+    "cursor": (cursor_sessions, from_cursor),
+    "cursor-cli": (cursor_cli_sessions, from_cursor_cli),
+    "opencode": (opencode_sessions, from_opencode),
+    "goose": (goose_sessions, from_goose),
+}
+
+
+def sqlite_harness(path: str):
+    """Which SQLite-backed harness wrote this database, or None."""
+    try:
+        db = _open_db(path)
+        t = _tables(db)
+        db.close()
+    except sqlite3.Error:
+        return None
+    if "cursorDiskKV" in t:
+        return "cursor"
+    if {"meta", "blobs"} <= t:
+        return "cursor-cli"
+    if "session_v2" in t or {"session", "message", "part"} <= t:
+        return "opencode"
+    if {"sessions", "messages"} <= t:
+        return "goose"
+    return None
+
+
+def from_sqlite(ref: str):
+    """(harness, model, messages, title) for "<database>#<session id>", or a
+    database that holds a single session."""
+    path, _, sid = ref.partition("#")
+    harness = sqlite_harness(path)
+    if not harness:
+        raise ValueError(f"{path} isn't a Cursor, OpenCode or Goose database")
+    lister, conv = SQLITE[harness]
+    found = {s: title for _, s, title, _ in lister(path, True)}
+    if not sid:
+        if len(found) != 1:
+            raise ValueError(f"{path} holds {len(found)} sessions; run `commontraces list` and pick one by number")
+        sid = next(iter(found))
+    msgs, model = conv(path, sid)
+    return harness, model, msgs, found.get(sid, "")
+
+
+# ---------------------------------------------------------------------------
 # Discovery: where harnesses keep sessions on disk.
 # ---------------------------------------------------------------------------
 HOME = os.path.expanduser("~")
@@ -658,8 +1244,32 @@ SOURCES = {
 }
 
 
+_XDG_DATA = os.environ.get("XDG_DATA_HOME") or f"{HOME}/.local/share"
+_APPDATA = os.environ.get("APPDATA", "/nonexistent")
+SQLITE_SOURCES = {
+    "cursor": [f"{base}/Cursor/User/globalStorage/state.vscdb" for base in
+               (os.environ.get("XDG_CONFIG_HOME") or f"{HOME}/.config", f"{HOME}/Library/Application Support", _APPDATA)],
+    "cursor-cli": [f"{HOME}/.cursor/chats/*/*/store.db"],
+    "opencode": [(os.environ.get("OPENCODE_DATA_DIR") or f"{_XDG_DATA}/opencode") + "/opencode*.db"],
+    "goose": [f"{os.environ['GOOSE_PATH_ROOT']}/data/sessions/sessions.db"] if os.environ.get("GOOSE_PATH_ROOT") else [
+        f"{_XDG_DATA}/goose/sessions/sessions.db",
+        f"{HOME}/Library/Application Support/Block/goose/sessions/sessions.db",
+        f"{_APPDATA}/Block/goose/data/sessions/sessions.db",
+        f"{_APPDATA}/Block/goose/sessions/sessions.db"],
+}
+
+
 def discover(include_subagents: bool = False):
     found = []
+    for harness, pats in SQLITE_SOURCES.items():
+        lister = SQLITE[harness][0]
+        for pat in pats:
+            for db in glob.glob(pat):
+                try:
+                    for mtime, sid, _title, size in lister(db, include_subagents):
+                        found.append((mtime, harness, f"{db}#{sid}" if sid else db, size))
+                except sqlite3.Error:
+                    continue  # locked mid-write, or a schema we don't know
     for harness, pats in SOURCES.items():
         for pat in pats:
             for p in glob.glob(pat, recursive=True):
@@ -674,13 +1284,26 @@ def discover(include_subagents: bool = False):
     return [(h, p, s) for _, h, p, s in sorted(found, reverse=True)]
 
 
+def _is_sqlite(path: str) -> bool:
+    try:
+        with open(path.partition("#")[0] if not os.path.exists(path) else path, "rb") as f:
+            return f.read(16) == b"SQLite format 3\x00"
+    except OSError:
+        return False
+
+
 def prep(path: str, use_model: bool) -> tuple[str, Redactor, str]:
-    with open(path, encoding="utf-8", errors="replace") as f:
-        raw = f.read()
-    harness, model, msgs = detect_and_convert(raw)
+    if _is_sqlite(path):
+        harness, model, msgs, _title = from_sqlite(path)
+    else:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            raw = f.read()
+        harness, model, msgs = detect_and_convert(raw)
+    if not msgs:
+        raise SystemExit(f"{path}: no messages found")
     sts = to_sts(harness, model, msgs)  # convert first: drops cwd, ids, metadata
     red = Redactor()
-    out = red.apply_rules(sts)
+    out = red.apply_structured(sts)
     if use_model:
         out = red.apply_values(out, model_values(out), "privacy-filter")
     return out, red, harness
@@ -694,8 +1317,9 @@ def main(argv=None):
     ls.add_argument("--all", action="store_true", help="include subagent runs")
     ls.add_argument("-n", type=int, default=50, help="how many to show (default 50)")
     p = sub.add_parser("prep", help="scrub and convert one session into a file you can read")
-    p.add_argument("target", help="a file path, or the number from `list`")
+    p.add_argument("target", help="a file path, the number from `list`, or database#session for Cursor, OpenCode and Goose")
     p.add_argument("--model", action="store_true", help="also run openai/privacy-filter locally")
+    p.add_argument("--all", action="store_true", help="count subagent runs, as `list --all` does")
     p.add_argument("-o", "--out")
     u = sub.add_parser("publish", help="upload a prepped file as a private draft")
     u.add_argument("file")
@@ -716,9 +1340,12 @@ def main(argv=None):
     if a.cmd == "prep":
         path = a.target
         if path.isdigit():
-            path = discover()[int(path) - 1][1]
+            path = discover(a.all)[int(path) - 1][1]
         out, red, harness = prep(path, a.model)
-        dest = a.out or (os.path.splitext(os.path.basename(path))[0][:40] + ".cleaned.jsonl")
+        base = path.rpartition("#")[2] if "#" in path else os.path.splitext(os.path.basename(path))[0]
+        if os.path.basename(path) == "store.db":  # Cursor CLI: the chat's folder names it
+            base = os.path.basename(os.path.dirname(path))
+        dest = a.out or (re.sub(r"[^\w.-]", "_", base)[:40] + ".cleaned.jsonl")
         with open(dest, "w", encoding="utf-8") as f:
             f.write(out)
         by = {}

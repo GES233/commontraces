@@ -136,3 +136,33 @@ def test_more_harnesses():
            {"id":"b","type":"gemini","content":"draft","model":"g"},{"$patch":{"id":"b","content":"final"}}]
     h, _, msgs = ct.detect_and_convert("\n".join(json.dumps(r) for r in gem))
     assert h == "gemini-cli" and msgs[-1]["content"] == "final"
+
+
+def test_structured_redaction_keeps_json_valid():
+    # On the raw JSON text "\n@app.route" looked like an email starting at the
+    # "n" of the escape, and a key right after "\n" had no word boundary.
+    key = "sk-ant-" + "a1B2c3D4e5F6g7H8i9J0k1L2m3"
+    msg = {"role": "assistant", "content": f"\n@app.route('/x')\ndef x(): pass\n{key}\nmail jane.doe@acme.io"}
+    raw = json.dumps({"type": "message", "message": msg}) + "\n"
+    assert ct.scan_secrets(raw), "the gate has to see a key that follows an escape"
+    out = ct.Redactor().apply_structured(raw)
+    row = json.loads(out)  # still valid JSON
+    text = row["message"]["content"]
+    assert "@app.route" in text and key not in text and "jane.doe" not in text
+    assert ct.scan_secrets(out) == []
+
+
+def test_decimals_are_not_cards():
+    r = ct.Redactor()
+    assert r.apply_rules("loss 0.4111111111111111 and x=3.14") == "loss 0.4111111111111111 and x=3.14"
+    assert "[CARD_1]" in r.apply_rules("card 4111 1111 1111 1111.")
+
+
+def test_secret_in_a_json_key_value_pair():
+    # {"api_key": "..."}: the key name is what marks the value as a secret.
+    val = "Zq8xR2vT7mK4pL9sW3nB6cY1"
+    raw = json.dumps({"config": {"api_key": val, "password": val + "x"}}, indent=2)
+    assert ct.scan_secrets(raw)
+    out = ct.Redactor().apply_structured(raw)
+    assert val not in out and json.loads(out)["config"]["api_key"].startswith("[SECRET_")
+    assert ct.scan_secrets(out) == []

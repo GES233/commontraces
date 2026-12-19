@@ -40,20 +40,34 @@ class Redactor {
     this.found[label] = (this.found[label] || 0) + 1;
     return this.map.get(value);
   }
-  applyRules(text) {
-    const spans = [];
+  // prefix is context the rules may read but not change: a JSON key, so that
+  // {"api_key": "..."} is still seen as an assigned secret.
+  applyRules(text, prefix = "") {
+    const spans = [], full = prefix + text, n = prefix.length;
     for (const r of rules) {
       const rx = new RegExp(r.pattern, "gd"); const g = r.group || 0;
-      for (const m of text.matchAll(rx)) {
+      for (const m of full.matchAll(rx)) {
         const v = m[g]; if (v == null || PLACEHOLDER.test(v)) continue;
         if (r.check && !CHECKS[r.check](v)) continue;
-        const [s, e] = m.indices[g]; spans.push([s, e, v, r]);
+        const [s, e] = m.indices[g]; if (s >= n) spans.push([s - n, e - n, v, r]);
       }
     }
     spans.sort((x, y) => x[0] - y[0] || (y[1] - y[0]) - (x[1] - x[0]));
     let out = "", pos = 0;
     for (const [s, e, v, r] of spans) { if (s < pos) continue; out += text.slice(pos, s) + this.ph(v, r.label); pos = e; }
     return out + text.slice(pos);
+  }
+  // JSON and JSONL are redacted string by string, after decoding escapes: on the raw
+  // text a key right after a "\n" escape is missed, and a match can cut the escape.
+  applyStructured(text) {
+    const walk = (o) => typeof o === "string" ? this.applyRules(o)
+      : Array.isArray(o) ? o.map(walk)
+      : o && typeof o === "object" ? Object.fromEntries(Object.entries(o).map(([k, v]) =>
+          [walk(k), typeof v === "string" ? this.applyRules(v, k + "=") : walk(v)])) : o;
+    const lines = text.split("\n").filter((l) => l.trim());
+    try { return lines.map((l) => JSON.stringify(walk(JSON.parse(l)))).join("\n") + "\n"; } catch {}
+    try { return JSON.stringify(walk(JSON.parse(text))); } catch {}
+    return this.applyRules(text);
   }
   applyValues(text, vals) {
     vals = [...new Map(vals.map((v) => [v[0].trim(), v])).values()].sort((a, b) => b[0].length - a[0].length);
@@ -111,7 +125,7 @@ $("redact").addEventListener("click", async () => {
   try {
     rules = rules || await (await fetch("/rules.json")).json();
     const r = new Redactor();
-    let out = r.applyRules(text);
+    let out = r.applyStructured(text);
     if ($("use-model").checked) {
       try { out = r.applyValues(out, await modelValues(out, status)); }
       catch (err) { status(`The privacy model didn't load here (${err.message}). The pattern rules still ran.`); }
