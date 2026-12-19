@@ -73,7 +73,7 @@ def test_daily_cap_and_token():
     codes = [c.post(f"/item/{i}/publish", data={"csrf": cc, "ack": "yes"}, follow_redirects=False).status_code for i in ids]
     assert codes == [303, 303, 303, 429]
     c.post("/user/token", data={"csrf": cc})
-    tok = re.search(r"<code>(cpl_[^<]+)</code>", c.get("/user/carol").text).group(1)
+    tok = re.search(r"<code>(ct_[^<]+)</code>", c.get("/user/carol").text).group(1)
     anon = TestClient(A.app)
     sts = ct.to_sts("pi", "m", [{"role":"user","content":"a"},{"role":"assistant","content":"b"}])
     r = anon.post("/api/draft", json={"title": "via cli", "content": sts}, headers={"Authorization": f"Bearer {tok}"})

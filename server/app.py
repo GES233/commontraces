@@ -305,7 +305,7 @@ def user(request: Request, name: str):
 def new_token(request: Request, csrf: str = Form("")):
     with db() as c:
         u = require_user(request, c, csrf)
-        c.execute("update users set api_token=? where id=?", ("cpl_" + secrets.token_urlsafe(24), u["id"]))
+        c.execute("update users set api_token=? where id=?", ("ct_" + secrets.token_urlsafe(24), u["id"]))
         return RedirectResponse(f"/user/{u['name']}", 303)
 
 
