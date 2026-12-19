@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% block title %}{{ it.title }} | {{ site }}{% endblock %}
+{% block main %}
+{% if draft %}
+<div class="draft">
+  <p><b>This is a draft, and only you can see it.</b> Read it as if you were a stranger. Once it's published, anyone can read and download it, and you can't pull back copies people already have. Drafts disappear after 24 hours.</p>
+  <form method="post" action="/item/{{ it.id }}/publish">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label><input type="checkbox" name="ack" value="yes" required> I've read it, there's nothing private left in it, and it's mine to share. Publish it into the public domain (CC0).</label>
+    <button>Publish</button>
+  </form>
+  <form method="post" action="/item/{{ it.id }}/delete"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">delete draft</button></form>
+</div>
+{% endif %}
+<h1>{{ it.title }}</h1>
+<div class="meta">
+  {% if it.by_name %}by <a href="/user/{{ it.by_name }}">{{ it.by_name }}</a> {% endif %}{{ ago(it.published or it.created) }}{% if owner and not draft %} · yours{% if not it.by_name %} (only you see this){% endif %}{% endif %}
+  {% if it.kind == 'trace' %} | {{ it.harness }}{% if it.model %} · {{ it.model }}{% endif %} · {{ it.n_msgs }} steps{% endif %}
+  {% if it.outcome != 'unsure' %} | <span class="o-{{ it.outcome }}">{{ it.outcome }}</span>{% endif %}
+  | <a href="/item/{{ it.id }}.jsonl">download</a>
+  {% if owner and not draft %} | <form class="inline" method="post" action="/item/{{ it.id }}/delete" onsubmit="return confirm('Delete from the site? Copies others downloaded stay out there.')"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">delete</button></form>{% endif %}
+  {% if me and not owner and not draft %} | <form class="inline" method="post" action="/item/{{ it.id }}/flag" onsubmit="return confirm('Flag as spam, abuse or leaked private data?')"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">flag</button></form>{% endif %}
+</div>
+{% if it.notes %}<div class="notes">{{ it.notes }}</div>{% endif %}
+
+{% if it.kind == 'trace' %}
+<div class="trace">
+{% for m in msgs %}
+<div class="step r-{{ m.role }}" id="s{{ loop.index }}">
+  <a class="n" href="#s{{ loop.index }}">{{ loop.index }}</a> <span class="role">{{ m.role }}</span>
+  {% if m.reasoningContent %}<details class="think"><summary>thinking</summary><pre>{{ m.reasoningContent }}</pre></details>{% endif %}
+  {% if m.content %}{% if m.content|length > 1500 %}<details><summary><pre class="peek">{{ m.content[:600] }}</pre></summary><pre>{{ m.content }}</pre></details>{% else %}<pre>{{ m.content }}</pre>{% endif %}{% endif %}
+  {% for name, args in m.calls %}<pre class="call">→ {{ name }}({{ args if args|length < 600 else args[:600] ~ ' …' }})</pre>{% endfor %}
+</div>
+{% endfor %}
+</div>
+{% else %}
+<pre class="artifact">{{ content }}</pre>
+{% endif %}
+
+<h2 id="comments">Feedback</h2>
+{% if not draft %}
+{% if me %}
+<form method="post" action="/item/{{ it.id }}/comment" class="comment-form">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <textarea name="text" rows="4" required placeholder="Where did it go right or wrong? A correction to one step is the most useful thing you can leave."></textarea>
+  <div>step <input name="step" size="4" inputmode="numeric" placeholder="#">
+  <select name="verdict"><option value="">note</option><option value="good">step is right</option><option value="bad">step is wrong</option><option value="fix">correction</option></select>
+  <button>add feedback</button></div>
+</form>
+{% else %}<p class="dim"><a href="/login?next=/item/{{ it.id }}">Log in</a> to add feedback.</p>{% endif %}
+{% endif %}
+{% for cm in comments %}
+<div class="comment">
+  <div class="meta">{% if cm.user_id == it.user_id %}{% if it.by_name %}<a href="/user/{{ cm.by }}">{{ cm.by }}</a> (submitter){% else %}submitter{% endif %}{% else %}<a href="/user/{{ cm.by }}">{{ cm.by }}</a>{% endif %} {{ ago(cm.created) }}{% if cm.step %} · <a href="#s{{ cm.step }}">step {{ cm.step }}</a>{% endif %}{% if cm.verdict %} · <span class="v-{{ cm.verdict }}">{{ {'good':'right','bad':'wrong','fix':'correction'}[cm.verdict] }}</span>{% endif %}</div>
+  <div class="text">{{ cm.text }}</div>
+</div>
+{% endfor %}
+{% endblock %}

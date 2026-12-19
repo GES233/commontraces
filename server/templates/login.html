@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block main %}
+{% if err %}<p class="err">{{ err }}</p>{% endif %}
+<div class="cols">
+<form method="post" action="/login"><h2>Log in</h2><input type="hidden" name="next" value="{{ next }}">
+  <p><input name="name" placeholder="username" autocomplete="username" required></p>
+  <p><input name="pw" type="password" placeholder="password" autocomplete="current-password" required></p>
+  <button>log in</button></form>
+<form method="post" action="/signup"><h2>Create account</h2><input type="hidden" name="next" value="{{ next }}">
+  <p><input name="name" placeholder="username" autocomplete="username" required></p>
+  <p><input name="pw" type="password" placeholder="password, 8+ characters" autocomplete="new-password" required></p>
+  <button>create account</button>
+  <p class="dim">No email needed. Your username shows on feedback you leave. It shows on traces you share only if you turn that on in your profile.</p></form>
+</div>
+{% endblock %}

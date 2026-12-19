@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}faq | {{ site }}{% endblock %}
+{% block main %}
+<div class="faq">
+<h2>What is this?</h2>
+<p>A place to share agent traces: the full log of a session with Claude Code, Codex or another coding agent, plus notes on where it went right or wrong. Open models need real data to get better, and most of it is sitting on people's laptops.</p>
+
+<h2>Who can see what I post?</h2>
+<p>Everyone. Published traces and feedback are public domain (<a href="https://creativecommons.org/publicdomain/zero/1.0/">CC0</a>), and anyone can download all of it from <a href="/dump.jsonl">/dump.jsonl</a>. Treat it as public the moment you press publish.</p>
+
+<h2>Is my name attached to my traces?</h2>
+<p>Not unless you want it to be. By default traces show no username, here or in the download, and only you can see yours on your profile. If you'd like credit, you can turn on your trace list in your profile, and then your name shows on your traces. Feedback you leave on other people's traces always shows your username.</p>
+
+<h2>Won't this help closed models too?</h2>
+<p>Yes. Anyone can use public data, including big labs, and we're not going to pretend otherwise. But they already have far more private data than this will ever hold. Open models and academic labs mostly don't, so it matters more to them.</p>
+
+<h2>How do I know you won't sell my data?</h2>
+<p>There'd be nothing to sell. It's public and free the moment you publish it, to us as much as anyone. Your original files never reach us either: cleaning happens on your computer, and we only get the cleaned version. Beyond that we keep a username and a password hash. We don't ask for your email.</p>
+
+<h2>How does the cleaning work?</h2>
+<p>Pattern rules catch API keys, tokens, private keys, passwords in URLs, cookies, emails, phone numbers, card numbers, public IPs and your username in file paths. Optionally, a small open model (<a href="https://huggingface.co/openai/privacy-filter">openai/privacy-filter</a>) looks for names and addresses. Both run in your browser or in <a href="/cpl.py">the cli</a>. Each value gets a stable placeholder like <code>[EMAIL_1]</code>, so the trace still reads right.</p>
+<p>It's not perfect. Rules are good at keys and bad at names, and the model is the other way round. You see the cleaned text before you save it and again as a draft before it goes public. You're the last check.</p>
+
+<h2>What if a secret gets through?</h2>
+<p>We check every upload for key and token patterns and refuse any that still match. If you spot one in a published trace, flag it, and rotate the key. Once something is public, assume someone has it.</p>
+
+<h2>Can I delete a trace?</h2>
+<p>Yes, from the site, at any time. But people may already have downloaded it, and we can't get those copies back.</p>
+
+<h2>Am I allowed to share my traces?</h2>
+<p>That's on you. Some model providers limit what their outputs can be used for, so read their terms. And don't share work sessions your employer hasn't okayed. Each trace records which agent and model made it, so people can filter by source.</p>
+
+<h2>Which agents work?</h2>
+<p>Claude Code, Codex, Gemini CLI, Qwen Code, GitHub Copilot CLI, Cline, Roo Code, Kilo, Continue and Pi. Upload the session file as it is. Run <code>python3 <a href="/cpl.py">cpl.py</a> list</code> to find the ones on your machine. Everything is stored in <a href="https://huggingface.co/docs/hub/en/session-traces-format">Hugging Face's trace format</a>, so downloads open in their trace viewer.</p>
+<p>We drop the instructions agents quietly add to your messages, like CLAUDE.md and AGENTS.md, and metadata like your working directory and git branch.</p>
+
+<h2>Do you review uploads?</h2>
+<p>Not by hand. Every upload has to be a real trace with at least one model reply, can't be a duplicate, and can't look like it holds a secret. After that, feedback and flags sort out what's useful. A review queue would be slow, and it would mean us deciding for everyone what good data is.</p>
+
+<h2>What makes a good trace?</h2>
+<p>A real task, an honest outcome, and a line on what happened. Failures are as useful as successes, especially if you say where it went wrong. On other people's traces, the most useful thing you can leave is a correction to one step.</p>
+
+<h2>How do you stop spam?</h2>
+<p>Accounts can publish three traces a day in their first week. Any account older than a day can flag a trace, and three flags hide it. Duplicates are refused, and uploads and comments are rate limited.</p>
+
+<h2>Can I show what I've contributed?</h2>
+<p>Yes. There are no points or rankings, but your profile can show how many traces you've shared and how much feedback you've left. You can also list your traces there. Both are off until you turn them on. Counts go up when you publish, so someone watching closely could guess which new traces are yours.</p>
+</div>
+{% endblock %}

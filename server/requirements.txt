@@ -1,0 +1,7 @@
+fastapi
+uvicorn
+jinja2
+python-multipart
+# Postgres (DATABASE_URL) and S3-compatible buckets (CP_BUCKET). Not needed for local use.
+psycopg[binary]
+boto3

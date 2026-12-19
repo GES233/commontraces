@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}{{ site }}{% endblock %}</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <a href="/" class="name">{{ site }}</a>
+  <a href="/new">new</a>
+  <a href="/faq">faq</a>
+  <a href="/submit">submit</a>
+  <span class="right">{% if me %}<a href="/user/{{ me.name }}">{{ me.name }}</a> | <a href="/logout">logout</a>{% else %}<a href="/login">login</a>{% endif %}</span>
+</header>
+<p class="public">Everything published here is public domain. Anyone can read it, download it and train on it. Your traces aren't shown with your name unless you choose to, and they're cleaned on your own computer before they're sent.</p>
+<main>{% block main %}{% endblock %}</main>
+<footer>
+  <form action="/search"><input name="q" placeholder="search" size="24"></form>
+  <a href="/faq">faq</a> · <a href="/dump.jsonl">download everything</a> · <a href="/cpl.py">cli</a> · <a href="{{ source_url }}">source</a>
+</footer>
+</body>
+</html>

@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}submit | {{ site }}{% endblock %}
+{% block main %}
+<div id="submit" data-csrf="{{ csrf }}">
+<p>Pick a session file or paste one in. We clean it on your computer first. Nothing is sent until you save a draft, and the draft stays private until you publish it.</p>
+<p class="dim">Claude Code keeps sessions in <code>~/.claude/projects</code>, Codex in <code>~/.codex/sessions</code>, Gemini CLI in <code>~/.gemini/tmp/*/chats</code>, Cline and Roo in VS Code's <code>globalStorage/*/tasks</code>. Or run <code>python3 <a href="/cpl.py">cpl.py</a> list</code> to find them.</p>
+
+<p><input type="file" id="file" accept=".jsonl,.json,.txt,.md,.log,.diff,.patch"></p>
+<p><textarea id="paste" rows="4" placeholder="or paste here"></textarea></p>
+<p><label><input type="checkbox" id="use-model"> Also look for names and addresses with a small model that runs in your browser (a few hundred MB download, slow on long traces)</label></p>
+<p><button id="redact">Redact on this device</button> <span id="status" class="dim"></span></p>
+
+<div id="review" hidden>
+  <h2>Redacted</h2>
+  <p id="summary"></p>
+  <p class="dim">This is exactly what we'll receive. Delete or change anything you don't want out there.</p>
+  <textarea id="out" rows="18" spellcheck="false"></textarea>
+  <h2>Details</h2>
+  <p><input id="title" maxlength="120" placeholder="What was the agent asked to do?" size="60"></p>
+  <p><textarea id="notes" rows="3" placeholder="Optional: did it work? Where did it go wrong?"></textarea></p>
+  <p>outcome <select id="outcome"><option value="unsure">not sure</option><option value="worked">worked</option><option value="partly">partly worked</option><option value="failed">failed</option></select>
+     kind <select id="kind"><option value="trace">trace</option><option value="artifact">other artifact</option></select></p>
+  <p><button id="save">Save private draft</button> <span id="err" class="err"></span></p>
+</div>
+</div>
+<script type="module" src="/static/submit.js"></script>
+{% endblock %}

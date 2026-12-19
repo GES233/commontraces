@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block title %}{{ u.name }} | {{ site }}{% endblock %}
+{% block main %}
+<table class="kv">
+<tr><td>user</td><td>{{ u.name }}</td></tr>
+<tr><td>joined</td><td>{{ ago(u.created) }}</td></tr>
+{% if stats %}<tr><td>shared</td><td>{{ stats.traces }} trace{{ '' if stats.traces == 1 else 's' }} · {{ '{:,}'.format(stats.steps) }} steps</td></tr>
+<tr><td>feedback</td><td>{{ stats.feedback }} note{{ '' if stats.feedback == 1 else 's' }} on other people's traces</td></tr>{% endif %}
+<tr><td>about</td><td>{% if own %}<form method="post" action="/user/about"><input type="hidden" name="csrf" value="{{ csrf }}"><textarea name="about" rows="2" cols="50">{{ u.about }}</textarea> <button>save</button></form>{% else %}{{ u.about }}{% endif %}</td></tr>
+{% if own %}<tr><td>profile</td><td><form method="post" action="/user/privacy"><input type="hidden" name="csrf" value="{{ csrf }}">
+  <label><input type="checkbox" name="show_stats" value="yes"{% if u.show_stats %} checked{% endif %}> Show how much I've shared and reviewed</label><br>
+  <label><input type="checkbox" name="show_traces" value="yes"{% if u.show_traces %} checked{% endif %}> Show my traces here, with my name on them</label><br>
+  <button>save</button></form>
+  <div class="dim">Both are off unless you turn them on. Turning on the second puts your name on every trace you've published, including old ones. Counts go up when you publish, so someone watching closely could guess which new traces are yours.</div></td></tr>
+<tr><td>cli token</td><td>{% if u.api_token %}<code>{{ u.api_token }}</code>{% endif %}
+  <form class="inline" method="post" action="/user/token"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">{{ 'new token' if u.api_token else 'make a token' }}</button></form>
+  <div class="dim">For <a href="/cpl.py">cpl.py</a>: <code>CPL_TOKEN=… python3 cpl.py publish file.redacted.jsonl --title "…"</code>. Uploads land as drafts you review here.</div></td></tr>{% endif %}
+</table>
+{% if own or u.show_traces %}
+<h2>{{ 'Your traces' if own else 'Traces' }}</h2>
+{% if own and not u.show_traces %}<p class="dim">Only you see this list.</p>{% endif %}
+<ol class="items">
+{% for it in items %}
+<li><a href="/item/{{ it.id }}">{{ it.title }}</a>{% if not it.published %} <b>draft</b>{% endif %}
+  <div class="meta">{{ ago(it.published or it.created) }} | {{ it.n_comments }} feedback</div></li>
+{% else %}<p class="dim">Nothing yet.{% if own %} <a href="/submit">Share one</a>.{% endif %}</p>
+{% endfor %}
+</ol>
+{% endif %}
+{% endblock %}

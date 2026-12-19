@@ -1,0 +1,140 @@
+// Redaction runs here, in the browser. The original file is never sent.
+const $ = (id) => document.getElementById(id);
+const root = $("submit");
+let rules = null;
+
+const GENERIC_USERS = new Set(["user","ubuntu","root","runner","admin","node","app","USER","shared","Shared","ec2-user","vscode","codespace","debian","you","me"]);
+const EXAMPLE_DOMAINS = ["example.com","example.org","example.net","anthropic.com","openai.com","users.noreply.github.com","localhost"];
+const PLACEHOLDER = /^\[[A-Z_]+_\d+\]$/;
+
+function shannon(s) {
+  const c = {}; for (const ch of s) c[ch] = (c[ch] || 0) + 1;
+  return -Object.values(c).reduce((a, n) => a + (n / s.length) * Math.log2(n / s.length), 0);
+}
+function luhn(s) {
+  const d = [...s].filter((c) => c >= "0" && c <= "9").map(Number);
+  if (d.length < 13 || d.length > 19) return false;
+  let t = 0; d.reverse().forEach((x, i) => { if (i % 2) { x *= 2; if (x > 9) x -= 9; } t += x; });
+  return t % 10 === 0 && new Set(d).size > 1;
+}
+function publicIp(s) {
+  const p = s.split(".").map(Number);
+  if (p.length !== 4 || p.some((x) => isNaN(x) || x > 255)) return false;
+  const [a, b] = p;
+  if ([0, 10, 127].includes(a) || a >= 224 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127)) return false;
+  if (["1.1.1.1","8.8.8.8","8.8.4.4","1.0.0.1"].includes(s)) return false;
+  return a >= 11 || b >= 10;
+}
+const CHECKS = {
+  entropy: (v) => shannon(v) >= 3.2 && /\d/.test(v) && /[A-Za-z]/.test(v),
+  luhn, public_ip: publicIp,
+  not_example: (v) => !EXAMPLE_DOMAINS.some((d) => v.toLowerCase().split("@").pop().endsWith(d)),
+  not_generic_user: (v) => !GENERIC_USERS.has(v),
+};
+
+class Redactor {
+  constructor() { this.map = new Map(); this.counts = {}; this.found = {}; }
+  ph(value, label) {
+    if (!this.map.has(value)) { this.counts[label] = (this.counts[label] || 0) + 1; this.map.set(value, `[${label}_${this.counts[label]}]`); }
+    this.found[label] = (this.found[label] || 0) + 1;
+    return this.map.get(value);
+  }
+  applyRules(text) {
+    const spans = [];
+    for (const r of rules) {
+      const rx = new RegExp(r.pattern, "gd"); const g = r.group || 0;
+      for (const m of text.matchAll(rx)) {
+        const v = m[g]; if (v == null || PLACEHOLDER.test(v)) continue;
+        if (r.check && !CHECKS[r.check](v)) continue;
+        const [s, e] = m.indices[g]; spans.push([s, e, v, r]);
+      }
+    }
+    spans.sort((x, y) => x[0] - y[0] || (y[1] - y[0]) - (x[1] - x[0]));
+    let out = "", pos = 0;
+    for (const [s, e, v, r] of spans) { if (s < pos) continue; out += text.slice(pos, s) + this.ph(v, r.label); pos = e; }
+    return out + text.slice(pos);
+  }
+  applyValues(text, vals) {
+    vals = [...new Map(vals.map((v) => [v[0].trim(), v])).values()].sort((a, b) => b[0].length - a[0].length);
+    for (const [raw, label] of vals) {
+      const v = raw.trim();
+      if (v.length < 3 || v.includes('"') || v.includes("\\") || /\[[A-Z_]+_\d+\]/.test(v)) continue;
+      // whole words only, so "Ann" doesn't turn "Annotate" into "[PERSON_1]otate"
+      const rx = new RegExp("(?<![A-Za-z0-9_])" + v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?![A-Za-z0-9_])", "g");
+      if (!rx.test(text)) continue;
+      const ph = this.ph(v, label); rx.lastIndex = 0;
+      text = text.replace(rx, () => ph);
+    }
+    return text;
+  }
+}
+
+const MODEL_LABELS = { private_person: "PERSON", private_email: "EMAIL", private_phone: "PHONE", private_address: "ADDRESS",
+  private_url: "URL", account_number: "ACCOUNT", secret: "SECRET" };
+
+async function modelValues(text, status) {
+  status("loading the privacy model (first time downloads it)…");
+  const { pipeline } = await import("https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2");
+  const clf = await pipeline("token-classification", "openai/privacy-filter",
+    { device: navigator.gpu ? "webgpu" : "wasm", dtype: "q4" });
+  const vals = [], step = 4000;
+  for (let i = 0; i < text.length; i += step) {
+    status(`privacy model: ${Math.round((100 * i) / text.length)}%`);
+    const out = await clf(text.slice(i, i + step + 200), { aggregation_strategy: "simple" });
+    let cur = null;
+    for (const t of out) {
+      const group = t.entity_group || (t.entity || "").replace(/^[BIES]-/, "");
+      const word = (t.word || "").replace(/[Ġ▁]/g, " ");
+      if (t.entity_group) { if (t.score >= 0.85 && MODEL_LABELS[group]) vals.push([word, MODEL_LABELS[group]]); continue; }
+      // token-level output: join consecutive tokens of one entity
+      if (cur && cur.group === group && !/^[BS]-/.test(t.entity)) cur.word += word;
+      else { if (cur) vals.push([cur.word, cur.group]); cur = MODEL_LABELS[group] && t.score >= 0.85 ? { group: MODEL_LABELS[group], word } : null; }
+    }
+    if (cur) vals.push([cur.word, cur.group]);
+  }
+  return vals;
+}
+
+let fileText = "";
+$("file").addEventListener("change", async (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  if (f.size > 10 * 1024 * 1024) { $("status").textContent = "That file is over 10 MB."; return; }
+  fileText = await f.text(); $("status").textContent = `${f.name}, ${Math.round(f.size / 1024)} KB`;
+});
+
+$("redact").addEventListener("click", async () => {
+  const text = fileText || $("paste").value;
+  const status = (s) => ($("status").textContent = s);
+  if (!text.trim()) return status("Pick a file or paste something first.");
+  $("redact").disabled = true;
+  try {
+    rules = rules || await (await fetch("/rules.json")).json();
+    const r = new Redactor();
+    let out = r.applyRules(text);
+    if ($("use-model").checked) {
+      try { out = r.applyValues(out, await modelValues(out, status)); }
+      catch (err) { status(`The privacy model didn't load here (${err.message}). The pattern rules still ran.`); }
+    }
+    const parts = Object.entries(r.found).map(([k, n]) => `${k.toLowerCase()} ${n}`);
+    $("summary").textContent = parts.length ? `Replaced: ${parts.join(", ")}.` : "No matches. Read it anyway: names and private details can still be in there.";
+    $("out").value = out; $("review").hidden = false;
+    if (!$("status").textContent.startsWith("The privacy")) status("");
+    if (!$("title").value) {
+      const m = out.match(/"content"\s*:\s*"([^"]{8,100})/); if (m) $("title").value = m[1].replace(/\\n/g, " ").slice(0, 100);
+    }
+  } finally { $("redact").disabled = false; }
+});
+
+$("save").addEventListener("click", async () => {
+  $("err").textContent = ""; $("save").disabled = true;
+  try {
+    const res = await fetch("/api/draft", { method: "POST",
+      headers: { "Content-Type": "application/json", "X-CSRF": root.dataset.csrf },
+      body: JSON.stringify({ title: $("title").value, notes: $("notes").value, outcome: $("outcome").value,
+        kind: $("kind").value, content: $("out").value }) });
+    const d = await res.json();
+    if (!res.ok) throw new Error(d.error || res.statusText);
+    location.href = d.review_url;
+  } catch (err) { $("err").textContent = err.message; } finally { $("save").disabled = false; }
+});

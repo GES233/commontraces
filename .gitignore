@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+.venv/
+.env
+server/data/
+eval/out/
+*.cleaned.jsonl
+*.redacted.jsonl
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+# deploy leftovers
+patches/
+*.b64
+*.b64.part*
+*.tgz
