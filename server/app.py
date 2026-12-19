@@ -54,7 +54,8 @@ app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
 @app.middleware("http")
 async def only_through_proxy(request: Request, call_next):
-    if ORIGIN_SECRET and not hmac.compare_digest(request.headers.get("x-origin-auth", ""), ORIGIN_SECRET):
+    sent = request.headers.get("x-origin-auth", "").encode("latin-1", "replace")
+    if ORIGIN_SECRET and not hmac.compare_digest(sent, ORIGIN_SECRET.encode()):
         return PlainTextResponse("not found", status_code=404)
     return await call_next(request)
 app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
