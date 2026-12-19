@@ -23,20 +23,9 @@
 </div>
 {% if it.notes %}<div class="notes">{{ it.notes }}</div>{% endif %}
 
-{% if it.kind == 'trace' %}
-<div class="trace">
-{% for m in msgs %}
-<div class="step r-{{ m.role }}" id="s{{ loop.index }}">
-  <a class="n" href="#s{{ loop.index }}">{{ loop.index }}</a> <span class="role">{{ m.role }}</span>
-  {% if m.reasoningContent %}<details class="think"><summary>thinking</summary><pre>{{ m.reasoningContent }}</pre></details>{% endif %}
-  {% if m.content %}{% if m.content|length > 1500 %}<details><summary><pre class="peek">{{ m.content[:600] }}</pre></summary><pre>{{ m.content }}</pre></details>{% else %}<pre>{{ m.content }}</pre>{% endif %}{% endif %}
-  {% for name, args in m.calls %}<pre class="call">→ {{ name }}({{ args if args|length < 600 else args[:600] ~ ' …' }})</pre>{% endfor %}
-</div>
-{% endfor %}
-</div>
-{% else %}
-<pre class="artifact">{{ content }}</pre>
-{% endif %}
+<div id="trace" class="{{ 'trace' if it.kind == 'trace' else '' }}" data-src="{{ src }}" data-dl="/item/{{ it.id }}.jsonl" data-kind="{{ it.kind }}"><p class="dim">Loading…</p></div>
+<noscript><p class="dim"><a href="/item/{{ it.id }}.jsonl">Download it</a> to read it without JavaScript.</p></noscript>
+<script src="/static/trace.js" defer></script>
 
 <h2 id="comments">Feedback</h2>
 {% if not draft %}

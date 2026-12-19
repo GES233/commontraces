@@ -77,3 +77,45 @@ def test_daily_cap_and_token():
     sts = cpl.to_sts("pi", "m", [{"role":"user","content":"a"},{"role":"assistant","content":"b"}])
     r = anon.post("/api/draft", json={"title": "via cli", "content": sts}, headers={"Authorization": f"Bearer {tok}"})
     assert r.status_code == 200, r.text
+
+def test_public_bucket(monkeypatch):
+    monkeypatch.setattr(A, "PUBLIC_URL", "https://files.example.org")
+    d, cd = client("dana")
+    iid = d.post("/api/draft", json={"title": "public bucket", "content": trace("bucket")}, headers={"X-CSRF": cd}).json()["id"]
+    with A.db() as c:
+        draft_key = c.execute("select blob_key from items where id=?", (iid,)).fetchone()["blob_key"]
+    assert draft_key.startswith("drafts/")
+    assert 'data-src="/item/%d.jsonl"' % iid in d.get(f"/item/{iid}").text      # drafts come from the server
+    assert d.get(f"/item/{iid}.jsonl").status_code == 200
+    d.post(f"/item/{iid}/publish", data={"csrf": cd, "ack": "yes"})
+    with A.db() as c:
+        key = c.execute("select blob_key from items where id=?", (iid,)).fetchone()["blob_key"]
+    assert key.startswith("traces/") and A.storage.get_text(A.store, key).startswith('{"type": "session"')
+    import pytest
+    with pytest.raises(FileNotFoundError):
+        A.store.get(draft_key)
+    anon = TestClient(A.app)
+    assert f'data-src="https://files.example.org/{key}"' in anon.get(f"/item/{iid}").text
+    r = anon.get(f"/item/{iid}.jsonl", follow_redirects=False)
+    assert r.status_code == 302 and r.headers["location"] == f"https://files.example.org/{key}"
+    r = anon.get("/dump.jsonl", follow_redirects=False)
+    assert r.headers["location"] == "https://files.example.org/exports/all.jsonl.gz"
+
+
+def test_turnstile(monkeypatch):
+    import io
+    monkeypatch.setattr(A, "TURNSTILE_SECRET", "secret")
+    monkeypatch.setattr(A, "TURNSTILE_SITEKEY", "site")
+    answers = []
+    def fake(url, data, timeout):
+        answers.append(data)
+        return io.BytesIO(json.dumps({"success": b"good" in data}).encode())
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
+    A._hits.clear()  # the signup rate limit is per IP, and every test shares one
+    c = TestClient(A.app)
+    assert 'data-sitekey="site"' in c.get("/login").text
+    r = c.post("/signup", data={"name": "bot1", "pw": "password123", "cf-turnstile-response": "bad"}, follow_redirects=False)
+    assert "bot+check" in r.headers["location"]
+    r = c.post("/signup", data={"name": "person1", "pw": "password123", "cf-turnstile-response": "good"}, follow_redirects=False)
+    assert r.headers["location"] == "/"

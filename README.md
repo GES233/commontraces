@@ -58,7 +58,15 @@ pip install -r requirements.txt
 CP_SECRET=$(openssl rand -hex 32) uvicorn app:app --port 8000
 ```
 
-That uses SQLite and a local folder. In production, set `DATABASE_URL` to Postgres (Supabase works) for metadata and search, and `CP_BUCKET` to any S3-compatible bucket (S3, R2, Supabase Storage) for trace files. See [`server/.env.example`](server/.env.example). `python export.py` writes the full dataset to the bucket; run it daily.
+That uses SQLite and a local folder. For production:
+
+- **Database:** set `DATABASE_URL` to Postgres (Supabase works). It holds accounts, metadata and the search index.
+- **Files:** set `CP_BUCKET` to an S3-compatible bucket for trace files. We use Cloudflare R2, which doesn't charge for downloads.
+- **Downloads straight from the bucket:** give the bucket a public domain, set `CP_PUBLIC_URL` to it, and allow `GET` from your site in the bucket's CORS settings. Trace pages, downloads and `/dump.jsonl` then read from the bucket, so the server only sends small HTML pages. Drafts stay on random, unlisted keys until they're published.
+- **Full export:** run `python export.py` daily. It writes `exports/all.jsonl.gz`, which `/dump.jsonl` points to.
+- **Bot check (optional):** set `CP_TURNSTILE_SITEKEY` and `CP_TURNSTILE_SECRET` to add Cloudflare Turnstile to sign-up.
+
+See [`server/.env.example`](server/.env.example) for every setting.
 
 ## Layout
 

@@ -20,7 +20,7 @@ def main():
             n += 1
     data = buf.getvalue()
     for key in ("exports/all.jsonl.gz", time.strftime("exports/%Y-%m-%d.jsonl.gz", time.gmtime())):
-        app.store.put(key, data)
+        app.store.put(key, data, "application/gzip")
     print(f"exported {n} items, {len(data) / 1e6:.1f} MB")
 
 

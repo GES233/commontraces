@@ -2,7 +2,9 @@
 (AWS S3, Cloudflare R2, Supabase Storage) when CP_BUCKET is set.
 
 The database only holds metadata and a search index; trace bodies are objects,
-gzipped, keyed by content hash.
+gzipped. Drafts live under drafts/ with a random key; published traces move to
+traces/ keyed by content hash. With CP_PUBLIC_URL set, browsers read published
+traces straight from the bucket, so they never pass through the server.
 """
 from __future__ import annotations
 
@@ -21,7 +23,7 @@ class LocalStore:
             raise ValueError("bad key")
         return p
 
-    def put(self, key: str, data: bytes):
+    def put(self, key: str, data: bytes, content_type: str | None = None, content_encoding: str | None = None):
         p = self._path(key)
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_suffix(p.suffix + ".tmp")
@@ -34,6 +36,9 @@ class LocalStore:
     def delete(self, key: str):
         self._path(key).unlink(missing_ok=True)
 
+    def copy(self, src: str, dst: str):
+        self.put(dst, self.get(src))
+
 
 class S3Store:
     def __init__(self, bucket: str, prefix: str = "", endpoint_url: str | None = None, region: str | None = None):
@@ -45,14 +50,23 @@ class S3Store:
     def _k(self, key: str) -> str:
         return f"{self.prefix}/{key}" if self.prefix else key
 
-    def put(self, key: str, data: bytes):
-        self.s3.put_object(Bucket=self.bucket, Key=self._k(key), Body=data)
+    def put(self, key: str, data: bytes, content_type: str | None = None, content_encoding: str | None = None):
+        extra = {}
+        if content_type:
+            extra["ContentType"] = content_type
+        if content_encoding:
+            extra["ContentEncoding"] = content_encoding
+        self.s3.put_object(Bucket=self.bucket, Key=self._k(key), Body=data, **extra)
 
     def get(self, key: str) -> bytes:
         return self.s3.get_object(Bucket=self.bucket, Key=self._k(key))["Body"].read()
 
     def delete(self, key: str):
         self.s3.delete_object(Bucket=self.bucket, Key=self._k(key))
+
+    def copy(self, src: str, dst: str):
+        # Server-side copy: the bytes never leave the bucket.
+        self.s3.copy_object(Bucket=self.bucket, Key=self._k(dst), CopySource={"Bucket": self.bucket, "Key": self._k(src)})
 
 
 def from_env(default_root: str):
@@ -64,7 +78,9 @@ def from_env(default_root: str):
 
 
 def put_text(store, key: str, text: str):
-    store.put(key, gzip.compress(text.encode(), mtime=0))
+    # Stored gzipped with Content-Encoding set, so browsers fetching it from the
+    # bucket get plain JSONL back.
+    store.put(key, gzip.compress(text.encode(), mtime=0), "application/x-ndjson; charset=utf-8", "gzip")
 
 
 def get_text(store, key: str) -> str:

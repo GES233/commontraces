@@ -32,6 +32,13 @@ DATA = Path(os.environ.get("CP_DATA_DIR", ROOT / "data"))
 SECRET = os.environ.get("CP_SECRET") or secrets.token_hex(32)
 SITE_NAME = os.environ.get("CP_NAME", "commonplace")
 SOURCE_URL = os.environ.get("CP_SOURCE_URL", "https://github.com/")
+# Public address of the bucket (e.g. an R2 custom domain). When set, trace pages,
+# downloads and the full export are read straight from the bucket, not the server.
+PUBLIC_URL = os.environ.get("CP_PUBLIC_URL", "").rstrip("/")
+EXPORT_KEY = "exports/all.jsonl.gz"
+# Optional Cloudflare Turnstile bot check on sign-up. Both empty means off.
+TURNSTILE_SITEKEY = os.environ.get("CP_TURNSTILE_SITEKEY", "")
+TURNSTILE_SECRET = os.environ.get("CP_TURNSTILE_SECRET", "")
 MAX_BYTES = 10 * 1024 * 1024
 DRAFT_TTL = 24 * 3600
 FLAGS_TO_HIDE = 3
@@ -110,7 +117,7 @@ def ago(t: float) -> str:
 def render(request: Request, name: str, c, **ctx):
     u = current_user(request, c)
     ctx.update(request=request, me=u, site=SITE_NAME, ago=ago, source_url=SOURCE_URL,
-               csrf=csrf_for(request.cookies.get("s", "")) if u else "")
+               csrf=csrf_for(request.cookies.get("s", "")) if u else "", turnstile=TURNSTILE_SITEKEY)
     return tpl.TemplateResponse(request, name, ctx)
 
 
@@ -137,6 +144,18 @@ def cleanup(c):
 
 def content_of(it) -> str:
     return storage.get_text(store, it["blob_key"])
+
+
+def public_url(key: str) -> str:
+    pre = getattr(store, "prefix", "")
+    return f"{PUBLIC_URL}/{pre + '/' if pre else ''}{key}"
+
+
+def trace_src(it) -> str:
+    """Where the browser reads a trace from: the bucket if it's public and published, else this server."""
+    if PUBLIC_URL and it["published"] is not None:
+        return public_url(it["blob_key"])
+    return f"/item/{it['id']}.jsonl"
 
 
 # ---------------------------------------------------------------------------
@@ -190,32 +209,14 @@ def load_item(c, iid: int, request: Request):
     return it, me, owner
 
 
-def parse_sts(content: str) -> tuple[dict, list[dict]]:
-    head, msgs = {}, []
-    for i, ln in enumerate(content.splitlines()):
-        try:
-            o = json.loads(ln)
-        except json.JSONDecodeError:
-            continue
-        if o.get("type") == "session":
-            head = o
-        elif o.get("type") == "message":
-            m = o["message"]
-            m["calls"] = [((c.get("function") or {}).get("name") or "tool", (c.get("function") or {}).get("arguments") or "")
-                          for c in m.get("toolCalls") or []]
-            msgs.append(m)
-    return head, msgs
-
-
 @app.get("/item/{iid:int}", response_class=HTMLResponse)
 def item(request: Request, iid: int):
     with db() as c:
         it, me, owner = load_item(c, iid, request)
-        content = content_of(it)
-        head, msgs = parse_sts(content) if it["kind"] == "trace" else ({}, [])
+        # The trace itself is loaded by the browser (static/trace.js), so pages stay small.
         comments = c.execute("""select c.*, u.name as by from comments c join users u on u.id=c.user_id
             where c.item_id=? and c.dead=0 order by c.created""", (iid,)).fetchall()
-        return render(request, "item.html", c, it=it, msgs=msgs, content=content, comments=comments, owner=owner,
+        return render(request, "item.html", c, it=it, src=trace_src(it), comments=comments, owner=owner,
                       draft=it["published"] is None)
 
 
@@ -223,6 +224,8 @@ def item(request: Request, iid: int):
 def raw(request: Request, iid: int):
     with db() as c:
         it, _, _ = load_item(c, iid, request)
+        if PUBLIC_URL and it["published"] is not None:
+            return RedirectResponse(public_url(it["blob_key"]), 302)
         return PlainTextResponse(content_of(it), media_type="application/x-ndjson",
                                  headers={"Content-Disposition": f'attachment; filename="{SITE_NAME}-{iid}.jsonl"'})
 
@@ -250,6 +253,8 @@ def dump_lines():
 
 @app.get("/dump.jsonl")
 def dump():
+    if PUBLIC_URL:  # the nightly export.py file, served by the bucket
+        return RedirectResponse(public_url(EXPORT_KEY), 302)
     return StreamingResponse(dump_lines(), media_type="application/x-ndjson")
 
 
@@ -355,8 +360,23 @@ def login(request: Request, name: str = Form(...), pw: str = Form(...), next: st
         return start_session(c, u["id"], next)
 
 
+def human(token: str, ip: str) -> bool:
+    """Ask Cloudflare Turnstile whether the sign-up form was filled in by a person."""
+    if not TURNSTILE_SECRET:
+        return True
+    import urllib.parse
+    import urllib.request
+    data = urllib.parse.urlencode({"secret": TURNSTILE_SECRET, "response": token, "remoteip": ip}).encode()
+    try:
+        with urllib.request.urlopen("https://challenges.cloudflare.com/turnstile/v0/siteverify", data, timeout=10) as r:
+            return bool(json.load(r).get("success"))
+    except (OSError, ValueError):
+        return False
+
+
 @app.post("/signup")
-def signup(request: Request, name: str = Form(...), pw: str = Form(...), next: str = Form("/")):
+def signup(request: Request, name: str = Form(...), pw: str = Form(...), next: str = Form("/"),
+           cf_turnstile_response: str = Form("", alias="cf-turnstile-response")):
     ip = request.client.host if request.client else "?"
     if not NAME_RX.match(name):
         return RedirectResponse("/login?err=names+are+2-20+letters,+digits,+-+or+_", 303)
@@ -364,6 +384,8 @@ def signup(request: Request, name: str = Form(...), pw: str = Form(...), next: s
         return RedirectResponse("/login?err=use+at+least+8+characters+for+the+password", 303)
     if limited("signup:" + ip, 5, 86400):
         return RedirectResponse("/login?err=too+many+new+accounts+from+here+today", 303)
+    if not human(cf_turnstile_response, ip):
+        return RedirectResponse("/login?err=the+bot+check+didn't+pass,+try+again", 303)
     with db() as c:
         if c.execute("select 1 from users where lower(name)=lower(?)", (name,)).fetchone():
             return RedirectResponse("/login?err=that+name+is+taken", 303)
@@ -434,7 +456,8 @@ async def api_draft(request: Request):
         sha = hashlib.sha256(re.sub(r'"id":\s*"[0-9a-f]+"', "", content).encode()).hexdigest()
         if c.execute("select 1 from items where sha=?", (sha,)).fetchone():
             raise HTTPException(409, "this exact trace is already here")
-        key = f"traces/{sha[:2]}/{sha}.jsonl.gz"
+        # Drafts get an unguessable key; the file moves to traces/ when it's published.
+        key = f"drafts/{secrets.token_urlsafe(24)}.jsonl.gz"
         storage.put_text(store, key, content)
         iid = c.execute("""insert into items(user_id, kind, title, notes, outcome, harness, model, blob_key, bytes, search_text,
             n_msgs, n_tools, sha, created) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?) returning id""",
@@ -455,7 +478,11 @@ def publish(request: Request, iid: int, csrf: str = Form(""), ack: str = Form(""
         today = c.execute("select count(*) from items where user_id=? and published > ?", (u["id"], time.time() - 86400)).fetchone()[0]
         if today >= daily_cap(u):
             raise HTTPException(429, f"you've published {today} today, which is the limit for now. Accounts get more room after their first week.")
-        c.execute("update items set published=? where id=?", (time.time(), iid))
+        key = f"traces/{it['sha'][:2]}/{it['sha']}.jsonl.gz"
+        if it["blob_key"] != key:
+            store.copy(it["blob_key"], key)
+            store.delete(it["blob_key"])
+        c.execute("update items set published=?, blob_key=? where id=?", (time.time(), key, iid))
         return RedirectResponse(f"/item/{iid}", 303)
 
 
