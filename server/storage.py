@@ -43,9 +43,12 @@ class LocalStore:
 class S3Store:
     def __init__(self, bucket: str, prefix: str = "", endpoint_url: str | None = None, region: str | None = None):
         import boto3  # optional dependency
+        from botocore.config import Config
 
         self.bucket, self.prefix = bucket, prefix.strip("/")
-        self.s3 = boto3.client("s3", endpoint_url=endpoint_url or None, region_name=region or None)
+        # SigV4 always: R2 needs it, and it makes the bucket enforce the signed upload size.
+        self.s3 = boto3.client("s3", endpoint_url=endpoint_url or None, region_name=region or ("auto" if endpoint_url else None),
+                               config=Config(signature_version="s3v4"))
 
     def _k(self, key: str) -> str:
         return f"{self.prefix}/{key}" if self.prefix else key
