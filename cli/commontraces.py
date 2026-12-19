@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""cpl: find your agent traces, scrub them on your own machine, and share them.
+"""commontraces: find your agent traces, scrub them on your own machine, and share them.
 
-  cpl list                         sessions found on this machine
-  cpl prep 3                       scrub + convert session 3 from `list`
-  cpl prep path/to/session.jsonl   ...or any session file
-  cpl publish 3f2a.cleaned.jsonl --title "Fix flaky test"
+  commontraces list                         sessions found on this machine
+  commontraces prep 3                       scrub + convert session 3 from `list`
+  commontraces prep path/to/session.jsonl   ...or any session file
+  commontraces publish 3f2a.cleaned.jsonl --title "Fix flaky test"
 
 Nothing leaves your machine until `publish`, and that only saves a private
 draft you review on the site. Stdlib only. `--model` also needs
@@ -687,8 +687,8 @@ def prep(path: str, use_model: bool) -> tuple[str, Redactor, str]:
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="cpl", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--version", action="version", version=f"cpl {__version__}")
+    ap = argparse.ArgumentParser(prog="commontraces", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", action="version", version=f"commontraces {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
     ls = sub.add_parser("list", help="list sessions on this machine, newest first")
     ls.add_argument("--all", action="store_true", help="include subagent runs")
@@ -702,8 +702,8 @@ def main(argv=None):
     u.add_argument("--title", required=True)
     u.add_argument("--notes", default="")
     u.add_argument("--outcome", choices=["worked", "partly", "failed", "unsure"], default="unsure")
-    u.add_argument("--site", default=os.environ.get("CPL_SITE", "http://localhost:8000"))
-    u.add_argument("--token", default=os.environ.get("CPL_TOKEN"))
+    u.add_argument("--site", default=os.environ.get("COMMONTRACES_SITE", "https://commontraces.org"))
+    u.add_argument("--token", default=os.environ.get("COMMONTRACES_TOKEN"))
     a = ap.parse_args(argv)
 
     if a.cmd == "list":
@@ -711,7 +711,7 @@ def main(argv=None):
         for i, (h, p, s) in enumerate(found[:a.n], 1):
             print(f"{i:4d}  {h:14s} {s / 1024:8.0f} KB  {p}")
         if not found:
-            print("No sessions found. Pass a file path to `cpl prep` instead.")
+            print("No sessions found. Pass a file path to `commontraces prep` instead.")
         return 0
     if a.cmd == "prep":
         path = a.target
@@ -733,7 +733,7 @@ def main(argv=None):
         return 0
     if a.cmd == "publish":
         if not a.token:
-            sys.exit("Set CPL_TOKEN to the token on your profile page, or pass --token.")
+            sys.exit("Set COMMONTRACES_TOKEN to the token on your profile page, or pass --token.")
         with open(a.file, encoding="utf-8") as f:
             content = f.read()
         site = a.site.rstrip("/")

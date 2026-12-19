@@ -1,4 +1,4 @@
-"""commonplace: a public commons for agent traces.
+"""commontraces: a public commons for agent traces.
 
 One process, server-rendered pages. Metadata and the search index live in
 Postgres (or SQLite locally); trace files live in a bucket (or a local folder).
@@ -24,13 +24,13 @@ from fastapi.templating import Jinja2Templates
 
 ROOT = Path(__file__).parent
 sys.path.insert(0, str(ROOT.parent / "cli"))
-import cpl  # noqa: E402  (the cli's redaction rules and importers)
+import commontraces as ct  # noqa: E402  (the cli's redaction rules and importers)
 import db as dblib  # noqa: E402
 import storage  # noqa: E402
 
 DATA = Path(os.environ.get("CP_DATA_DIR", ROOT / "data"))
 SECRET = os.environ.get("CP_SECRET") or secrets.token_hex(32)
-SITE_NAME = os.environ.get("CP_NAME", "commonplace")
+SITE_NAME = os.environ.get("CP_NAME", "commontraces")
 SOURCE_URL = os.environ.get("CP_SOURCE_URL", "https://github.com/")
 # Public address of the bucket (e.g. an R2 custom domain). When set, trace pages,
 # downloads and the full export are read straight from the bucket, not the server.
@@ -61,7 +61,7 @@ async def only_through_proxy(request: Request, call_next):
 app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
 tpl = Jinja2Templates(directory=ROOT / "templates")
 
-db = dblib.from_env(str(DATA / "commonplace.db"))
+db = dblib.from_env(str(DATA / "commontraces.db"))
 db.init()
 store = storage.from_env(str(DATA / "blobs"))
 
@@ -342,12 +342,12 @@ def submit_page(request: Request):
 
 @app.get("/rules.json")
 def rules():
-    return JSONResponse(cpl.rules_json())
+    return JSONResponse(ct.rules_json())
 
 
-@app.get("/cpl.py")
+@app.get("/commontraces.py")
 def cli_file():
-    return FileResponse(ROOT.parent / "cli" / "cpl.py", media_type="text/x-python")
+    return FileResponse(ROOT.parent / "cli" / "commontraces.py", media_type="text/x-python")
 
 
 # ---------------------------------------------------------------------------
@@ -444,7 +444,7 @@ UPLOAD_TYPE = "application/x-ndjson"
 async def api_upload(request: Request):
     """Step one of a direct upload: hand out a short-lived URL for the bucket.
 
-    The browser (or cpl) PUTs the cleaned file straight to the bucket, then calls
+    The browser (or the cli) PUTs the cleaned file straight to the bucket, then calls
     /api/draft with the key. The file never passes through this server on the way in.
     Without a bucket, this returns 404 and clients send the file to /api/draft instead.
     """
@@ -502,7 +502,7 @@ async def api_draft(request: Request):
         content = take_upload(u, d["key"]) if d.get("key") else (d.get("content") or "")
         kind = "artifact" if d.get("kind") == "artifact" else "trace"
         outcome = d.get("outcome") if d.get("outcome") in ("worked", "partly", "failed", "unsure") else "unsure"
-        leftover = cpl.scan_secrets(content)
+        leftover = ct.scan_secrets(content)
         if leftover:
             lines = sorted({h["line"] for h in leftover})[:10]
             raise HTTPException(422, f"this still looks like it has secrets ({', '.join(sorted({h['rule'] for h in leftover}))}) on lines {lines}. Redact them and try again.")
@@ -511,7 +511,7 @@ async def api_draft(request: Request):
         search_text = content[:100_000]
         if kind == "trace":
             try:
-                harness, model, msgs = cpl.detect_and_convert(content)
+                harness, model, msgs = ct.detect_and_convert(content)
             except ValueError as e:
                 raise HTTPException(400, f"couldn't read this as a trace: {e}. Upload it as an artifact instead.")
             n_msgs = len(msgs)
@@ -519,9 +519,9 @@ async def api_draft(request: Request):
             if n_msgs < 2 or not any(m["role"] == "assistant" for m in msgs):
                 raise HTTPException(400, "a trace needs at least one user message and one model reply")
             harness = d.get("harness") or harness
-            content = cpl.to_sts(harness, model, msgs, title)
+            content = ct.to_sts(harness, model, msgs, title)
             search_text = "\n".join(m.get("content") or "" for m in msgs if m["role"] in ("user", "assistant"))[:100_000]
-            if cpl.scan_secrets(content):  # conversion can join split strings
+            if ct.scan_secrets(content):  # conversion can join split strings
                 raise HTTPException(422, "secrets found after conversion; redact and try again")
         sha = hashlib.sha256(re.sub(r'"id":\s*"[0-9a-f]+"', "", content).encode()).hexdigest()
         if c.execute("select 1 from items where sha=?", (sha,)).fetchone():
@@ -582,7 +582,7 @@ def comment(request: Request, iid: int, text: str = Form(...), step: str = Form(
             return RedirectResponse(f"/item/{iid}", 303)
         if limited(f"comment:{u['id']}", 20, 3600):
             raise HTTPException(429, "slow down a little: 20 comments an hour")
-        if cpl.scan_secrets(text):
+        if ct.scan_secrets(text):
             raise HTTPException(422, "that comment looks like it contains a secret")
         st = int(step) if step.isdigit() else None
         vd = verdict if verdict in ("good", "bad", "fix") else None

@@ -18,7 +18,7 @@
 <p>There'd be nothing to sell. It's public and free the moment you publish it, to us as much as anyone. Your original files never reach us either: cleaning happens on your computer, and we only get the cleaned version. Beyond that we keep a username and a password hash. We don't ask for your email.</p>
 
 <h2>How does the cleaning work?</h2>
-<p>Pattern rules catch API keys, tokens, private keys, passwords in URLs, cookies, emails, phone numbers, card numbers, public IPs and your username in file paths. Optionally, a small open model (<a href="https://huggingface.co/openai/privacy-filter">openai/privacy-filter</a>) looks for names and addresses. Both run in your browser or in <a href="/cpl.py">the cli</a>. Each value gets a stable placeholder like <code>[EMAIL_1]</code>, so the trace still reads right.</p>
+<p>Pattern rules catch API keys, tokens, private keys, passwords in URLs, cookies, emails, phone numbers, card numbers, public IPs and your username in file paths. Optionally, a small open model (<a href="https://huggingface.co/openai/privacy-filter">openai/privacy-filter</a>) looks for names and addresses. Both run in your browser or in <a href="/commontraces.py">the cli</a>. Each value gets a stable placeholder like <code>[EMAIL_1]</code>, so the trace still reads right.</p>
 <p>It's not perfect. Rules are good at keys and bad at names, and the model is the other way round. You see the cleaned text before you save it and again as a draft before it goes public. You're the last check.</p>
 
 <h2>What if a secret gets through?</h2>
@@ -31,7 +31,7 @@
 <p>That's on you. Some model providers limit what their outputs can be used for, so read their terms. And don't share work sessions your employer hasn't okayed. Each trace records which agent and model made it, so people can filter by source.</p>
 
 <h2>Which agents work?</h2>
-<p>Claude Code, Codex, Gemini CLI, Qwen Code, GitHub Copilot CLI, Cline, Roo Code, Kilo, Continue and Pi. Upload the session file as it is. Run <code>python3 <a href="/cpl.py">cpl.py</a> list</code> to find the ones on your machine. Everything is stored in <a href="https://huggingface.co/docs/hub/en/session-traces-format">Hugging Face's trace format</a>, so downloads open in their trace viewer.</p>
+<p>Claude Code, Codex, Gemini CLI, Qwen Code, GitHub Copilot CLI, Cline, Roo Code, Kilo, Continue and Pi. Upload the session file as it is. Run <code>python3 <a href="/commontraces.py">commontraces.py</a> list</code> to find the ones on your machine. Everything is stored in <a href="https://huggingface.co/docs/hub/en/session-traces-format">Hugging Face's trace format</a>, so downloads open in their trace viewer.</p>
 <p>We drop the instructions agents quietly add to your messages, like CLAUDE.md and AGENTS.md, and metadata like your working directory and git branch.</p>
 
 <h2>Do you review uploads?</h2>

@@ -1,6 +1,6 @@
 # Deploying
 
-One way to run commonplace in public: the app on [Railway](https://railway.com), the database on [Supabase](https://supabase.com), trace files on [Cloudflare R2](https://developers.cloudflare.com/r2/), and Cloudflare in front. Uploads and downloads go straight between browsers and R2, so the app server only sends HTML.
+One way to run commontraces in public: the app on [Railway](https://railway.com), the database on [Supabase](https://supabase.com), trace files on [Cloudflare R2](https://developers.cloudflare.com/r2/), and Cloudflare in front. Uploads and downloads go straight between browsers and R2, so the app server only sends HTML.
 
 You need a domain on Cloudflare (Cloudflare Registrar can sell you one, or move its DNS there). Below, `commontraces.org` is the site and `files.commontraces.org` is the bucket (swap in your own if you fork this).
 

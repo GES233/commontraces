@@ -14,7 +14,7 @@
   <div class="dim">Both are off unless you turn them on. Turning on the second puts your name on every trace you've published, including old ones. Counts go up when you publish, so someone watching closely could guess which new traces are yours.</div></td></tr>
 <tr><td>cli token</td><td>{% if u.api_token %}<code>{{ u.api_token }}</code>{% endif %}
   <form class="inline" method="post" action="/user/token"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">{{ 'new token' if u.api_token else 'make a token' }}</button></form>
-  <div class="dim">For <a href="/cpl.py">cpl.py</a>: <code>CPL_TOKEN=… python3 cpl.py publish file.redacted.jsonl --title "…"</code>. Uploads land as drafts you review here.</div></td></tr>{% endif %}
+  <div class="dim">For <a href="/commontraces.py">commontraces.py</a>: <code>COMMONTRACES_TOKEN=… python3 commontraces.py publish file.redacted.jsonl --title "…"</code>. Uploads land as drafts you review here.</div></td></tr>{% endif %}
 </table>
 {% if own or u.show_traces %}
 <h2>{{ 'Your traces' if own else 'Traces' }}</h2>

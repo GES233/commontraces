@@ -26,4 +26,4 @@ def test_s3():
     os.environ.update(AWS_ACCESS_KEY_ID="x", AWS_SECRET_ACCESS_KEY="x", AWS_DEFAULT_REGION="us-east-1")
     with moto.mock_aws():
         boto3.client("s3").create_bucket(Bucket="cp-test")
-        roundtrip(storage.S3Store("cp-test", "commonplace"))
+        roundtrip(storage.S3Store("cp-test", "commontraces"))

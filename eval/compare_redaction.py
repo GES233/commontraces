@@ -3,7 +3,7 @@
   python eval/compare_redaction.py --n 20 --out eval/out
 
 Methods (each skipped if its dependency is missing):
-  rules           cpl.py pattern rules
+  rules           commontraces.py pattern rules
   privacy_filter  openai/privacy-filter (transformers, CPU)
   rules+pf        both
   gitleaks        gitleaks binary on PATH (secrets only)
@@ -33,7 +33,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "cli"))
-import cpl  # noqa: E402
+import commontraces as ct  # noqa: E402
 
 rng = random.Random(0)
 
@@ -87,7 +87,7 @@ def plant(sts: str) -> tuple[str, list[tuple[str, str]]]:
 
 # ---------------------------------------------------------------- methods
 def m_rules(text):
-    r = cpl.Redactor()
+    r = ct.Redactor()
     return r.apply_rules(text), [f["label"] for f in r.findings]
 
 
@@ -103,20 +103,20 @@ def pf_values(text):
     for i in range(0, len(text), 6000):
         part = text[i:i + 6200]
         for e in _pf(part):
-            lab = cpl.MODEL_LABELS.get(e.get("entity_group", ""))
+            lab = ct.MODEL_LABELS.get(e.get("entity_group", ""))
             if lab and lab != "DATE" and e["score"] >= 0.85:
                 vals.append((part[e["start"]:e["end"]], lab))
     return vals
 
 
 def m_pf(text):
-    r = cpl.Redactor()
+    r = ct.Redactor()
     out = r.apply_values(text, pf_values(text), "privacy-filter")
     return out, [f["label"] for f in r.findings]
 
 
 def m_rules_pf(text):
-    r = cpl.Redactor()
+    r = ct.Redactor()
     out = r.apply_rules(text)
     out = r.apply_values(out, pf_values(out), "privacy-filter")
     return out, [f["label"] for f in r.findings]
@@ -130,7 +130,7 @@ def m_gitleaks(text):
         subprocess.run(["gitleaks", "detect", "--no-git", "--source", str(p), "--report-format", "json",
                         "--report-path", str(rep), "--no-banner", "--exit-code", "0"], capture_output=True)
         hits = json.loads(rep.read_text() or "[]") if rep.exists() else []
-    r = cpl.Redactor()
+    r = ct.Redactor()
     return r.apply_values(text, [(h["Secret"], "SECRET") for h in hits if h.get("Secret")], "gitleaks"), ["SECRET"] * len(hits)
 
 
@@ -148,7 +148,7 @@ def m_presidio(text):
         for res in _presidio.analyze(text=part, language="en"):
             if res.score >= 0.6 and res.entity_type not in ("DATE_TIME", "URL", "NRP"):
                 vals.append((part[res.start:res.end], res.entity_type))
-    r = cpl.Redactor()
+    r = ct.Redactor()
     return r.apply_values(text, vals, "presidio"), [v[1] for v in vals]
 
 
@@ -166,7 +166,7 @@ def m_gliner(text):
         part = text[i:i + 1600]
         for e in _gliner.predict_entities(part, GLINER_LABELS, threshold=0.5):
             vals.append((e["text"], e["label"].upper().replace(" ", "_")))
-    r = cpl.Redactor()
+    r = ct.Redactor()
     return r.apply_values(text, vals, "gliner"), [v[1] for v in vals]
 
 
@@ -188,7 +188,7 @@ def available(dep):
 
 def sessions(n, max_bytes):
     files = []
-    for h, pats in cpl.SOURCES.items():
+    for h, pats in ct.SOURCES.items():
         for pat in pats:
             for p in glob.glob(pat, recursive=True):
                 s = os.path.getsize(p)
@@ -199,11 +199,11 @@ def sessions(n, max_bytes):
     out = []
     for _, h, p in files:
         try:
-            harness, model, msgs = cpl.detect_and_convert(Path(p).read_text(errors="replace"))
+            harness, model, msgs = ct.detect_and_convert(Path(p).read_text(errors="replace"))
         except ValueError:
             continue
         if len(msgs) >= 4:
-            out.append(cpl.to_sts(harness, model, msgs))
+            out.append(ct.to_sts(harness, model, msgs))
         if len(out) >= n:
             break
     return out

@@ -2,7 +2,8 @@ import json, os, re, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 os.environ["CP_DATA_DIR"] = tempfile.mkdtemp()
 from fastapi.testclient import TestClient
-import app as A, cpl
+import app as A
+import commontraces as ct
 
 def trace(extra=""):
     rows = [{"type":"user","sessionId":"s","uuid":"1","cwd":"/Users/jane/p","message":{"role":"user","content":"fix the bug "+extra}},
@@ -74,7 +75,7 @@ def test_daily_cap_and_token():
     c.post("/user/token", data={"csrf": cc})
     tok = re.search(r"<code>(cpl_[^<]+)</code>", c.get("/user/carol").text).group(1)
     anon = TestClient(A.app)
-    sts = cpl.to_sts("pi", "m", [{"role":"user","content":"a"},{"role":"assistant","content":"b"}])
+    sts = ct.to_sts("pi", "m", [{"role":"user","content":"a"},{"role":"assistant","content":"b"}])
     r = anon.post("/api/draft", json={"title": "via cli", "content": sts}, headers={"Authorization": f"Bearer {tok}"})
     assert r.status_code == 200, r.text
 
