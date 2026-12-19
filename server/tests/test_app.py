@@ -158,3 +158,16 @@ def test_direct_upload(monkeypatch):
 def test_upload_needs_bucket():
     g, cg = client("gwen")
     assert g.post("/api/upload", json={"bytes": 10}, headers={"X-CSRF": cg}).status_code == 404
+
+
+def test_proxy_settings(monkeypatch):
+    c = TestClient(A.app)
+    monkeypatch.setattr(A, "ORIGIN_SECRET", "s3cret")
+    assert c.get("/faq").status_code == 404
+    assert c.get("/faq", headers={"X-Origin-Auth": "s3cret"}).status_code == 200
+    monkeypatch.setattr(A, "ORIGIN_SECRET", "")
+    from starlette.requests import Request
+    req = lambda h: Request({"type": "http", "headers": [(k.lower().encode(), v.encode()) for k, v in h.items()], "client": ("10.0.0.1", 1)})
+    assert A.client_ip(req({"X-Forwarded-For": "203.0.113.9"})) == "10.0.0.1"  # never trusted
+    monkeypatch.setattr(A, "CLIENT_IP_HEADER", "CF-Connecting-IP")
+    assert A.client_ip(req({"CF-Connecting-IP": "198.51.100.7"})) == "198.51.100.7"

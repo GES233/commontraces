@@ -39,11 +39,24 @@ EXPORT_KEY = "exports/all.jsonl.gz"
 # Optional Cloudflare Turnstile bot check on sign-up. Both empty means off.
 TURNSTILE_SITEKEY = os.environ.get("CP_TURNSTILE_SITEKEY", "")
 TURNSTILE_SECRET = os.environ.get("CP_TURNSTILE_SECRET", "")
+# Behind a proxy, the header that holds the visitor's address (e.g. CF-Connecting-IP).
+# Only trust it if every request comes through that proxy: see CP_ORIGIN_SECRET.
+CLIENT_IP_HEADER = os.environ.get("CP_CLIENT_IP_HEADER", "")
+# If set, requests must carry X-Origin-Auth with this value. Have the proxy add it
+# (a Cloudflare request header rule), so nobody can reach the app around the proxy.
+ORIGIN_SECRET = os.environ.get("CP_ORIGIN_SECRET", "")
 MAX_BYTES = 10 * 1024 * 1024
 DRAFT_TTL = 24 * 3600
 FLAGS_TO_HIDE = 3
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.middleware("http")
+async def only_through_proxy(request: Request, call_next):
+    if ORIGIN_SECRET and not hmac.compare_digest(request.headers.get("x-origin-auth", ""), ORIGIN_SECRET):
+        return PlainTextResponse("not found", status_code=404)
+    return await call_next(request)
 app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
 tpl = Jinja2Templates(directory=ROOT / "templates")
 
@@ -55,6 +68,15 @@ store = storage.from_env(str(DATA / "blobs"))
 # helpers
 # ---------------------------------------------------------------------------
 _hits: dict[str, list[float]] = defaultdict(list)
+
+
+def client_ip(request: Request) -> str:
+    """The visitor's address, for rate limits. Never taken from X-Forwarded-For, which clients can fake."""
+    if CLIENT_IP_HEADER:
+        v = request.headers.get(CLIENT_IP_HEADER, "").strip()
+        if v:
+            return v
+    return request.client.host if request.client else "?"
 
 
 def limited(key: str, n: int, window: float) -> bool:
@@ -350,7 +372,7 @@ def start_session(c, uid: int, next: str):
 
 @app.post("/login")
 def login(request: Request, name: str = Form(...), pw: str = Form(...), next: str = Form("/")):
-    ip = request.client.host if request.client else "?"
+    ip = client_ip(request)
     if limited("login:" + ip, 20, 3600):
         return RedirectResponse("/login?err=too+many+tries,+wait+an+hour", 303)
     with db() as c:
@@ -377,7 +399,7 @@ def human(token: str, ip: str) -> bool:
 @app.post("/signup")
 def signup(request: Request, name: str = Form(...), pw: str = Form(...), next: str = Form("/"),
            cf_turnstile_response: str = Form("", alias="cf-turnstile-response")):
-    ip = request.client.host if request.client else "?"
+    ip = client_ip(request)
     if not NAME_RX.match(name):
         return RedirectResponse("/login?err=names+are+2-20+letters,+digits,+-+or+_", 303)
     if len(pw) < 8:

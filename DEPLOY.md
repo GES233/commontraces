@@ -56,9 +56,12 @@ In Cloudflare, **Turnstile → Add widget** for `example.org`. Note the site key
    | `CP_NAME` | the site's name |
    | `CP_SOURCE_URL` | this repo's URL |
    | `CP_TURNSTILE_SITEKEY`, `CP_TURNSTILE_SECRET` | from step 3, optional |
+   | `CP_CLIENT_IP_HEADER` | `CF-Connecting-IP` |
+   | `CP_ORIGIN_SECRET` | another `openssl rand -hex 32` |
 
 3. **Settings → Networking → Custom domain:** add `example.org`. Railway shows a CNAME target; add it in Cloudflare DNS with the proxy on (orange cloud).
-4. Deploy. **Sign up straight away: the first account becomes the admin.**
+4. In Cloudflare, **Rules → Transform Rules → Modify Request Header:** for `example.org`, set the header `X-Origin-Auth` to your `CP_ORIGIN_SECRET`. With that, the app answers only requests that came through Cloudflare, including its own `*.up.railway.app` address, so visitors can't fake the address the rate limits use.
+5. Deploy. **Sign up straight away: the first account becomes the admin.**
 
 ## 5. Nightly export
 
