@@ -2,7 +2,7 @@
 
 One way to run commonplace in public: the app on [Railway](https://railway.com), the database on [Supabase](https://supabase.com), trace files on [Cloudflare R2](https://developers.cloudflare.com/r2/), and Cloudflare in front. Uploads and downloads go straight between browsers and R2, so the app server only sends HTML.
 
-You need a domain on Cloudflare. Below, `example.org` is the site and `files.example.org` is the bucket.
+You need a domain on Cloudflare (Cloudflare Registrar can sell you one, or move its DNS there). Below, `commontraces.org` is the site and `files.commontraces.org` is the bucket (swap in your own if you fork this).
 
 ## 1. Supabase (database)
 
@@ -14,14 +14,14 @@ The app creates its tables on start. Row level security is on for every table wi
 
 ## 2. R2 (trace files)
 
-1. Create a bucket, e.g. `commonplace`.
-2. **Settings → Custom Domains:** connect `files.example.org`. This is `CP_PUBLIC_URL`. (Don't use the `r2.dev` address in production; it's rate limited.)
+1. Create a bucket, e.g. `commontraces`.
+2. **Settings → Custom Domains:** connect `files.commontraces.org`. This is `CP_PUBLIC_URL`. (Don't use the `r2.dev` address in production; it's rate limited.)
 3. **Settings → CORS policy:**
 
    ```json
    [
      {
-       "AllowedOrigins": ["https://example.org"],
+       "AllowedOrigins": ["https://commontraces.org"],
        "AllowedMethods": ["GET", "PUT"],
        "AllowedHeaders": ["Content-Type"],
        "MaxAgeSeconds": 3600
@@ -34,7 +34,7 @@ The app creates its tables on start. Row level security is on for every table wi
 
 ## 3. Turnstile (optional bot check on sign-up)
 
-In Cloudflare, **Turnstile → Add widget** for `example.org`. Note the site key and secret key.
+In Cloudflare, **Turnstile → Add widget** for `commontraces.org`. Note the site key and secret key.
 
 ## 4. Railway (app)
 
@@ -47,20 +47,20 @@ In Cloudflare, **Turnstile → Add widget** for `example.org`. Note the site key
    | `CP_SECRET` | output of `openssl rand -hex 32` |
    | `CP_SECURE` | `1` |
    | `DATABASE_URL` | from step 1 |
-   | `CP_BUCKET` | `commonplace` |
+   | `CP_BUCKET` | `commontraces` |
    | `CP_S3_ENDPOINT` | `https://<account id>.r2.cloudflarestorage.com` |
    | `CP_S3_REGION` | `auto` |
    | `AWS_ACCESS_KEY_ID` | from step 2 |
    | `AWS_SECRET_ACCESS_KEY` | from step 2 |
-   | `CP_PUBLIC_URL` | `https://files.example.org` |
-   | `CP_NAME` | the site's name |
+   | `CP_PUBLIC_URL` | `https://files.commontraces.org` |
+   | `CP_NAME` | `commontraces` |
    | `CP_SOURCE_URL` | this repo's URL |
    | `CP_TURNSTILE_SITEKEY`, `CP_TURNSTILE_SECRET` | from step 3, optional |
    | `CP_CLIENT_IP_HEADER` | `CF-Connecting-IP` |
    | `CP_ORIGIN_SECRET` | another `openssl rand -hex 32` |
 
-3. **Settings → Networking → Custom domain:** add `example.org`. Railway shows a CNAME target; add it in Cloudflare DNS with the proxy on (orange cloud).
-4. In Cloudflare, **Rules → Transform Rules → Modify Request Header:** for `example.org`, set the header `X-Origin-Auth` to your `CP_ORIGIN_SECRET`. With that, the app answers only requests that came through Cloudflare, including its own `*.up.railway.app` address, so visitors can't fake the address the rate limits use.
+3. **Settings → Networking → Custom domain:** add `commontraces.org`. Railway shows a CNAME target; add it in Cloudflare DNS with the proxy on (orange cloud).
+4. In Cloudflare, **Rules → Transform Rules → Modify Request Header:** for `commontraces.org`, set the header `X-Origin-Auth` to your `CP_ORIGIN_SECRET`. With that, the app answers only requests that came through Cloudflare, including its own `*.up.railway.app` address, so visitors can't fake the address the rate limits use.
 5. Deploy. **Sign up straight away: the first account becomes the admin.**
 
 ## 5. Nightly export
