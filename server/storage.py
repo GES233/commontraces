@@ -96,6 +96,18 @@ class S3Store:
             params["ResponseContentDisposition"] = f'attachment; filename="{filename}"'
         return self.s3.generate_presigned_url("get_object", ExpiresIn=expires, Params=params)
 
+    def sweep(self, prefix: str, older_than: float) -> int:
+        """Delete what's under prefix and older than that many seconds. Returns how many."""
+        from datetime import datetime, timedelta, timezone
+        cutoff = datetime.now(timezone.utc) - timedelta(seconds=older_than)
+        n = 0
+        for page in self.s3.get_paginator("list_objects_v2").paginate(Bucket=self.bucket, Prefix=self._k(prefix)):
+            for o in page.get("Contents", []):
+                if o["LastModified"] < cutoff:
+                    self.s3.delete_object(Bucket=self.bucket, Key=o["Key"])
+                    n += 1
+        return n
+
     def size(self, key: str) -> int:
         return self.s3.head_object(Bucket=self.bucket, Key=self._k(key))["ContentLength"]
 

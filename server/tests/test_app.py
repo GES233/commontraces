@@ -350,6 +350,12 @@ def test_drafts_come_straight_from_the_bucket(monkeypatch):
         d.post(f"/item/{iid}/publish", data={"csrf": cd, "ack": "yes"})
         assert 'data-src="https://files.example.org/traces/' in d.get(f"/item/{iid}").text
         assert A.write_export() >= 1 and boto3.client("s3").head_object(Bucket="cp-drafts", Key=A.EXPORT_KEY)["ContentLength"] > 0
+        # an upload that never became a draft is swept once it's a day old, and nothing else is
+        A.store.put("incoming/7/abandoned.jsonl", b"{}")
+        assert A.store.sweep("incoming/", 86400) == 0 and A.store.size("incoming/7/abandoned.jsonl") == 2
+        keys = lambda: {o["Key"] for o in boto3.client("s3").list_objects_v2(Bucket="cp-drafts").get("Contents", [])}
+        before = keys()
+        assert A.store.sweep("incoming/", -60) == 1 and before - keys() == {"incoming/7/abandoned.jsonl"}
 
 
 def test_change_password():

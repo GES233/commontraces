@@ -393,15 +393,21 @@ _export_due = threading.Event()
 def _housekeeping():
     """Runs in the background of a live server, once at start and then every hour.
     Drafts past their 24 hours are deleted, so that promise doesn't wait for the next
-    upload. With a public bucket, the export is rewritten daily, and a few minutes
+    upload, and so are uploads that never became a draft. With a public bucket, the export is rewritten daily, and a few minutes
     after a published trace is deleted or hidden, so a takedown reaches it too."""
     exported = 0.0
     while True:
         try:
             with db() as c:
                 cleanup(c)
+            if hasattr(store, "sweep"):
+                # Uploads that were sent to the bucket and never saved as a draft. A lifecycle
+                # rule on the bucket does the same; this doesn't depend on someone having set it.
+                gone = store.sweep("incoming/", DRAFT_TTL)
+                if gone:
+                    print(f"removed {gone} abandoned uploads", file=sys.stderr, flush=True)
         except Exception as e:  # the next round tries again
-            print(f"draft cleanup failed: {e!r}", file=sys.stderr, flush=True)
+            print(f"cleanup failed: {e!r}", file=sys.stderr, flush=True)
         if PUBLIC_URL and EXPORT_HOURS > 0 and (_export_due.is_set() or time.time() - exported >= EXPORT_HOURS * 3600):
             _export_due.clear()
             try:

@@ -29,7 +29,7 @@ The app creates its tables on start. Row level security is on for every table wi
    ]
    ```
 
-4. **Settings → Object lifecycle rules:** add a rule for prefix `incoming/` that deletes objects after 1 day. These are uploads that were never saved as drafts.
+4. **Settings → Object lifecycle rules** (a backstop): add a rule for prefix `incoming/` that deletes objects after 1 day. These are uploads that were never saved as drafts. The site deletes them itself every hour, so this only matters while the site is down.
 5. **R2 → Manage API tokens:** create a token with **Object Read & Write** on this bucket only. Note the access key ID, the secret, and the S3 endpoint (`https://<account id>.r2.cloudflarestorage.com`).
 
 ## 3. Turnstile (optional bot check on sign-up)
