@@ -15,6 +15,7 @@
   uv run eval/flag_review.py                 # the 3 newest sessions that fit
   uv run eval/flag_review.py 4 12 ~/x.jsonl  # by number from `commontraces list`, or by path
   python3 eval/flag_review.py --serve        # serve the pages already made, on this machine only
+  python3 eval/flag_review.py --serve --bind "$(tailscale ip -4)"   # or to your own devices
 
 Each session is cleaned with the rules, then openai/privacy-filter reads the
 result exactly as `commontraces --model` does. The page shows the session with
@@ -230,9 +231,9 @@ def write_private(path: Path, text: str):
         f.write(text)
 
 
-def serve(out: Path, port: int):
-    """Serve the pages on this machine only, under a path nobody can guess, so a page
-    reached through a tunnel or a proxy still needs its link."""
+def serve(out: Path, port: int, bind: str = "127.0.0.1"):
+    """Serve the pages under a path nobody can guess, on this machine only unless
+    bind names another of its addresses, such as its Tailscale one."""
     tok_file = out / ".token"
     if not tok_file.exists():
         write_private(tok_file, secrets.token_urlsafe(18))
@@ -267,8 +268,8 @@ def serve(out: Path, port: int):
         def log_message(self, *a):
             pass
 
-    print(f"http://127.0.0.1:{port}/{token}/   (ctrl-c stops it)")
-    http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+    print(f"http://{bind}:{port}/{token}/   (ctrl-c stops it)")
+    http.server.ThreadingHTTPServer((bind, port), Handler).serve_forever()
 
 
 def main():
@@ -277,8 +278,9 @@ def main():
     ap.add_argument("-n", type=int, default=3, help="with no sessions named: how many of the newest to take")
     ap.add_argument("--max-kb", type=int, default=300, help="with no sessions named: skip sessions bigger than this once cleaned")
     ap.add_argument("--out", default=str(HERE / "out" / "flags"))
-    ap.add_argument("--serve", action="store_true", help="serve the pages on 127.0.0.1 when done (alone: serve what's there)")
+    ap.add_argument("--serve", action="store_true", help="serve the pages when done (alone: serve what's there)")
     ap.add_argument("--port", type=int, default=4670)
+    ap.add_argument("--bind", default="127.0.0.1", help="address to serve on. Give this machine's Tailscale address to read the pages from your other devices")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -302,7 +304,7 @@ def main():
         write_private(out / "index.html", index_page(rows))
         print(f"Open {out / 'index.html'}, or run this again with --serve.")
     if a.serve:
-        serve(out, a.port)
+        serve(out, a.port, a.bind)
 
 
 if __name__ == "__main__":
