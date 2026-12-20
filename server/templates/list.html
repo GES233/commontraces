@@ -19,9 +19,9 @@
 <ol class="items" start="{{ start + 1 }}">
 {% for it in items %}
 <li>
-  <a href="/item/{{ it.id }}">{{ it.title }}</a>
+  <a href="/item/{{ ref(it) }}">{{ it.title }}</a>
   <span class="dim">{% if it.kind == 'artifact' %}artifact{% else %}{{ it.harness or 'trace' }}{% if it.model %} · {{ it.model }}{% endif %} · {{ it.n_msgs }} steps{% endif %}{% if it.outcome != 'unsure' %} · <span class="o-{{ it.outcome }}">{{ it.outcome }}</span>{% endif %}</span>
-  <div class="meta">{{ ago(it.published or it.created) }} | <a href="/item/{{ it.id }}#comments">{{ it.n_comments }} feedback</a>{% if me and me.id == it.user_id %} · yours{% endif %}</div>
+  <div class="meta">{{ ago(it.published or it.created) }} | <a href="/item/{{ ref(it) }}#comments">{{ it.n_comments }} feedback</a>{% if me and me.id == it.user_id %} · yours{% endif %}</div>
 </li>
 {% endfor %}
 </ol>

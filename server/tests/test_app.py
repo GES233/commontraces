@@ -108,13 +108,13 @@ def test_public_bucket(monkeypatch):
     d, cd = client("dana")
     iid = d.post("/api/draft", json={"title": "public bucket", "content": trace("bucket")}, headers={"X-CSRF": cd}).json()["id"]
     with A.db() as c:
-        draft_key = c.execute("select blob_key from items where id=?", (iid,)).fetchone()["blob_key"]
+        draft_key = c.execute("select blob_key from items where pid=?", (iid,)).fetchone()["blob_key"]
     assert draft_key.startswith("drafts/")
-    assert 'data-src="/item/%d.jsonl"' % iid in d.get(f"/item/{iid}").text      # drafts come from the server
+    assert 'data-src="/item/%s.jsonl"' % iid in d.get(f"/item/{iid}").text      # drafts come from the server
     assert d.get(f"/item/{iid}.jsonl").status_code == 200
     d.post(f"/item/{iid}/publish", data={"csrf": cd, "ack": "yes"})
     with A.db() as c:
-        key = c.execute("select blob_key from items where id=?", (iid,)).fetchone()["blob_key"]
+        key = c.execute("select blob_key from items where pid=?", (iid,)).fetchone()["blob_key"]
     assert key.startswith("traces/") and A.storage.get_text(A.store, key).startswith('{"type": "session"')
     import pytest
     with pytest.raises(FileNotFoundError):
@@ -136,11 +136,70 @@ def test_public_bucket(monkeypatch):
         c.execute("update users set is_admin=1 where name='dana'")
     d.post(f"/item/{iid}/flag", data={"csrf": cd})
     with A.db() as c:
-        hidden = c.execute("select blob_key, dead from items where id=?", (iid,)).fetchone()
+        hidden = c.execute("select blob_key, dead from items where pid=?", (iid,)).fetchone()
     assert hidden["dead"] and hidden["blob_key"].startswith("hidden/")
     with pytest.raises(FileNotFoundError):
         A.store.get(key)
-    assert 'data-src="/item/%d.jsonl"' % iid in d.get(f"/item/{iid}").text
+    assert 'data-src="/item/%s.jsonl"' % iid in d.get(f"/item/{iid}").text
+
+
+def test_a_trace_has_a_random_id():
+    a, ca = client("idris")
+    h = {"X-CSRF": ca}
+    d = a.post("/api/draft", json={"title": "random id", "content": trace("random id")}, headers=h).json()
+    iid = d["id"]
+    assert re.fullmatch(r"[a-hjkmnp-z][a-hjkmnp-z2-9]{9}", iid) and d["review_url"] == f"/item/{iid}"
+    with A.db() as c:
+        n = c.execute("select id from items where pid=?", (iid,)).fetchone()["id"]
+    # the file you download is named after it
+    assert a.get(f"/item/{iid}.jsonl").headers["content-disposition"] == f'attachment; filename="{iid}.jsonl"'
+    # a link from before ids were random carries the row's number, and leads to the same page
+    r = a.get(f"/item/{n}", follow_redirects=False)
+    assert r.status_code == 301 and r.headers["location"] == f"/item/{iid}"
+    assert a.get(f"/item/{n}.jsonl").headers["content-disposition"] == f'attachment; filename="{iid}.jsonl"'
+    b, _ = client("ivor")
+    assert b.get(f"/item/{n}", follow_redirects=False).status_code == 404 and b.get(f"/item/{iid}").status_code == 404  # a draft is private either way
+    assert a.get("/item/nosuchid22").status_code == 404 and a.get("/item/" + "9" * 20).status_code == 404
+    # a cli from before 0.4.4 only takes numbers, so the API still answers it with the number, and takes it back
+    old = {**h, "User-Agent": "commontraces/0.4.3"}
+    assert n in [x["id"] for x in a.get("/api/me", headers=old).json()["drafts"]]
+    assert iid in [x["id"] for x in a.get("/api/me", headers=h).json()["drafts"]]
+    d2 = a.post("/api/draft", json={"title": "from an old cli", "content": trace("old cli")}, headers=old).json()
+    assert isinstance(d2["id"], int) and re.fullmatch(r"/item/[a-z2-9]{10}", d2["review_url"])
+    r = a.post(f"/api/item/{d2['id']}/publish", json={"confirm": "public"}, headers=old)
+    assert r.status_code == 200 and r.json() == {"id": d2["id"], "url": d2["review_url"], "anonymous": False}
+    r = a.post(f"/api/item/{iid}/publish", json={"confirm": "public"}, headers={**h, "User-Agent": "commontraces/0.4.4"})
+    assert r.json() == {"id": iid, "url": f"/item/{iid}", "anonymous": False}
+    # the list of everything published names it by that id, and so do the sitemap and the pages
+    line = [json.loads(l) for l in a.get("/data/index.jsonl").text.splitlines() if '"random id"' in l][0]
+    assert line["id"] == iid and line["url"].endswith(f"/item/{iid}") and line["file"].endswith(f"/item/{iid}.jsonl")
+    assert f"/item/{iid}</loc>" in a.get("/sitemap.xml").text and f'href="/item/{iid}"' in a.get("/browse").text
+    page = a.get(f"/item/{iid}").text
+    assert f'action="/item/{iid}/comment"' in page and f'href="/item/{iid}.jsonl"' in page and f"/item/{n}" not in page
+    r = a.post(f"/item/{iid}/comment", data={"csrf": ca, "text": "reads well"}, follow_redirects=False)
+    assert r.headers["location"] == f"/item/{iid}#comments"
+    assert a.post(f"/api/item/{n}/delete", json={}, headers=old).json() == {"id": n, "deleted": True, "was": "published"}
+    assert a.get(f"/item/{iid}").status_code == 404
+
+
+def test_a_database_from_before_random_ids_gets_them(tmp_path):
+    import sqlite3, db as dblib
+    path = str(tmp_path / "old.db")
+    d = dblib.DB(path)
+    d.init()
+    with d() as c:
+        c.execute("drop index items_pid")
+        for i in range(3):
+            c.execute("insert into items(kind, title, blob_key, created) values('trace', ?, ?, 1)", (f"old {i}", f"k{i}"))
+        assert [r["pid"] for r in c.execute("select pid from items").fetchall()] == [None] * 3
+    d2 = dblib.DB(path)
+    d2.init()
+    with d2() as c:
+        ids = [r["pid"] for r in c.execute("select pid from items order by id").fetchall()]
+        assert len(set(ids)) == 3 and all(re.fullmatch(r"[a-hjkmnp-z][a-hjkmnp-z2-9]{9}", x) for x in ids)
+        import pytest
+        with pytest.raises(sqlite3.IntegrityError):   # and no two traces can share one
+            c.execute("update items set pid=? where pid=?", (ids[0], ids[1]))
 
 
 def test_turnstile(monkeypatch):
@@ -389,9 +448,13 @@ def test_drafts_come_straight_from_the_bucket(monkeypatch):
         assert "/drafts/" in src and "X-Amz-Signature=" in src and "X-Amz-Expires=600" in src
         r = d.get(f"/item/{iid}.jsonl", follow_redirects=False)
         assert r.status_code == 302 and "response-content-disposition=attachment" in r.headers["location"]
+        assert f"filename%3D%22{iid}.jsonl%22" in r.headers["location"]            # the file is named after the trace's id
         assert TestClient(A.app).get(f"/item/{iid}.jsonl", follow_redirects=False).status_code == 404   # still private
         d.post(f"/item/{iid}/publish", data={"csrf": cd, "ack": "yes"})
         assert 'data-src="https://files.example.org/traces/' in d.get(f"/item/{iid}").text
+        # once it's public, anyone's download is named after its id too, where the public address would name it after its hash
+        r = TestClient(A.app).get(f"/item/{iid}.jsonl", follow_redirects=False)
+        assert r.status_code == 302 and "/traces/" in r.headers["location"] and f"filename%3D%22{iid}.jsonl%22" in r.headers["location"]
         assert A.write_export() >= 1 and boto3.client("s3").head_object(Bucket="cp-drafts", Key=A.INDEX_KEY)["ContentLength"] > 0
         # an upload that never became a draft is swept once it's a day old, and nothing else is
         A.store.put("incoming/7/abandoned.jsonl", b"{}")
@@ -436,7 +499,7 @@ def test_draft_page_keeps_the_clis_rating():
     assert '<b class="err">high</b>' in page and "commontraces check" in page and "Nothing stood out" not in page
     a.post(f"/item/{high}/publish", data={"csrf": ca, "ack": "yes"})
     with A.db() as c:                                           # the rating was for the draft page only
-        assert c.execute("select cli_privacy from items where id=?", (high,)).fetchone()["cli_privacy"] is None
+        assert c.execute("select cli_privacy from items where pid=?", (high,)).fetchone()["cli_privacy"] is None
 
 
 def test_publish_anonymously():
@@ -451,7 +514,7 @@ def test_publish_anonymously():
     assert me["drafts"][0]["anonymous"] is True
     assert a.post(f"/item/{iid}/publish", data={"csrf": ca, "ack": "yes", "anonymous": "yes"}, follow_redirects=False).status_code == 303
     with A.db() as c:
-        row = c.execute("select user_id, anonymous, published, created from items where id=?", (iid,)).fetchone()
+        row = c.execute("select user_id, anonymous, published, created from items where pid=?", (iid,)).fetchone()
     assert row["user_id"] is None and row["anonymous"] == 1
     assert row["published"] % 3600 == 0 and row["created"] == row["published"]     # no exact time to match against
     # it's public, and nothing ties it to anna: not her page, her counts, the download, or "yours"
@@ -466,7 +529,7 @@ def test_publish_anonymously():
     me = a.get("/api/me").json()
     assert (me["traces"], me["anonymous"], me["turns"], me["tokens"]) == (1, 1, 0, 0)
     with A.db() as c:
-        kept = c.execute("select prompts, auto from items where id=?", (iid,)).fetchone()
+        kept = c.execute("select prompts, auto from items where pid=?", (iid,)).fetchone()
     assert kept["prompts"] is None and kept["auto"] == 0
     # so she can't delete it; an admin can
     assert a.post(f"/item/{iid}/delete", data={"csrf": ca}, follow_redirects=False).status_code == 404
@@ -485,7 +548,7 @@ def test_publish_anonymously():
     codes = [a.post(f"/item/{i}/publish", data={"csrf": ca, "ack": "yes", "anonymous": "yes"}, follow_redirects=False).status_code for i in ids]
     assert codes == [303, 303]
     with A.db() as c:
-        assert c.execute("select user_id from items where id=?", (ids[1],)).fetchone()["user_id"] is None   # no account on it
+        assert c.execute("select user_id from items where pid=?", (ids[1],)).fetchone()["user_id"] is None   # no account on it
         admin = c.execute("select name from users where is_admin=1").fetchone()["name"]
         c.execute("update users set is_admin=1 where name='ben'")
     assert b.post(f"/item/{iid}/delete", data={"csrf": cb}, follow_redirects=False).status_code == 303
@@ -508,7 +571,7 @@ def test_the_cli_publishes_anonymously():
     assert api.post(f"/api/item/{plain}/publish", json={"confirm": "public", "anonymous": True}, headers=h).json()["anonymous"] is True
     assert api.post(f"/api/item/{named}/publish", json={"confirm": "public"}, headers=h).json()["anonymous"] is False
     with A.db() as c:
-        owners = [c.execute("select user_id from items where id=?", (i,)).fetchone()["user_id"] for i in (marked, plain, named)]
+        owners = [c.execute("select user_id from items where pid=?", (i,)).fetchone()["user_id"] for i in (marked, plain, named)]
     assert owners[0] is None and owners[1] is None and owners[2] is not None
     me = api.get("/api/me", headers=h).json()
     assert (me["traces"], me["anonymous"], me["turns"]) == (3, 2, 1) and me["tokens"] > 0   # turns and tokens: the named one only
@@ -787,32 +850,32 @@ def test_a_draft_shows_what_you_asked_and_lasts_a_week():
     cut = re.search(r'<a href="#s3">(ask 1 about drafts view: [^<]*)</a>', draft).group(1)
     assert cut.endswith(" …") and len(cut) <= 302 and "It's deleted in 6 days" in draft
     with A.db() as c:
-        row = c.execute("select prompts, n_turns, n_tokens from items where id=?", (iid,)).fetchone()
+        row = c.execute("select prompts, n_turns, n_tokens from items where pid=?", (iid,)).fetchone()
     assert [n for n, _ in json.loads(row["prompts"])] == [1, 3, 5, 7] and row["n_turns"] == 4 and row["n_tokens"] > 100
     # a draft lasts seven days, not one
     with A.db() as c:
-        c.execute("update items set created=? where id=?", (A.time.time() - 6.5 * 86400, iid))
+        c.execute("update items set created=? where pid=?", (A.time.time() - 6.5 * 86400, iid))
         A.cleanup(c)
-        assert c.execute("select 1 from items where id=?", (iid,)).fetchone()
-        c.execute("update items set created=? where id=?", (A.time.time() - 7.1 * 86400, iid))
+        assert c.execute("select 1 from items where pid=?", (iid,)).fetchone()
+        c.execute("update items set created=? where pid=?", (A.time.time() - 7.1 * 86400, iid))
         A.cleanup(c)
-        assert not c.execute("select 1 from items where id=?", (iid,)).fetchone()
+        assert not c.execute("select 1 from items where pid=?", (iid,)).fetchone()
     # published under her name: its turns and tokens are hers, the prompts aren't kept, and she can delete it from her page
     i2 = a.post("/api/draft", json={"title": "kept and then deleted", "content": long_trace("published")}, headers=h).json()["id"]
     a.post(f"/item/{i2}/publish", data={"csrf": ca, "ack": "yes"}, follow_redirects=False)
     page = a.get("/user/dora").text
     assert "1 trace<" in page and "4 turns and about" in page and f'action="/item/{i2}/delete"' in page and "Drafts</h2>" not in page
     with A.db() as c:
-        assert c.execute("select prompts from items where id=?", (i2,)).fetchone()["prompts"] is None
+        assert c.execute("select prompts from items where pid=?", (i2,)).fetchone()["prompts"] is None
     assert b.post(f"/item/{i2}/delete", data={"csrf": cb}, follow_redirects=False).status_code == 404   # not his
     assert a.post(f"/item/{i2}/delete", data={"csrf": ca}, follow_redirects=False).status_code == 303
     assert b.get(f"/item/{i2}").status_code == 404 and "0 traces" in a.get("/user/dora").text
     # a trace saved before these were kept gets its counts at the next start
     i3 = a.post("/api/draft", json={"title": "from an older release", "content": long_trace("older", asks=3)}, headers=h).json()["id"]
     with A.db() as c:
-        c.execute("update items set n_turns=null, n_tokens=null, prompts=null where id=?", (i3,))
+        c.execute("update items set n_turns=null, n_tokens=null, prompts=null where pid=?", (i3,))
         assert A.backfill(c) >= 1
-        row = c.execute("select prompts, n_turns, n_tokens from items where id=?", (i3,)).fetchone()
+        row = c.execute("select prompts, n_turns, n_tokens from items where pid=?", (i3,)).fetchone()
     assert row["n_turns"] == 3 and row["n_tokens"] > 50 and len(json.loads(row["prompts"])) == 3
 
 
@@ -823,7 +886,7 @@ def test_drafts_uploaded_by_themselves_stop_when_nobody_reads_them(monkeypatch):
     ids = [a.post("/api/draft", json={"title": f"auto {i}", "content": long_trace(f"auto {i}"), "auto": True}, headers=h).json()["id"]
            for i in range(3)]
     with A.db() as c:
-        assert c.execute("select count(*) from items where auto=1 and id in (?,?,?)", ids).fetchone()[0] == 3
+        assert c.execute("select count(*) from items where auto=1 and pid in (?,?,?)", ids).fetchone()[0] == 3
         since = c.execute("select auto_from from users where name='fern'").fetchone()["auto_from"]
     assert since and A.time.time() - since < 60
     # three are waiting: the next one sent by a machine is refused with 423, and one she sends herself isn't

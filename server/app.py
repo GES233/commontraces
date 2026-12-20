@@ -20,7 +20,7 @@ import urllib.parse
 from collections import defaultdict
 from pathlib import Path
 
-from fastapi import FastAPI, Form, HTTPException, Request
+from fastapi import Depends, FastAPI, Form, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -225,7 +225,7 @@ STATIC_V = _static_version()
 def render(request: Request, name: str, c, **ctx):
     u = current_user(request, c)
     ctx.setdefault("steps", None)
-    ctx.update(request=request, me=u, site=SITE_NAME, ago=ago, until=until, draft_ttl=DRAFT_TTL, source_url=SOURCE_URL if SOURCE_OK else "", contact=CONTACT,
+    ctx.update(request=request, me=u, site=SITE_NAME, ref=ref, ago=ago, until=until, draft_ttl=DRAFT_TTL, source_url=SOURCE_URL if SOURCE_OK else "", contact=CONTACT,
                site_url=site_url(request), v=STATIC_V, csrf=csrf_for(request.cookies.get("s", "")) if u else "",
                turnstile=TURNSTILE_SITEKEY, agent_prompt=agent_prompt(request),
                uv_install=uv_install(request),
@@ -323,14 +323,45 @@ def backfill(c, limit: int = 200) -> int:
     return len(rows)
 
 
+def ref(it) -> str:
+    """A trace's id as links, downloads and the API give it: random, so it doesn't say how
+    many traces there are. `id` stays the row's number, which only the database uses."""
+    return it["pid"] or str(it["id"])
+
+
+def item_ref(iid: str) -> int:
+    """The row number for the id in a link. Links made before ids were random carry the
+    row number itself, and those still work."""
+    with db() as c:
+        if iid.isdigit():
+            r = c.execute("select id from items where id=?", (int(iid),)).fetchone() if len(iid) < 18 else None
+        else:
+            r = c.execute("select id from items where pid=?", (iid,)).fetchone()
+    if not r:
+        raise HTTPException(404)
+    return r["id"]
+
+
+def path_of(c, iid: int) -> str:
+    return "/item/" + ref(c.execute("select id, pid from items where id=?", (iid,)).fetchone())
+
+
+def api_id(request: Request, it):
+    """The id an API answer gives. A cli older than 0.4.4 only takes a number back when you
+    publish or delete, so it still gets the row's number."""
+    m = re.match(r"commontraces/(\d+)\.(\d+)\.(\d+)", request.headers.get("user-agent", ""))
+    return it["id"] if m and tuple(int(x) for x in m.groups()) < (0, 4, 4) else ref(it)
+
+
 def item_row_sql(where: str) -> str:
     # No author here: a trace is never shown with a name. Its owner sees "yours".
-    return f"""select i.id, i.title, i.kind, i.harness, i.model, i.outcome, i.n_msgs, i.published, i.created,
+    return f"""select i.id, i.pid, i.title, i.kind, i.harness, i.model, i.outcome, i.n_msgs, i.published, i.created,
       i.dead, i.user_id, i.flags, (select count(*) from comments c where c.item_id=i.id and c.dead=0) as n_comments
       from items i where {where}"""
 
 
 def cleanup(c):
+    dblib.fill_pids(c)  # a draft saved by the version before this one, while both were running
     for r in c.execute("select id, blob_key from items where published is null and created < ?", (time.time() - DRAFT_TTL,)):
         store.delete(r["blob_key"])
         c.execute("delete from items where id=?", (r["id"],))
@@ -354,7 +385,7 @@ def trace_src(it, filename: str | None = None) -> str:
         return public_url(it["blob_key"])
     if hasattr(store, "presign_get"):
         return store.presign_get(it["blob_key"], filename)
-    return f"/item/{it['id']}.jsonl"
+    return f"/item/{ref(it)}.jsonl"
 
 
 # ---------------------------------------------------------------------------
@@ -427,10 +458,27 @@ def load_item(c, iid: int, request: Request):
     return it, me, owner
 
 
-@app.get("/item/{iid:int}", response_class=HTMLResponse)
-def item(request: Request, iid: int):
+@app.get("/item/{iid}.jsonl")
+def raw(request: Request, iid: int = Depends(item_ref)):
+    """The trace as a file, named after its id."""
+    with db() as c:
+        it, _, _ = load_item(c, iid, request)
+        name = f"{ref(it)}.jsonl"
+        if hasattr(store, "presign_get"):  # straight from the bucket, which is told what to call the file
+            return RedirectResponse(store.presign_get(it["blob_key"], name), 302)
+        src = trace_src(it)
+        if not src.startswith("/"):
+            return RedirectResponse(src, 302)
+        return PlainTextResponse(content_of(it), media_type="application/x-ndjson",
+                                 headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+@app.get("/item/{iid}", response_class=HTMLResponse)
+def item(request: Request, iid: int = Depends(item_ref)):
     with db() as c:
         it, me, owner = load_item(c, iid, request)
+        if request.path_params["iid"] != ref(it):  # a link from before ids were random
+            return RedirectResponse(f"/item/{ref(it)}", 301)
         # The trace itself is loaded by the browser (static/trace.js), so pages stay small.
         comments = c.execute("""select c.*, u.name as by from comments c join users u on u.id=c.user_id
             where c.item_id=? and c.dead=0 order by c.created""", (iid,)).fetchall()
@@ -449,17 +497,6 @@ def item(request: Request, iid: int):
                       draft=draft, privacy=privacy, from_cli=from_cli, asked=asked_of(it) if draft and owner else [])
 
 
-@app.get("/item/{iid:int}.jsonl")
-def raw(request: Request, iid: int):
-    with db() as c:
-        it, _, _ = load_item(c, iid, request)
-        src = trace_src(it, f"{SITE_NAME}-{iid}.jsonl")
-        if not src.startswith("/"):
-            return RedirectResponse(src, 302)
-        return PlainTextResponse(content_of(it), media_type="application/x-ndjson",
-                                 headers={"Content-Disposition": f'attachment; filename="{SITE_NAME}-{iid}.jsonl"'})
-
-
 def index_lines(base: str = ""):
     """One JSON line for each published trace: what it is, the feedback on it, and where
     its file is. Read from the database alone, a thousand traces at a time, so writing
@@ -467,7 +504,7 @@ def index_lines(base: str = ""):
     last = 0
     while True:
         with db() as c:
-            items = c.execute("""select id, kind, title, notes, outcome, harness, model, n_msgs, n_images, bytes, blob_key, published
+            items = c.execute("""select id, pid, kind, title, notes, outcome, harness, model, n_msgs, n_images, bytes, blob_key, published
                 from items where published is not null and dead=0 and id > ? order by id limit 1000""", (last,)).fetchall()
             if not items:
                 return
@@ -477,10 +514,10 @@ def index_lines(base: str = ""):
                     where dead=0 and item_id between ? and ? order by id""", (items[0]["id"], last)):
                 fb[r["item_id"]].append({"step": r["step"], "verdict": r["verdict"], "text": r["text"]})
         for it in items:
-            d = {k: it[k] for k in ("id", "kind", "title", "notes", "outcome", "harness", "model")}
+            d = {"id": ref(it), **{k: it[k] for k in ("kind", "title", "notes", "outcome", "harness", "model")}}
             d.update(steps=it["n_msgs"], pictures=it["n_images"] or 0, bytes=it["bytes"], published=int(it["published"]), license="CC0-1.0",
-                     url=f"{base}/item/{it['id']}",
-                     file=public_url(it["blob_key"]) if PUBLIC_URL else f"{base}/item/{it['id']}.jsonl",
+                     url=f"{base}/item/{ref(it)}",
+                     file=public_url(it["blob_key"]) if PUBLIC_URL else f"{base}/item/{ref(it)}.jsonl",
                      feedback=fb.get(it["id"], []))
             yield json.dumps(d, ensure_ascii=False) + "\n"
 
@@ -719,10 +756,10 @@ def robots(request: Request):
 def sitemap(request: Request):
     base = site_url(request)
     with db() as c:
-        rows = c.execute("""select id, published from items where published is not null and dead=0
+        rows = c.execute("""select id, pid, published from items where published is not null and dead=0
             order by published desc limit 45000""").fetchall()
     urls = [f"<url><loc>{base}{x}</loc></url>" for x in ("/", "/browse", "/faq", "/download-data")]
-    urls += [f"<url><loc>{base}/item/{r['id']}</loc><lastmod>{time.strftime('%Y-%m-%d', time.gmtime(r['published']))}</lastmod></url>"
+    urls += [f"<url><loc>{base}/item/{ref(r)}</loc><lastmod>{time.strftime('%Y-%m-%d', time.gmtime(r['published']))}</lastmod></url>"
              for r in rows]
     return Response('<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
                     + "\n".join(urls) + "\n</urlset>\n", media_type="application/xml")
@@ -1356,9 +1393,9 @@ async def api_upload(request: Request):
 
 
 def refuse_copy(c, u, sha: str, request: Request):
-    dup = c.execute("select id, user_id from items where sha=?", (sha,)).fetchone()
+    dup = c.execute("select id, pid, user_id from items where sha=?", (sha,)).fetchone()
     if dup:
-        raise HTTPException(409, f"you've already uploaded this one: {site_url(request)}/item/{dup['id']}"
+        raise HTTPException(409, f"you've already uploaded this one: {site_url(request)}/item/{ref(dup)}"
                             if dup["user_id"] == u["id"] else "this exact trace is already here")
 
 
@@ -1457,32 +1494,32 @@ async def api_draft(request: Request):
         cli_privacy = d.get("privacy") if d.get("privacy") in ("low", "medium", "high") else None
         # A draft always belongs to an account, or nobody could read it. One marked anonymous
         # loses the account when it's published (see do_publish).
-        iid = c.execute("""insert into items(user_id, kind, title, notes, outcome, harness, model, blob_key, bytes, search_text,
+        new = c.execute("""insert into items(pid, user_id, kind, title, notes, outcome, harness, model, blob_key, bytes, search_text,
             n_msgs, n_tools, sha, created, cli_privacy, anonymous, n_images, prompts, auto, n_turns, n_tokens)
-            values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) returning id""",
-            (u["id"], kind, title, str(d.get("notes") or "")[:4000], outcome, harness, model, key, len(content.encode()),
+            values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) returning id, pid""",
+            (dblib.new_pid(), u["id"], kind, title, str(d.get("notes") or "")[:4000], outcome, harness, model, key, len(content.encode()),
              search_text.replace("\x00", ""), n_msgs, n_tools, sha, time.time(), cli_privacy,
-             int(d.get("anonymous") is True), n_images, prompts, int(auto), n_turns, n_tokens)).fetchone()["id"]
+             int(d.get("anonymous") is True), n_images, prompts, int(auto), n_turns, n_tokens)).fetchone()
         if auto and not u["auto_from"]:
             c.execute("update users set auto_from=? where id=?", (time.time(), u["id"]))
         if u["email_news"]:  # someone who just uploaded doesn't need reminding for a month
             c.execute("update users set news_at=?, news_n=0 where id=?", (time.time(), u["id"]))
-        return {"id": iid, "review_url": f"/item/{iid}"}
+        return {"id": api_id(request, new), "review_url": f"/item/{ref(new)}"}
 
 
 @app.post("/item/{iid}/publish")
-def publish(request: Request, iid: int, csrf: str = Form(""), ack: str = Form(""), anonymous: str = Form("")):
+def publish(request: Request, iid: int = Depends(item_ref), csrf: str = Form(""), ack: str = Form(""), anonymous: str = Form("")):
     with db() as c:
         u = require_user(request, c, csrf)
     if ack != "yes":
         raise HTTPException(400, "tick the box to confirm this becomes public")
     with db() as c:
         do_publish(c, u, iid, anonymous == "yes")
-    return RedirectResponse(f"/item/{iid}", 303)
+        return RedirectResponse(path_of(c, iid), 303)
 
 
 @app.post("/item/{iid}/pictures")
-def leave_pictures_out(request: Request, iid: int, csrf: str = Form(""), n: str = Form("all")):
+def leave_pictures_out(request: Request, iid: int = Depends(item_ref), csrf: str = Form(""), n: str = Form("all")):
     """Take one picture, or all of them, out of a draft. Nothing reads a screenshot but
     its owner, on the draft's page, so that page is where one can be left out."""
     if n != "all" and not (n.isdigit() and 0 < int(n) <= ct.MAX_IMAGES):
@@ -1501,11 +1538,11 @@ def leave_pictures_out(request: Request, iid: int, csrf: str = Form(""), n: str 
         c.execute("update items set sha=?, bytes=?, n_images=?, prompts=?, n_tokens=? where id=?",
                   (sha, len(new.encode()), len(ct.attachments(msgs)), json.dumps(ct.asked(msgs), ensure_ascii=False),
                    measure(new, msgs)[1], iid))
-    return RedirectResponse(f"/item/{iid}", 303)
+        return RedirectResponse(path_of(c, iid), 303)
 
 
 @app.post("/api/item/{iid}/publish")
-async def api_publish(request: Request, iid: int):
+async def api_publish(request: Request, iid: int = Depends(item_ref)):
     """Publish a draft from the cli. The client must send {"confirm": "public"}. With
     "anonymous": true the trace loses its account as it goes public; left out, the
     draft is published the way it was marked when it was uploaded."""
@@ -1518,16 +1555,19 @@ async def api_publish(request: Request, iid: int):
     with db() as c:
         u = require_user(request, c)
         anon = do_publish(c, u, iid, d["anonymous"] if isinstance(d.get("anonymous"), bool) else None)
-    return {"id": iid, "url": f"/item/{iid}", "anonymous": anon}
+        it = c.execute("select id, pid from items where id=?", (iid,)).fetchone()
+    return {"id": api_id(request, it), "url": f"/item/{ref(it)}", "anonymous": anon}
 
 
 @app.get("/api/me")
 def api_me(request: Request):
     with db() as c:
         u = require_user(request, c, check_csrf=False)
-        drafts = c.execute("""select id, title, created, anonymous from items
+        drafts = c.execute("""select id, pid, title, created, anonymous from items
             where user_id=? and published is null order by created desc""", (u["id"],)).fetchall()
-        return {"name": u["name"], "drafts": [dict(d, anonymous=bool(d["anonymous"])) for d in drafts],
+        return {"name": u["name"],
+                "drafts": [{"id": api_id(request, d), "title": d["title"], "created": d["created"], "anonymous": bool(d["anonymous"])}
+                           for d in drafts],
                 **contributions(c, u["id"])}
 
 
@@ -1543,7 +1583,7 @@ def do_publish(c, u, iid: int, anonymous: bool | None = None) -> bool:
     send is bounded in bytes, when it uploads (room_for)."""
     it = c.execute("select * from items where id=? and user_id=?", (iid, u["id"])).fetchone()
     if not it or it["published"]:
-        raise HTTPException(404, "no draft with that number")
+        raise HTTPException(404, "no draft with that id")
     anon = bool(it["anonymous"]) if anonymous is None else anonymous
     now = time.time()
     key = f"traces/{it['sha'][:2]}/{it['sha']}.jsonl.gz"
@@ -1569,7 +1609,7 @@ def do_delete(c, u, iid: int) -> dict:
     A trace published anonymously has no owner on it, so only an admin can delete that."""
     it = c.execute("select * from items where id=?", (iid,)).fetchone()
     if not it or (it["user_id"] != u["id"] and not u["is_admin"]):
-        raise HTTPException(404, "no trace of yours with that number")
+        raise HTTPException(404, "no trace of yours with that id")
     c.execute("delete from comments where item_id=?", (iid,))
     c.execute("delete from flags where item_id=?", (iid,))
     c.execute("delete from items where id=?", (iid,))
@@ -1580,7 +1620,7 @@ def do_delete(c, u, iid: int) -> dict:
 
 
 @app.post("/item/{iid}/delete")
-def delete(request: Request, iid: int, csrf: str = Form("")):
+def delete(request: Request, iid: int = Depends(item_ref), csrf: str = Form("")):
     with db() as c:
         u = require_user(request, c, csrf)
         do_delete(c, u, iid)
@@ -1588,11 +1628,11 @@ def delete(request: Request, iid: int, csrf: str = Form("")):
 
 
 @app.post("/api/item/{iid}/delete")
-async def api_delete(request: Request, iid: int):
+async def api_delete(request: Request, iid: int = Depends(item_ref)):
     """Delete one of your traces from the cli: a draft, or one you published under your account."""
     with db() as c:
         it = do_delete(c, require_user(request, c), iid)
-    return {"id": iid, "deleted": True, "was": "draft" if it["published"] is None else "published"}
+    return {"id": api_id(request, it), "deleted": True, "was": "draft" if it["published"] is None else "published"}
 
 
 @app.post("/comment/{cid}/delete")
@@ -1604,11 +1644,11 @@ def delete_comment(request: Request, cid: int, csrf: str = Form("")):
         if not cm or (cm["user_id"] != u["id"] and not u["is_admin"]):
             raise HTTPException(404)
         c.execute("delete from comments where id=?", (cid,))
-        return RedirectResponse(f"/item/{cm['item_id']}#comments", 303)
+        return RedirectResponse(path_of(c, cm["item_id"]) + "#comments", 303)
 
 
 @app.post("/item/{iid}/comment")
-def comment(request: Request, iid: int, text: str = Form(...), step: str = Form(""), verdict: str = Form(""),
+def comment(request: Request, iid: int = Depends(item_ref), text: str = Form(...), step: str = Form(""), verdict: str = Form(""),
             csrf: str = Form("")):
     with db() as c:
         u = require_user(request, c, csrf)
@@ -1617,7 +1657,7 @@ def comment(request: Request, iid: int, text: str = Form(...), step: str = Form(
             raise HTTPException(404)
         text = text.strip()[:5000]
         if not text:
-            return RedirectResponse(f"/item/{iid}", 303)
+            return RedirectResponse(path_of(c, iid), 303)
         if limited(f"comment:{u['id']}", 20, 3600):
             raise HTTPException(429, "slow down a little: 20 comments an hour")
         if ct.scan_secrets(text):
@@ -1626,11 +1666,11 @@ def comment(request: Request, iid: int, text: str = Form(...), step: str = Form(
         vd = verdict if verdict in ("good", "bad", "fix") else None
         c.execute("insert into comments(item_id, user_id, step, verdict, text, created) values(?,?,?,?,?,?)",
                   (iid, u["id"], st, vd, text, time.time()))
-        return RedirectResponse(f"/item/{iid}#comments", 303)
+        return RedirectResponse(path_of(c, iid) + "#comments", 303)
 
 
 @app.post("/item/{iid}/flag")
-def flag(request: Request, iid: int, csrf: str = Form("")):
+def flag(request: Request, iid: int = Depends(item_ref), csrf: str = Form("")):
     with db() as c:
         u = require_user(request, c, csrf)
         if time.time() - u["created"] < 86400 and not u["is_admin"]:
@@ -1657,7 +1697,7 @@ def flag(request: Request, iid: int, csrf: str = Form("")):
 
 
 @app.post("/item/{iid}/restore")
-def restore(request: Request, iid: int, csrf: str = Form("")):
+def restore(request: Request, iid: int = Depends(item_ref), csrf: str = Form("")):
     """An admin puts a hidden trace back. The accounts that flagged it can't flag it
     again, so it takes three new ones to hide it a second time."""
     with db() as c:
@@ -1672,7 +1712,7 @@ def restore(request: Request, iid: int, csrf: str = Form("")):
             store.delete(it["blob_key"])
         c.execute("update items set dead=0, flags=0, blob_key=? where id=?", (key, iid))
         _export_due.set()
-        return RedirectResponse(f"/item/{iid}", 303)
+        return RedirectResponse(path_of(c, iid), 303)
 
 
 @app.exception_handler(HTTPException)

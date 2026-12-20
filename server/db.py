@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import queue
+import secrets
 import sqlite3
 import threading
 from pathlib import Path
@@ -152,9 +153,30 @@ class DB:
                 c.raw.execute(f"insert into items({cols}) select {cols} from items_old")
                 c.raw.execute("drop table items_old")
                 c.raw.executescript(sql)  # the indexes went with the old table
+            fill_pids(c)
+            c.raw.execute("create unique index if not exists items_pid on items(pid)")
 
 
-MIGRATE = (("users", "show_stats", "integer default 0"), ("users", "show_traces", "integer default 0"),
+PID_LETTERS = "abcdefghjkmnpqrstuvwxyz"       # no i, l or o: they read as 1 and 0
+PID_CHARS = PID_LETTERS + "23456789"
+
+
+def new_pid() -> str:
+    """A trace's id: ten random characters, about 50 bits. It starts with a letter, so it is
+    never all digits and can't be taken for one of the row numbers that links used to carry."""
+    return secrets.choice(PID_LETTERS) + "".join(secrets.choice(PID_CHARS) for _ in range(9))
+
+
+def fill_pids(c) -> int:
+    """Give a random id to every trace that has none: the ones from before ids were random."""
+    rows = c.execute("select id from items where pid is null").fetchall()
+    for r in rows:
+        c.execute("update items set pid=? where id=?", (new_pid(), r["id"]))
+    return len(rows)
+
+
+MIGRATE = (("items", "pid", "text"),
+           ("users", "show_stats", "integer default 0"), ("users", "show_traces", "integer default 0"),
            ("items", "cli_privacy", "text"), ("items", "anonymous", "integer default 0"),
            ("items", "n_images", "integer default 0"), ("items", "prompts", "text"), ("items", "auto", "integer default 0"),
            ("items", "n_turns", "integer"), ("items", "n_tokens", "integer"),

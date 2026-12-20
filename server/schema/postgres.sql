@@ -15,6 +15,7 @@ create table if not exists items(
   published double precision, flags integer default 0, dead integer default 0, cli_privacy text,
   anonymous integer default 0,
   held text,  -- user_id is empty once a trace is published anonymously
+  pid text,   -- the trace's id in links and downloads: random, so it says nothing about how many there are
   tsv tsvector generated always as (
     setweight(to_tsvector('english', coalesce(title, '')), 'A') ||
     setweight(to_tsvector('english', coalesce(notes, '') || ' ' || coalesce(harness, '') || ' ' || coalesce(model, '')), 'B') ||

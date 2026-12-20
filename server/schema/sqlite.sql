@@ -11,7 +11,8 @@ create table if not exists items(
   n_msgs integer default 0, n_tools integer default 0, sha text unique, created real not null,
   published real, flags integer default 0, dead integer default 0, cli_privacy text,
   anonymous integer default 0,
-  held text);  -- user_id is empty once a trace is published anonymously
+  held text,  -- user_id is empty once a trace is published anonymously
+  pid text);  -- the trace's id in links and downloads: random, so it says nothing about how many there are
 create table if not exists comments(
   id integer primary key, item_id integer not null, user_id integer not null, step integer, verdict text,
   text text not null, created real not null, dead integer default 0);

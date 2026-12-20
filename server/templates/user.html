@@ -34,7 +34,7 @@
 <p class="dim">You're an admin. Open one to put it back or delete it. Three flags hide a trace; "hide" on a trace's page hides it at once.</p>
 <ol class="items">
 {% for it in flagged %}
-<li><a href="/item/{{ it.id }}">{{ it.title }}</a> <b>{{ 'hidden' if it.dead else '' }}</b>
+<li><a href="/item/{{ ref(it) }}">{{ it.title }}</a> <b>{{ 'hidden' if it.dead else '' }}</b>
   <div class="meta">{{ it.flags }} flag{{ '' if it.flags == 1 else 's' }}</div></li>
 {% else %}<p class="dim">Nothing has been flagged.</p>
 {% endfor %}
@@ -46,13 +46,13 @@
 <p class="dim">Only you can see these. Read each draft before you publish it. A draft is deleted {{ draft_ttl // 86400 }} days after it was uploaded.</p>
 <ol class="items">
 {% for it in drafts %}
-<li><a href="/item/{{ it.id }}">{{ it.title }}</a>
+<li><a href="/item/{{ ref(it) }}">{{ it.title }}</a>
   <div class="meta">uploaded {{ ago(it.created) }}{{ ' by itself' if it.auto else '' }} | deleted in {{ until(it.created + draft_ttl) }}</div>
   {% if it.asked %}<ul class="asked">
     {% for step, words in it.asked[:3] %}<li>{{ words }}</li>{% endfor %}
     {% if it.asked | length > 3 %}<li class="dim">and {{ it.asked | length - 3 }} more</li>{% endif %}
   </ul>{% endif %}
-  <form class="inline" method="post" action="/item/{{ it.id }}/delete"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">delete</button></form></li>
+  <form class="inline" method="post" action="/item/{{ ref(it) }}/delete"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">delete</button></form></li>
 {% endfor %}
 </ol>
 {% endif %}
@@ -60,9 +60,9 @@
 <p class="dim">Only you see this list and the counts above. Deleting a trace takes it off the site and out of the index, but not out of copies people have downloaded.</p>
 <ol class="items">
 {% for it in items %}
-<li><a href="/item/{{ it.id }}">{{ it.title }}</a>
+<li><a href="/item/{{ ref(it) }}">{{ it.title }}</a>
   <div class="meta">{{ ago(it.published) }} | {{ it.n_comments }} feedback |
-    <form class="inline" method="post" action="/item/{{ it.id }}/delete" onsubmit="return confirm('Delete this trace from the site? Copies others downloaded stay out there.')"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">delete</button></form></div></li>
+    <form class="inline" method="post" action="/item/{{ ref(it) }}/delete" onsubmit="return confirm('Delete this trace from the site? Copies others downloaded stay out there.')"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">delete</button></form></div></li>
 {% else %}<p class="dim">{% if drafts %}Nothing published yet.{% else %}Nothing yet. <a href="/submit">Share one</a>.{% endif %}</p>
 {% endfor %}
 </ol>

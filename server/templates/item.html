@@ -10,22 +10,22 @@
   <ol class="asked">{% for step, words in asked %}<li><a href="#s{{ step }}">{{ words }}</a></li>{% endfor %}</ol></details>{% endif %}
   {% if privacy %}<p>Privacy check: <b class="{{ 'err' if privacy.level == 'high' else '' }}">{{ privacy.level }}</b>{% if from_cli %}. The cli gave it this rating on your machine, where it can see the folder and repo the session ran in. Run <code>commontraces check</code> there for the reasons.{% if privacy.reasons %} Here, look for:{% endif %}{% elif privacy.reasons %}. Look for:{% else %}. Nothing stood out, but read it anyway.{% endif %}</p>
   {% if privacy.reasons %}<ul>{% for r in privacy.reasons %}<li>{{ r.why }}</li>{% endfor %}</ul>{% endif %}{% endif %}
-  {% if it.n_images %}<form method="post" action="/item/{{ it.id }}/pictures"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="n" value="all">
+  {% if it.n_images %}<form method="post" action="/item/{{ ref(it) }}/pictures"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="n" value="all">
     <p><button class="link">Leave {{ 'the picture' if it.n_images == 1 else 'all ' ~ it.n_images ~ ' pictures' }} out</button></p></form>{% endif %}
-  <form method="post" action="/item/{{ it.id }}/publish">
+  <form method="post" action="/item/{{ ref(it) }}/publish">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <p><label><input type="checkbox" name="ack" value="yes" required> I've read it, there's nothing private left in it, and it's mine to share. Publish it into the public domain (CC0).</label></p>
     <p><label><input type="checkbox" name="anonymous" value="yes"{% if it.anonymous %} checked{% endif %}> Publish it anonymously. We won't keep it under your account, so it won't be in your list and you won't be able to delete it.</label></p>
     <button>Publish</button>
   </form>
-  <form method="post" action="/item/{{ it.id }}/delete"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">delete draft</button></form>
+  <form method="post" action="/item/{{ ref(it) }}/delete"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">delete draft</button></form>
 </div>
 {% endif %}
 {% if it.dead %}
 <div class="draft">
   <p><b>This trace is hidden because it was flagged.</b> Only {% if owner %}you and {% endif %}the admins can see it. An admin can put it back or delete it.</p>
-  {% if me.is_admin %}<form method="post" action="/item/{{ it.id }}/restore"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Put it back</button></form>
-  <form method="post" action="/item/{{ it.id }}/delete" onsubmit="return confirm('Delete this trace for good?')"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">delete it</button></form>{% endif %}
+  {% if me.is_admin %}<form method="post" action="/item/{{ ref(it) }}/restore"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Put it back</button></form>
+  <form method="post" action="/item/{{ ref(it) }}/delete" onsubmit="return confirm('Delete this trace for good?')"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">delete it</button></form>{% endif %}
 </div>
 {% endif %}
 <h1>{{ it.title }}</h1>
@@ -33,27 +33,27 @@
   {{ ago(it.published or it.created) }}{% if owner and not draft %} · yours{% endif %}
   {% if it.kind == 'trace' %} | {{ it.harness }}{% if it.model %} · {{ it.model }}{% endif %} · {{ it.n_msgs }} steps{% endif %}
   {% if it.outcome != 'unsure' %} | <span class="o-{{ it.outcome }}">{{ it.outcome }}</span>{% endif %}
-  | <a href="/item/{{ it.id }}.jsonl">download</a>
-  {% if owner and not draft %} | <form class="inline" method="post" action="/item/{{ it.id }}/delete" onsubmit="return confirm('Delete from the site? Copies others downloaded stay out there.')"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">delete</button></form>{% endif %}
-  {% if me and not draft and not it.dead and (not owner or me.is_admin) %} | <form class="inline" method="post" action="/item/{{ it.id }}/flag" onsubmit="return confirm('{{ 'Hide this trace from everyone?' if me.is_admin else 'Flag as spam, abuse or leaked private data?' }}')"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">{{ 'hide' if me.is_admin else 'flag' }}</button></form>{% endif %}
+  | <a href="/item/{{ ref(it) }}.jsonl">download</a>
+  {% if owner and not draft %} | <form class="inline" method="post" action="/item/{{ ref(it) }}/delete" onsubmit="return confirm('Delete from the site? Copies others downloaded stay out there.')"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">delete</button></form>{% endif %}
+  {% if me and not draft and not it.dead and (not owner or me.is_admin) %} | <form class="inline" method="post" action="/item/{{ ref(it) }}/flag" onsubmit="return confirm('{{ 'Hide this trace from everyone?' if me.is_admin else 'Flag as spam, abuse or leaked private data?' }}')"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">{{ 'hide' if me.is_admin else 'flag' }}</button></form>{% endif %}
 </div>
 {% if it.notes %}<div class="notes">{{ it.notes }}</div>{% endif %}
 
-<div id="trace" class="{{ 'trace' if it.kind == 'trace' else '' }}" data-src="{{ src }}" data-dl="/item/{{ it.id }}.jsonl" data-kind="{{ it.kind }}"{% if draft and owner %} data-drop="/item/{{ it.id }}/pictures" data-csrf="{{ csrf }}"{% endif %}><p class="dim">Loading…</p></div>
-<noscript><p class="dim"><a href="/item/{{ it.id }}.jsonl">Download it</a> to read it without JavaScript.</p></noscript>
+<div id="trace" class="{{ 'trace' if it.kind == 'trace' else '' }}" data-src="{{ src }}" data-dl="/item/{{ ref(it) }}.jsonl" data-kind="{{ it.kind }}"{% if draft and owner %} data-drop="/item/{{ ref(it) }}/pictures" data-csrf="{{ csrf }}"{% endif %}><p class="dim">Loading…</p></div>
+<noscript><p class="dim"><a href="/item/{{ ref(it) }}.jsonl">Download it</a> to read it without JavaScript.</p></noscript>
 <script src="/static/trace.js?v={{ v }}" defer></script>
 
 <h2 id="comments">Feedback</h2>
 {% if not draft and not it.dead %}
 {% if me %}
-<form method="post" action="/item/{{ it.id }}/comment" class="comment-form">
+<form method="post" action="/item/{{ ref(it) }}/comment" class="comment-form">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <textarea name="text" rows="4" required placeholder="Where did it go right or wrong? A correction to one step is the most useful thing you can leave."></textarea>
   <div>step <input name="step" size="4" inputmode="numeric" placeholder="#">
   <select name="verdict"><option value="">note</option><option value="good">step is right</option><option value="bad">step is wrong</option><option value="fix">correction</option></select>
   <button>add feedback</button></div>
 </form>
-{% else %}<p class="dim"><a href="/login?next=/item/{{ it.id }}">Log in</a> to add feedback.</p>{% endif %}
+{% else %}<p class="dim"><a href="/login?next=/item/{{ ref(it) }}">Log in</a> to add feedback.</p>{% endif %}
 {% endif %}
 {% for cm in comments %}
 <div class="comment">
