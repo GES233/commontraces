@@ -631,10 +631,11 @@ def test_for_search_engines():
     assert 'id="tab-ps"><pre>irm http://testserver/install.ps1 | iex</pre>' in front and "<pre>commontraces login</pre>" in front
     assert ("on http://testserver, using the installed commontraces CLI. Read http://testserver/skill.md first. "
             "Pick sessions that are safe to share") in front
-    # each of those is a block with a copy button in its corner: three ways to install, logging in, and the prompt
-    assert front.count('<button type="button" class="copy"') == 5 and '<script src="/static/copy.js?v=' in front
+    # each of those is a block with a copy button in its corner: three ways to install, logging in, the prompt and the TUI
+    assert front.count('<button type="button" class="copy"') == 6 and '<script src="/static/copy.js?v=' in front
     assert 'closest("button.copy")' in anon.get("/static/copy.js").text
-    assert "then saved on our servers as a private draft. Once you publish, the trace is in the public domain." in front
+    assert "<p>Or upload manually by running our TUI</p>" in front and "<pre>commontraces</pre>" in front
+    assert "then saved on our servers as a private draft. After you review and publish, the trace will be in the public domain." in front
     was, A.PYPI_OK = A.PYPI_OK, True
     try:
         assert 'id="tab-uv"><pre>uv tool install commontraces</pre>' in anon.get("/").text
