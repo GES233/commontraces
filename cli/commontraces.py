@@ -12,8 +12,8 @@
   commontraces setup          let Claude Code or Codex do all of this for you
 
 Nothing leaves your machine until `upload`, and that only saves a private
-draft you review on the site. Stdlib only. `--model` also needs
-`pip install transformers torch` and runs openai/privacy-filter on your CPU.
+draft you review on the site. Stdlib only. A privacy model also reads each
+session, on this machine, once `commontraces model install` has added it.
 """
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ import re
 import secrets as _secrets
 import sqlite3
 import sys
+import time
 import urllib.error
 import urllib.request
 import zlib
@@ -334,7 +335,8 @@ def scan_secrets(text: str) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
-# Local PII model: openai/privacy-filter (Apache 2.0, 50M active params).
+# The privacy model. It runs on this machine: a session is never sent anywhere to
+# be cleaned. openai/privacy-filter (Apache 2.0) unless another is chosen.
 # ---------------------------------------------------------------------------
 MODEL_LABELS = {
     "private_person": "PERSON", "private_email": "EMAIL", "private_phone": "PHONE",
@@ -384,7 +386,7 @@ def model_spans(text: str, chunk: int = 6000, progress=None) -> list[dict]:
     global _CLF
     if _CLF is None:
         from transformers import pipeline  # optional dependency
-        _CLF = pipeline("token-classification", model="openai/privacy-filter", aggregation_strategy="none", device="cpu")
+        _CLF = pipeline("token-classification", model=pii_model(), aggregation_strategy="none", device=_device())
     out, done = [], 0
     blank = PACKED.sub(lambda m: " " * len(m.group(0)), text)  # same length, so places still match
     for i in range(0, len(text), chunk):
@@ -403,13 +405,205 @@ def model_spans(text: str, chunk: int = 6000, progress=None) -> list[dict]:
     return out
 
 
+# The model reads the file as it is written, JSON and all, so a tag can run over the
+# quote that closes a string, or land on a tool's name. Both are handled here.
+_EDGE = " \t\r\n\"'\\.,;:!?()[]{}<>"
+_STS_WORDS = {"session", "message", "user", "assistant", "tool", "system", "type", "role", "content", "reasoningContent",
+              "toolCalls", "toolCallId", "function", "name", "arguments", "attachments", "data", "file", "model", "harness"}
+
+
+def structural_names(text: str) -> set[str]:
+    """Words that are part of the trace's own shape: field names, and the names of the
+    tools and the model it used. `Bash` is not a person."""
+    names = set(_STS_WORDS)
+    for r in _lines(text) or []:
+        m = r.get("message") if isinstance(r, dict) else None
+        if isinstance(m, dict):
+            names.update(n for n in [m.get("model")] + [(c.get("function") or {}).get("name") for c in m.get("toolCalls") or []
+                                                        if isinstance(c, dict)] if isinstance(n, str))
+        elif isinstance(r, dict) and r.get("type") == "session":
+            names.update(v for v in r.values() if isinstance(v, str))
+    return names
+
+
+def model_findings(text: str, spans: list[dict], threshold: float = MODEL_CUTOFF) -> tuple[list[tuple[str, str]], list[dict]]:
+    """What the model tagged, sorted into what gets replaced, [(value, label)], and what
+    is left in for a person or their agent to look at, [{"text", "label", "score",
+    "times", "why"}], highest score first."""
+    keep = structural_names(text) if text[:1] == "{" else set()
+    sure, unsure = [], {}
+    for s in spans:
+        value, label = text[s["start"]:s["end"]].strip(_EDGE), placeholder_label(s["label"])
+        if label == "DATE" or len(value) < 3 or PLACEHOLDER.search(value) or value in keep:
+            continue  # dates are everywhere in a log, and the rest can't be told from noise
+        why = Redactor.unsafe_value(value) or (
+            f"scored {s['score']:.2f}, under the {threshold} it takes to be replaced" if s["score"] < threshold else None)
+        if why is None:
+            if (value, label) not in sure:
+                sure.append((value, label))
+        else:
+            u = unsure.setdefault(value, {"text": value, "label": label, "score": 0.0, "times": 0, "why": why})
+            u["score"], u["times"] = max(u["score"], round(float(s["score"]), 2)), u["times"] + 1
+    taken = {v for v, _ in sure}
+    return sure, sorted((u for v, u in unsure.items() if v not in taken), key=lambda u: -u["score"])
+
+
 def model_values(text: str, threshold: float = MODEL_CUTOFF, chunk: int = 6000) -> list[tuple[str, str]]:
-    vals = []
-    for s in model_spans(text, chunk):
-        label = MODEL_LABELS.get(s["label"])
-        if label and label != "DATE" and s["score"] >= threshold:
-            vals.append((text[s["start"]:s["end"]], label))
-    return vals
+    return model_findings(text, model_spans(text, chunk), threshold)[0]
+
+
+# Which model, and where it runs. torch and transformers are big, so they get a folder
+# of their own (`commontraces model install`) and the model runs there as a second
+# process. If they're already installed beside the cli, it runs in this one.
+DEFAULT_MODEL = "openai/privacy-filter"
+
+
+def pii_model() -> str:
+    """The model that reads for names and the like: a Hugging Face repo or a folder.
+    `commontraces model use <name>` sets it; COMMONTRACES_PII_MODEL sets it for one run."""
+    return os.environ.get("COMMONTRACES_PII_MODEL") or load_config().get("model") or DEFAULT_MODEL
+
+
+def _device():
+    """A graphics card when there is one, since the model is slow on a CPU.
+    COMMONTRACES_DEVICE names another, like mps on a Mac."""
+    if os.environ.get("COMMONTRACES_DEVICE"):
+        return os.environ["COMMONTRACES_DEVICE"]
+    try:
+        import torch
+        return 0 if torch.cuda.is_available() else "cpu"
+    except Exception:
+        return "cpu"
+
+
+def placeholder_label(name: str) -> str:
+    """The placeholder a model's label becomes. openai/privacy-filter's are in
+    MODEL_LABELS; another model's are matched by what the label says."""
+    if name in MODEL_LABELS:
+        return MODEL_LABELS[name]
+    n = name.lower()
+    for word, label in (("mail", "EMAIL"), ("phone", "PHONE"), ("user", "USER"), ("ip", "IP"), ("address", "ADDRESS"),
+                        ("location", "ADDRESS"), ("url", "URL"), ("birth", "BIRTHDATE"), ("date", "DATE"),
+                        ("secret", "SECRET"), ("password", "SECRET"), ("key", "SECRET"), ("token", "SECRET"),
+                        ("account", "ACCOUNT"), ("card", "ACCOUNT"), ("iban", "ACCOUNT"), ("ssn", "ACCOUNT"),
+                        ("org", "COMPANY"), ("company", "COMPANY"), ("person", "PERSON"), ("name", "PERSON")):
+        if (n.startswith("ip") and word == "ip") or (word != "ip" and word in n):
+            return label
+    return re.sub(r"[^A-Z]+", "_", n.upper()).strip("_")[:20] or "PRIVATE"
+
+
+def model_env() -> pathlib.Path:
+    return cache_dir() / "model-env"
+
+
+def model_python() -> str | None:
+    py = model_env() / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    return str(py) if py.exists() else None
+
+
+def model_here() -> bool:
+    import importlib.util
+    try:
+        return bool(importlib.util.find_spec("transformers") and importlib.util.find_spec("torch"))
+    except (ImportError, ValueError):
+        return False
+
+
+def model_ready() -> bool:
+    return model_here() or bool(model_python())
+
+
+def _model_progress(done: int, total: int):
+    if sys.stderr.isatty():
+        sys.stderr.write(f"\r  privacy model: {100 * done // max(1, total)}% " if done < total else "\r" + " " * 26 + "\r")
+        sys.stderr.flush()
+
+
+def find_spans(text: str) -> list[dict]:
+    """What the privacy model tags in text (see model_spans), wherever the model is installed."""
+    if model_here():
+        return model_spans(text, progress=_model_progress)
+    py = model_python()
+    if not py:
+        raise RuntimeError("it isn't installed: `commontraces model install` adds it")
+    import subprocess
+    import tempfile
+    work = tempfile.mkdtemp(prefix="spans-", dir=str(cache_dir()))  # readable by you only, and gone afterwards
+    src, dest = os.path.join(work, "in.txt"), os.path.join(work, "out.json")
+    try:
+        with open(src, "w", encoding="utf-8") as f:
+            f.write(text)
+        show = sys.stderr.isatty()
+        r = subprocess.run([py, os.path.abspath(__file__), "_spans", src, dest],
+                           env=dict(os.environ, COMMONTRACES_PII_MODEL=pii_model(), PYTHONIOENCODING="utf-8"),
+                           stdout=subprocess.DEVNULL, stderr=None if show else subprocess.PIPE)
+        if r.returncode != 0 or not os.path.exists(dest):
+            last = (r.stderr or b"").decode("utf-8", "replace").strip().splitlines()[-1:] if not show else []
+            raise RuntimeError(last[0] if last else "the model stopped with an error")
+        with open(dest, encoding="utf-8") as f:
+            return json.load(f)
+    finally:
+        for x in (src, dest):
+            if os.path.exists(x):
+                os.unlink(x)
+        os.rmdir(work)
+
+
+def _spans_worker(args: list[str]) -> int:
+    """`commontraces _spans in out`: what find_spans runs inside the model's own folder."""
+    with open(args[0], encoding="utf-8") as f:
+        text = f.read()
+    spans = model_spans(text, progress=_model_progress)
+    with open(args[1], "w", encoding="utf-8") as f:
+        json.dump(spans, f)
+    return 0
+
+
+def model_install(say=print) -> bool:
+    """Put torch and transformers in a folder of their own, then fetch the model."""
+    import shutil
+    import subprocess
+    env, uv = model_env(), shutil.which("uv")
+    py = str(env / ("Scripts/python.exe" if os.name == "nt" else "bin/python"))
+    pip = [uv, "pip", "install", "--quiet", "--python", py] if uv else [py, "-m", "pip", "install", "--quiet"]
+    # Linux's usual torch brings gigabytes of graphics-card libraries; the CPU build is far smaller.
+    torch = ["torch"] if not sys.platform.startswith("linux") or os.environ.get("COMMONTRACES_GPU") else \
+        ["torch", "--index-url", "https://download.pytorch.org/whl/cpu"]
+    steps = [] if model_python() else [[uv, "venv", "--quiet", str(env)] if uv else [sys.executable, "-m", "venv", str(env)]]
+    say(f"Installing torch and transformers into {env}…")
+    for step in steps + [pip + torch, pip + ["transformers"]]:
+        if subprocess.run(step).returncode != 0:
+            say("That didn't work: " + " ".join(step))
+            return False
+    say(f"Fetching {pii_model()}…")
+    try:
+        find_spans("A first line to read, so the model is on this machine before the first upload.")
+    except RuntimeError as e:
+        say(f"The packages are in, but the model couldn't be loaded: {e}")
+        return False
+    return True
+
+
+def model_step(red, text: str, use_model: bool | None) -> tuple[str, dict]:
+    """The second pass over a session, after the rules: the privacy model. use_model
+    None means "if it's installed". Returns the text with what the model was sure of
+    replaced, and a report: which model, and what it tagged but left in, which is
+    what a person or their agent should look at."""
+    name = pii_model()
+    if use_model is False:
+        return text, {"name": name, "ran": False, "why": "it was turned off for this run"}
+    try:
+        if not model_ready():
+            raise RuntimeError("it isn't installed: `commontraces model install` adds it")
+        spans = find_spans(text)
+    except Exception as e:  # not installed, a download that failed, a repo that isn't this kind of model
+        if use_model:
+            raise SystemExit(f"The privacy model ({name}) couldn't run: {e}")
+        return text, {"name": name, "ran": False, "why": str(e)}
+    sure, unsure = model_findings(text, spans)
+    before = len(red.map)
+    out = red.apply_values(text, sure, "privacy-filter")
+    return out, {"name": name, "ran": True, "replaced": len(red.map) - before, "unsure": unsure[:300]}
 
 
 # ---------------------------------------------------------------------------
@@ -1816,7 +2010,7 @@ def _is_sqlite(path: str) -> bool:
         return False
 
 
-def prep(path: str, use_model: bool, images: bool | None = None) -> tuple[str, Redactor, str]:
+def prep(path: str, use_model: bool | None = None, images: bool | None = None) -> tuple[str, Redactor, str]:
     images = KEEP_IMAGES if images is None else images
     if _is_sqlite(path):
         harness, model, msgs, _title = from_sqlite(path, images)
@@ -1829,8 +2023,7 @@ def prep(path: str, use_model: bool, images: bool | None = None) -> tuple[str, R
     sts = to_sts(harness, model, msgs)  # convert first: drops cwd, ids, metadata
     red = Redactor()
     out = red.apply_structured(sts)
-    if use_model:  # neither reads a picture's bytes (see PACKED)
-        out = red.apply_values(out, model_values(out), "privacy-filter")
+    out, red.model = model_step(red, out, use_model)  # it doesn't read a picture's bytes (see PACKED)
     red.original = sts  # for the privacy check, which needs what the rules replaced
     return out, red, harness
 
@@ -2014,7 +2207,6 @@ def repo_public(host: str, path: str, cache: dict | None = None) -> bool | None:
     None when we can't tell: offline, rate limited, or told not to ask."""
     if os.environ.get("COMMONTRACES_OFFLINE"):
         return None
-    import time
     key = f"{host}/{path}"
     repos = (cache if cache is not None else _MEMO).setdefault("repos", {})
     if key in repos and time.time() - repos[key][1] < 7 * 86400:
@@ -2328,7 +2520,6 @@ def sessions(include_sub: bool = False, limit: int | None = 50, check: bool = Tr
 
 
 def _age(t: float) -> str:
-    import time
     s = max(0, int(time.time() - t))
     for n, u in ((86400 * 30, "mo"), (86400, "d"), (3600, "h"), (60, "m")):
         if s >= n:
@@ -2420,7 +2611,6 @@ def device_start(site: str) -> dict:
     """Ask the site for a login code. It's remembered, so a later command can
     pick the login up once the code is approved (see finish_login)."""
     import socket
-    import time
     host = re.sub(r"[^\w.\-]", "", socket.gethostname())[:40] or "this computer"
     d = call(site, "POST", "/api/device", {"label": f"commontraces cli on {host}"})
     d["url"] = site + d["verification_path_complete"]
@@ -2433,7 +2623,6 @@ def device_start(site: str) -> dict:
 
 def finish_login(site: str) -> str | None:
     """If a login was started here and has been approved since, save its token."""
-    import time
     cfg = load_config()
     p = cfg.get("pending")
     if not p or p.get("site") != site:
@@ -2454,7 +2643,6 @@ def finish_login(site: str) -> str | None:
 
 def device_wait(site: str, d: dict) -> dict:
     """Poll until the code is approved on the site. Returns {"token", "name"}."""
-    import time
     end = time.time() + d.get("expires_in", 900)
     while time.time() < end:
         time.sleep(d.get("interval", 2))
@@ -2576,7 +2764,101 @@ def default_name(path: str) -> str:
     return re.sub(r"[^\w.-]", "_", base.replace(".cleaned", ""))[:40]
 
 
-def prepare(target: str, use_model: bool = False, include_sub: bool = False, out: str | None = None) -> dict:
+def review_path(cleaned: str) -> str:
+    return re.sub(r"\.cleaned\.jsonl$", "", cleaned) + ".review.json"
+
+
+def pii_model_of(cleaned: str) -> str | None:
+    """The model named in the file beside a cleaned one."""
+    try:
+        with open(review_path(cleaned), encoding="utf-8") as f:
+            return (json.load(f).get("model") or {}).get("name")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def offer_model() -> None:
+    """Once, at the keyboard: offer the privacy model before the first upload."""
+    cfg = load_config()
+    if model_ready() or cfg.get("model_asked") or not sys.stdin.isatty():
+        return
+    cfg["model_asked"] = True
+    save_config(cfg)
+    print("The rules catch keys, emails and phone numbers. A privacy model can also read each session,\n"
+          "on this machine, and take out the names and addresses the rules can't know.\n"
+          f"It's a one-time download of about 4 GB ({pii_model()} and the libraries it runs on).")
+    if _ask("Install it now? [Y/n] ", "y").lower().startswith("y"):
+        model_install(print)
+    else:
+        print("Skipped. `commontraces model install` adds it later.")
+
+
+def write_review(cleaned: str, text: str, info: dict) -> str:
+    """Beside a cleaned file, what the cleaning did and what it wasn't sure of, for a
+    person or their agent to check before uploading. It holds nothing that isn't in
+    the cleaned file: a value that was taken out is named only by its placeholder."""
+    lines = text.split("\n")
+    model = dict(info["model"])
+    unsure = model.pop("unsure", [])
+    for u in unsure:  # where to look: the first line of the cleaned file it is on
+        u["line"] = next((i + 1 for i, ln in enumerate(lines) if u["text"] in ln), None)
+    d = {"about": "What cleaning did to one session, for you or your agent to check before it is uploaded. "
+                  "Values that were taken out appear only as their placeholders.",
+         "session": info["source"], "cleaned": cleaned, "pictures": info["image_dir"],
+         "privacy": info["privacy"], "model": model,
+         "replaced": [{"placeholder": x["placeholder"], "kind": x["kind"], "times": x["times"]} for x in info["redacted"]],
+         "unsure": unsure, "secret_lines": info["secret_lines"],
+         "next": [f"Read {cleaned}. Look hardest at what people typed and at tool output from databases, logs and mail.",
+                  "Check each entry under unsure: the model tagged it and left it in.",
+                  f"commontraces redact {cleaned} \"text to take out\"   (every place it appears)",
+                  "Delete a picture's file to leave that picture out.",
+                  f"commontraces upload {cleaned} --title \"...\" --yes   (a private draft; nothing is public until it's published)"]}
+    dest = review_path(cleaned)
+    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(d, f, indent=1, ensure_ascii=False)
+    return dest
+
+
+def redact_file(path: str, values: list[str], label: str = "PRIVATE") -> dict:
+    """Replace strings everywhere in a cleaned file, the way the cleaning itself does:
+    whole words, inside tool arguments too, with placeholders numbered on from the
+    ones already there. Returns {value: how many places, or why not}."""
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    red = Redactor()
+    for lab, n in re.findall(r"\[([A-Z][A-Z_]*)_(\d+)\]", text):
+        red.counts[lab] = max(red.counts.get(lab, 0), int(n))
+    done = {}
+    for v in values:
+        v = v.strip()
+        why = Redactor.unsafe_value(v)
+        new = text if why else red.apply_values(text, [(v, label)], "review")
+        done[v] = why or (red.seen[v][1] if new != text else 0)
+        text = new
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    return done
+
+
+def record_upload(res: dict) -> None:
+    """Keep a line on this machine for each upload, so you can always see what left it
+    (`commontraces log`)."""
+    line = {"time": int(time.time()), "session": res.get("source"), "draft": res.get("id"), "url": res.get("review_url"),
+            "title": res.get("title"), "privacy": (res.get("privacy") or {}).get("level"), "replaced": res.get("replaced"),
+            "model": res.get("model"), "pictures": res.get("images") or 0, "anonymous": bool(res.get("anonymous"))}
+    try:
+        dest = config_path().parent / "uploads.jsonl"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(dest), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write(json.dumps(line, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def prepare(target: str, use_model: bool | None = None, include_sub: bool = False, out: str | None = None) -> dict:
     """Clean one session and write it to a file. A .cleaned.jsonl file is taken as it is,
     so edits you made to it are kept."""
     path = resolve(target, include_sub)
@@ -2588,11 +2870,19 @@ def prepare(target: str, use_model: bool = False, include_sub: bool = False, out
         image_dir = picture_folder(path) if os.path.isdir(picture_folder(path)) else None
         text = pictures_in(text, path)  # the pictures are files beside it; one you deleted stays out
         dest, by, harness, original, redacted = path, {}, "cleaned file", pictures_aside(text)[0], []
+        model, on_disk = None, None  # it was cleaned when it was made; what you changed since is kept
+        try:  # which model that was is in the file beside it
+            with open(review_path(path), encoding="utf-8") as f:
+                cleaned_by = ((json.load(f).get("model") or {}).get("ran") or None) and pii_model_of(path)
+        except (OSError, ValueError, AttributeError):
+            cleaned_by = None
         # The folder and the repos it touched still count after you've edited the file:
         # a private repo stays private.
         source, folder, repos = ((made.get(os.path.abspath(path)) or [path, None]) + [[]])[:3]
     else:
         text, red, harness = prep(path, use_model)
+        model = red.model
+        cleaned_by = model["name"] if model["ran"] else None
         original, source, folder = red.original, path, session_folder(path)
         own = git_repo(folder)
         repos = [r["root"] for r in touched_repos(_trace_texts(original)[1][:8_000_000], skip=own["root"] if own else None)]
@@ -2616,7 +2906,14 @@ def prepare(target: str, use_model: bool = False, include_sub: bool = False, out
     save_cache(cache)
     size = len(text.encode())
     words = size - sum(len(a.get("data") or "") for a in attachments(msgs))  # everything but the pictures
+    review = review_path(dest) if dest.endswith(".cleaned.jsonl") else None
+    if review and on_disk is not None:
+        write_review(dest, on_disk, {"source": source, "image_dir": image_dir, "privacy": privacy, "model": model,
+                                     "redacted": redacted, "secret_lines": left})
+    elif review and not os.path.exists(review):
+        review = None
     return {"path": dest, "source": source, "harness": harness, "replaced": by, "secret_lines": left,
+            "model": model, "cleaned_by": cleaned_by, "review": review,
             "messages": len(msgs), "bytes": size, "text_bytes": words, "suggested_title": title, "folder": folder,
             "privacy": privacy, "text": text, "redacted": redacted,
             "images": len(attachments(msgs)), "image_dir": image_dir if attachments(msgs) else None,
@@ -2729,7 +3026,8 @@ MCP_TOOLS = [
                      "aren't the user's to share. Edit the file in place; upload_draft sends it as it is."),
      "inputSchema": {"type": "object", "required": ["session"], "properties": {
          "session": {"type": "string", "description": "a number from list_sessions, a file path, or database#id"},
-         "use_model": {"type": "boolean", "description": "also run openai/privacy-filter locally (needs transformers)"}}}},
+         "use_model": {"type": "boolean", "description": "the privacy model, which runs on this machine. Left out, "
+                                                         "it runs if `commontraces model install` has added it"}}}},
     {"name": "upload_draft",
      "description": ("Upload a .cleaned.jsonl file as a PRIVATE draft on the user's account and return its review link. "
                      "Only after you've read the file and the user has agreed to upload it. Drafts aren't public."),
@@ -2799,7 +3097,7 @@ def mcp_call(name: str, args: dict) -> str:
             save_config(cfg)
         return json.dumps({"include": cfg.get("include") or [], "exclude": cfg.get("exclude") or []})
     if name == "prepare_session":
-        r = prepare(str(args["session"]), bool(args.get("use_model")), True)
+        r = prepare(str(args["session"]), args.get("use_model") if isinstance(args.get("use_model"), bool) else None, True)
         r["folder_allowed"] = folder_allowed(r["folder"])
         r.pop("text")
         r.pop("redacted")  # the original values stay out of an agent's context
@@ -2898,7 +3196,7 @@ def print_sessions(rows: list[dict]) -> None:
 
 
 def upload_one(site: str, tok: str, target: str, *, title: str | None = None, notes: str = "", outcome: str = "unsure",
-               yes: bool = False, force: bool = False, model: bool = False, include_sub: bool = False,
+               yes: bool = False, force: bool = False, model: bool | None = None, include_sub: bool = False,
                interactive: bool = True, out=print, anonymous: bool = False) -> dict:
     """Clean, check and upload one session as a private draft. Returns a result dict.
 
@@ -2906,6 +3204,8 @@ def upload_one(site: str, tok: str, target: str, *, title: str | None = None, no
     Y/n for medium, a typed yes for high. Scripts and agents must pass yes, and
     force for high. It never uploads a file that still matches a secret rule,
     is over the size limit, or comes from an excluded folder (without force)."""
+    if interactive and model is None:
+        offer_model()
     r = prepare(target, model, include_sub)
     folder, pv = r["folder"], r["privacy"]
     res = {"path": r["path"], "source": r["source"], "harness": r["harness"], "replaced": r["replaced"],
@@ -2918,6 +3218,17 @@ def upload_one(site: str, tok: str, target: str, *, title: str | None = None, no
         + (", ".join(f"{k} {v}" for k, v in sorted(r["replaced"].items())) or "nothing"))
     out(f"The cleaned copy is at {r['path']}")
     out(f"Privacy check: {pv['level']}" + "".join(f"\n  - {x['why']}" for x in pv["reasons"]))
+    mo = r["model"]
+    res["model"] = r["cleaned_by"]
+    if mo and mo["ran"]:
+        res["unsure"] = len(mo["unsure"])
+        out(f"The privacy model replaced {mo['replaced']} more value{'' if mo['replaced'] == 1 else 's'}."
+            + (f" It tagged {len(mo['unsure'])} it wasn't sure of and left them in: see \"unsure\" in {r['review']}" if mo["unsure"] else ""))
+    elif mo:
+        res["model_skipped"] = mo["why"]
+        out(f"The privacy model didn't run ({mo['why']}), so only the rules cleaned this one.")
+    if r["review"]:
+        res["review"] = r["review"]
     if r["images"]:
         out(f"Its {r['images']} picture{'' if r['images'] == 1 else 's'}: {r['image_dir']}"
             + (f" ({r['left_out']} more left out)" if r["left_out"] else ""))
@@ -2950,6 +3261,7 @@ def upload_one(site: str, tok: str, target: str, *, title: str | None = None, no
     d = upload_draft(site, tok, r["text"], title.strip()[:120], notes, outcome, privacy=pv["level"], anonymous=anonymous)
     res.update(uploaded=True, id=d["id"], review_url=d["review_url"], title=title.strip()[:120], anonymous=anonymous,
                turns=r["turns"], tokens=r["tokens"])
+    record_upload(res)
     out(f"Saved as private draft {d['id']}: {d['review_url']}")
     if anonymous:
         out("It's set to be published anonymously: once it's public it isn't tied to your account, and you can't delete it.")
@@ -3020,11 +3332,13 @@ def _and(names: list[str]) -> str:
 
 def upload_batch(site: str, tok: str, rows: list[dict], *, interactive: bool, yes: bool = False, force: bool = False,
                  anonymous: bool = False, title: str | None = None, notes: str = "", outcome: str = "unsure",
-                 model: bool = False, say=print) -> list[dict]:
+                 model: bool | None = None, say=print) -> list[dict]:
     """Upload several sessions as private drafts. At the keyboard it shows them and asks
     once, then titles each one with its first message. Sessions rated high are left out
     unless force is set, and ones over the size limit always are: a batch is where it's
     easiest to send something you didn't mean to. Returns one result for each row."""
+    if interactive and model is None:
+        offer_model()
     cache, (show, clear) = load_cache(), checking() if interactive else (None, lambda: None)
     for i, r in enumerate(rows, 1):  # rows from the TUI may not have been checked yet
         if r.get("privacy") is None:
@@ -3339,7 +3653,8 @@ def main(argv=None):
     ck.add_argument("--json", **J)
     p = sub.add_parser("prep", help="scrub one session into a file you can read, without uploading")
     p.add_argument("target", help="a file path, the number from `list`, or database#session for Cursor, OpenCode and Goose")
-    p.add_argument("--model", action="store_true", help="also run openai/privacy-filter locally")
+    p.add_argument("--model", action="store_true", help="stop if the privacy model can't run (it runs anyway when it's installed)")
+    p.add_argument("--no-model", action="store_true", help="clean with the rules only")
     p.add_argument("--all", action="store_true", help="count subagent runs, as `list --all` does")
     p.add_argument("-o", "--out", help="where to write the cleaned file (default: the commontraces cache folder)")
     p.add_argument("--no-images", action="store_true", help="leave the session's pictures out")
@@ -3353,7 +3668,8 @@ def main(argv=None):
     u.add_argument("--title")
     u.add_argument("--notes", default="")
     u.add_argument("--outcome", choices=["worked", "partly", "failed", "unsure"], default="unsure")
-    u.add_argument("--model", action="store_true", help="also run openai/privacy-filter locally")
+    u.add_argument("--model", action="store_true", help="stop if the privacy model can't run (it runs anyway when it's installed)")
+    u.add_argument("--no-model", action="store_true", help="clean with the rules only")
     u.add_argument("--no-images", action="store_true", help="leave the sessions' pictures out")
     u.add_argument("--all", action="store_true", help="count subagent runs, as `list --all` does")
     u.add_argument("-y", "--yes", action="store_true", help="don't stop to ask before uploading the draft")
@@ -3378,7 +3694,21 @@ def main(argv=None):
         x.add_argument("--remove", action="store_true", help="take these off the list instead")
     st = sub.add_parser("setup", help="add the commontraces skill and MCP server to Claude Code and Codex")
     st.add_argument("-y", "--yes", action="store_true", help="don't ask before each one")
+    rd = sub.add_parser("redact", help="replace a string everywhere in a cleaned file, before you upload it")
+    rd.add_argument("file", help="a .cleaned.jsonl file from `prep`")
+    rd.add_argument("text", nargs="+", help="the exact text to take out. Several are fine")
+    rd.add_argument("--as", dest="label", default="PRIVATE", help="what to call it: PERSON, COMPANY, ... (default PRIVATE)")
+    rd.add_argument("--json", **J)
+    md = sub.add_parser("model", help="the privacy model that reads sessions on this machine: status, install, use, remove")
+    md.add_argument("action", nargs="?", default="status", choices=["status", "install", "use", "remove"])
+    md.add_argument("name", nargs="?", help="for `use`: a Hugging Face repo or a folder; `default` goes back to " + DEFAULT_MODEL)
+    md.add_argument("--json", **J)
+    lg2 = sub.add_parser("log", help="what this machine has uploaded, oldest first")
+    lg2.add_argument("-n", type=int, default=20, help="how many of the newest to show (default 20)")
+    lg2.add_argument("--json", **J)
     sub.add_parser("mcp", help="run the MCP server over stdio, for agents")
+    if (sys.argv[1:] if argv is None else argv)[:1] == ["_spans"]:
+        return _spans_worker((sys.argv[1:] if argv is None else argv)[1:])
     a = ap.parse_args(argv)
     if a.cmd is None:
         if sys.stdin.isatty() and sys.stdout.isatty():
@@ -3405,6 +3735,11 @@ def main(argv=None):
         raise
     except KeyboardInterrupt:
         return 130
+
+
+def want_model(a) -> bool | None:
+    """--model: it must run. --no-model: it mustn't. Neither: it runs if it's installed."""
+    return True if getattr(a, "model", False) else False if getattr(a, "no_model", False) else None
 
 
 def filters_of(a) -> dict:
@@ -3550,8 +3885,58 @@ def run(a, site: str) -> int:
         for line in replaced_lines(red):
             print("  " + line)
         return 0
+    if a.cmd == "redact":
+        if not a.file.endswith(".cleaned.jsonl") or not os.path.exists(a.file):
+            sys.exit("`redact` works on a cleaned file: run `commontraces prep <session>` first.")
+        label = re.sub(r"[^A-Z_]", "", a.label.upper()) or "PRIVATE"
+        done = redact_file(a.file, a.text, label)
+        if as_json:
+            print(json.dumps({"path": a.file, "replaced": done}, indent=1))
+        else:
+            for v, n in done.items():
+                print(f"{v}: " + (f"replaced in {n} place{'' if n == 1 else 's'}" if isinstance(n, int) and n else
+                                  "not found as a whole word" if n == 0 else f"left alone: {n}. Edit the file by hand for this one"))
+        return 0
+    if a.cmd == "model":
+        if a.action == "use":
+            if not a.name:
+                sys.exit("say which: `commontraces model use <hugging face repo or folder>`, or `default`")
+            cfg = load_config()
+            cfg.pop("model", None)
+            if a.name != "default":
+                cfg["model"] = a.name
+            save_config(cfg)
+        elif a.action == "install":
+            if not model_install(print):
+                return 1
+        elif a.action == "remove":
+            import shutil
+            shutil.rmtree(model_env(), ignore_errors=True)
+        where = "beside the cli" if model_here() else str(model_env()) if model_python() else None
+        if as_json:
+            print(json.dumps({"model": pii_model(), "installed": bool(where), "where": where}))
+        else:
+            print(f"model: {pii_model()}")
+            print(f"installed: {where}" if where else "not installed. `commontraces model install` adds it; "
+                                                      "until then sessions are cleaned with the rules only.")
+            print("It runs on this machine. Sessions are never sent anywhere to be cleaned.")
+        return 0
+    if a.cmd == "log":
+        try:
+            rows = [json.loads(x) for x in (config_path().parent / "uploads.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+        except (OSError, ValueError):
+            rows = []
+        rows = rows[-a.n:]
+        if as_json:
+            print(json.dumps(rows, indent=1))
+        else:
+            for x in rows:
+                print(f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(x['time']))}  {x.get('url')}  {x.get('title')}")
+            if not rows:
+                print("Nothing uploaded from this machine yet.")
+        return 0
     if a.cmd == "prep":
-        r = prepare(a.target, a.model, a.all, a.out)  # without -o it goes in the cache folder, not your repo
+        r = prepare(a.target, want_model(a), a.all, a.out)  # without -o it goes in the cache folder, not your repo
         pv = r["privacy"]
         if as_json:
             r.pop("text")
@@ -3565,6 +3950,15 @@ def run(a, site: str) -> int:
         if r["secret_lines"]:
             print("still looks like a secret on lines:", r["secret_lines"])
         print(f"privacy check: {pv['level']}" + "".join(f"\n  - {x['why']}" for x in pv["reasons"]))
+        mo = r["model"]
+        if mo and mo["ran"]:
+            print(f"privacy model ({mo['name']}): replaced {mo['replaced']}, left in {len(mo['unsure'])} it wasn't sure of")
+        elif mo:
+            print(f"privacy model: didn't run ({mo['why']})")
+        if r["image_dir"]:
+            print(f"pictures: {r['images']} in {r['image_dir']}")
+        if r["review"]:
+            print("what to check:", r["review"])
         print("Read it before you upload it: commontraces upload", r["path"])
         return 0
     if a.cmd == "publish":
@@ -3628,13 +4022,13 @@ def run(a, site: str) -> int:
                 print("[]" if as_json else "No sessions match.")
                 return 1
             results = upload_batch(site, tok, rows, interactive=interactive, yes=a.yes, force=a.force, anonymous=a.anonymous,
-                                   title=a.title, notes=a.notes, outcome=a.outcome, model=a.model, say=say)
+                                   title=a.title, notes=a.notes, outcome=a.outcome, model=want_model(a), say=say)
             if as_json:
                 print(json.dumps(results, indent=1))
             return 0 if all(r.get("uploaded") or r.get("status") == 409 for r in results) else 1
         try:
             r = upload_one(site, tok, targets[0], title=a.title, notes=a.notes, outcome=a.outcome, yes=a.yes, force=a.force,
-                           model=a.model, include_sub=a.all, interactive=interactive, out=say, anonymous=a.anonymous)
+                           model=want_model(a), include_sub=a.all, interactive=interactive, out=say, anonymous=a.anonymous)
         except (ValueError, OSError, SiteError) as e:
             r = {"source": targets[0], "uploaded": False, "stopped": str(e)}
         if r.get("stopped"):
