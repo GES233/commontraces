@@ -22,6 +22,8 @@ Run `commontraces whoami --json`.
 
 The privacy check rates each session low, medium or high and gives reasons. High usually means it ran in a private repo or touched files in one, or the user called something confidential. If the one they want is medium or high, tell them the reasons before you go on, and stop if they'd rather not.
 
+To narrow the list, add `--folder <dir>` (`.` is the current folder), `--since 7d` or `--since 2026-12-01`, `--until <when>`, `--agent codex`, or `--privacy low`. They combine: `commontraces list --folder . --since 7d --privacy low --json` is this project's sessions from the last week that were rated low.
+
 The user can keep folders out with `commontraces exclude <folder>`. Sessions from those folders aren't listed. Don't go around that.
 
 ## 3. Clean it
@@ -54,8 +56,12 @@ Keep the title and notes free of private names. If it stops because the privacy 
 
 It prints the draft's `review_url`. Give that to the user: the draft is private until they publish it, and it's deleted after 24 hours if they don't.
 
+If the user asks for several sessions ("everything from this week", "all the low ones"), list them with the filters above and do steps 3 to 5 for each one. Don't hand the filters to `upload` to skip reading the files. Tell the user at the end which ones you uploaded, which you skipped, and why.
+
+If the user wants a trace to be anonymous, add `--anonymous` to `upload`. The draft is then published without their account on it: the site keeps no record that it's theirs, and they can't delete it afterwards. Say that before you do it, and don't add it unasked.
+
 ## 6. Publishing
 
 Publishing makes the trace public and can't be undone. Run `commontraces publish <id> --yes --json` only when the user has looked at the draft and told you to publish it. Otherwise leave it for them to publish from the link.
 
-If the commontraces MCP server is connected, its tools (`list_sessions`, `prepare_session`, `upload_draft`, `publish_draft`, `folders`, `account`, `login`) do the same steps, and the same rules apply.
+If the commontraces MCP server is connected, its tools (`list_sessions`, `prepare_session`, `upload_draft`, `publish_draft`, `folders`, `account`, `login`) do the same steps, take the same filters, and the same rules apply.

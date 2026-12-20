@@ -11,19 +11,37 @@ commontraces login     # approve a code in any browser; works over ssh
 commontraces           # pick sessions with the keyboard and upload them as private drafts
 ```
 
-Or ask your agent to do it: `commontraces setup` gives Claude Code and Codex a skill and an MCP server, and they find, clean, review and upload sessions for you to check. You can also skip the cli and upload a file in the browser.
+The installer uses [uv](https://docs.astral.sh/uv/) if you have it, and plain Python 3.9+ otherwise. With uv you can also run it without installing: `uvx --from https://commontraces.org/dl/commontraces-0.3.0-py3-none-any.whl commontraces`. You can also skip the cli and upload a file in the browser.
 
-The installer uses [uv](https://docs.astral.sh/uv/) if you have it, and plain Python 3.9+ otherwise. With uv you can also run it without installing: `uvx --from https://commontraces.org/dl/commontraces-0.2.2-py3-none-any.whl commontraces`.
+## Let your agent do it
+
+Paste this into Claude Code, Codex or any other agent:
+
+```text
+Share my recent coding-agent sessions on https://commontraces.org, a public dataset of agent traces.
+
+1. If the `commontraces` command is missing, install it: `curl -fsSL https://commontraces.org/install.sh | sh` (Windows PowerShell: `irm https://commontraces.org/install.ps1 | iex`).
+2. Run `commontraces whoami --json`. If I'm not logged in, run `commontraces login --json`, show me the link and the code, and wait until I say I've approved it.
+3. Run `commontraces list --privacy low --since 7d --json`. It lists my sessions from the last 7 days that the privacy check rates low.
+4. For each one, run `commontraces prep <n> --json` with its number and read the cleaned file it writes. Replace anything private the rules missed (people's names, company or customer names, internal hostnames, private repo names) with placeholders like [NAME_1]. Skip a session that is mostly about something private.
+5. Upload each cleaned file as a private draft: `commontraces upload <file> --yes --json --title "<what I asked for>" --notes "<did it work, and where it went wrong>"`.
+6. Don't publish anything. Give me the draft links, and tell me what you replaced or skipped.
+```
+
+It saves private drafts for you to read and publishes nothing. Change `7d` to go further back, or drop `--privacy low` to take every session.
+
+`commontraces setup` gives Claude Code and Codex the same steps as a skill, plus an MCP server, so you can just ask them to share a session.
 
 ## Commands
 
 | | |
 |---|---|
-| `commontraces` | browse sessions, see each one's privacy check, upload with `u` |
+| `commontraces` | browse sessions, see each one's privacy check and what gets replaced, upload with `u` |
 | `commontraces list` | sessions on this machine, newest first, with folder and privacy check |
-| `commontraces check 3` | why session 3 looks private, or doesn't |
+| `commontraces check 3` | why session 3 looks private, or doesn't, and each value that gets replaced |
 | `commontraces prep 3` | write session 3's cleaned file without uploading, to read or edit |
-| `commontraces upload 3 5` | clean, check and upload sessions 3 and 5 as private drafts |
+| `commontraces upload 3` | clean, check and upload session 3 as a private draft |
+| `commontraces upload --since 7d` | upload several at once, by date, folder, agent or rating |
 | `commontraces publish 12` | make draft 12 public |
 | `commontraces include ~/oss` | only share sessions from these folders |
 | `commontraces exclude ~/work` | never share sessions from these folders |
@@ -31,6 +49,33 @@ The installer uses [uv](https://docs.astral.sh/uv/) if you have it, and plain Py
 | `commontraces mcp` | the MCP server, for any other agent (stdio) |
 
 Every command that agents use takes `--json` and then never prompts. `upload` stops without uploading when a secret is left or the trace is over 10 MB. It also stops when the session's folder is excluded or the privacy check says high, unless you pass `--force`.
+
+## Several at once
+
+```sh
+commontraces upload 3-8 12                         # sessions 3 to 8 and 12 from the list
+commontraces upload --since 7d                     # everything from the last 7 days
+commontraces upload --since 2026-12-01 --until 2026-12-07
+commontraces upload --folder ~/oss/tool            # every session that ran in one project
+commontraces upload --folder . --since yesterday   # this project, since yesterday
+commontraces upload --agent codex --privacy low    # Codex sessions that were rated low
+```
+
+`list` takes the same options, so you can look first: `commontraces list --folder . --since 7d`.
+
+- `--since` and `--until` go by when a session was last active. They take `12h`, `7d`, `2w`, `today`, `yesterday` or a date. A date in `--until` includes that day.
+- `--folder` takes the folders below it too.
+- `--folder`, `--agent` and `--privacy` can be repeated.
+
+A batch shows what matched and asks once, then titles each draft with the session's first message. Sessions rated high are left out, so upload those one at a time. Running the same command again skips what's already on the site. When you've read the drafts, publish them together: `commontraces publish 41 42 43`.
+
+In the TUI, `f` narrows the list to the folder of the session you're on, and `*` picks everything shown.
+
+## Anonymous traces
+
+A trace is never shown with your name unless you turn that on. Your account still records which traces are yours, so that you can find them and delete them.
+
+To leave no record, publish anonymously: tick the box on the draft's page, or use `commontraces upload 3 --anonymous` or `commontraces publish 12 --anonymous`. The draft still belongs to your account, because only you may read it. When it goes public, the site removes your account from it. After that it isn't in your list or your counts, and you can't delete it. Only an admin can.
 
 ## The privacy check
 
@@ -40,14 +85,16 @@ The strongest signal is whether the session ran in a git repo that visitors can'
 
 It also reads what you typed for things like "confidential", customer or production data, a work email address, and personal matters like money, health or family. And it looks through the whole session for internal hostnames, links into a company's Jira, Slack or Notion, and cloud account ids.
 
+Each signal adds points. A repo visitors can't see is 5. Text marked confidential, internal hostnames, and money, health or ID details are 3 each. The rest are 2 each: links to work tools, cloud account ids, talk of customers, your employer or family, a work email address, and a folder named something like `work` or `client`. A total of 5 or more is high, 2 to 4 is medium, and less is low. So a private repo is high by itself, and so are two smaller signals together.
+
 Even a low-rated session can hold private details. Read the draft before you publish it.
 
 ## How it works
 
 1. **Find.** `commontraces list` reads the folders where agents keep their sessions.
 2. **Convert.** Each session becomes [Hugging Face's trace format](https://huggingface.co/docs/hub/en/session-traces-format). Instructions the agent adds to your messages (CLAUDE.md, AGENTS.md, system prompts) and metadata like your working directory are dropped.
-3. **Scrub.** Pattern rules replace keys, tokens, cookies, passwords in URLs, emails, phone numbers, public IPs and your username in paths with placeholders like `[EMAIL_1]`. With `--model`, [openai/privacy-filter](https://huggingface.co/openai/privacy-filter) also looks for names and addresses.
-4. **Review.** You read the result. Uploading only saves a private draft, and you publish it from the site.
+3. **Scrub.** Pattern rules replace keys, tokens, cookies, passwords in URLs, emails, phone numbers, public IPs and your username in paths with placeholders like `[EMAIL_1]`. With `--model`, [openai/privacy-filter](https://huggingface.co/openai/privacy-filter) also looks for names and addresses. `commontraces check 3` lists each value and the placeholder that replaces it, and so does pressing enter on a session in the TUI.
+4. **Review.** You read the result. Uploading only saves a private draft, and you publish it from the site, under your account or anonymously.
 5. **Share.** Published traces are CC0. Anyone can download everything from `/dump.jsonl`.
 
 The server re-checks every upload for secrets and refuses any that still match, but it never sees your original file.

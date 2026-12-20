@@ -3,9 +3,11 @@
   <li class="{{ 'done' if steps and steps.login else '' }}">Install the cli:<br>
     <code>curl -fsSL {{ site_url }}/install.sh | sh</code><br>
     <span class="dim">Windows PowerShell:</span> <code>irm {{ site_url }}/install.ps1 | iex</code></li>
-  <li class="{{ 'done' if steps and steps.login else '' }}">Log in: <code>commontraces login</code>. You approve a code in the browser, so it works over ssh too.</li>
+  <li class="{{ 'done' if steps and steps.login else '' }}">Log in: <code>commontraces login</code>.</li>
   <li class="{{ 'done' if steps and steps.upload else '' }}">Upload: run <code>commontraces</code> and pick sessions with the arrow keys. Each one is cleaned and checked for company and personal information on your machine, then saved here as a private draft.</li>
   <li class="{{ 'done' if steps and steps.publish else '' }}">Read the draft and publish it. Once it's published it's public domain, and it can't be taken back.</li>
 </ol>
-<p class="dim">Or let your agent do it: run <code>commontraces setup</code>, then ask Claude Code or Codex to share your last session on {{ site }}. It saves a private draft for you to read, and only publishes if you tell it to.</p>
+<p class="dim">Or let your agent do it. Paste this into Claude Code, Codex or any other agent: <button class="link" type="button" onclick="navigator.clipboard.writeText(document.getElementById('prompt').textContent).then(() => { this.textContent = 'copied' })">copy</button></p>
+<pre class="prompt" id="prompt">{{ agent_prompt }}</pre>
+<p class="dim">It saves private drafts for you to read and publishes nothing. <code>commontraces setup</code> gives Claude Code and Codex the same steps as a skill, so you can just ask them to share a session.</p>
 <p class="dim">Rather use the browser? <a href="/submit">Upload a file here</a>.</p>

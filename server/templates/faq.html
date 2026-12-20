@@ -10,6 +10,7 @@
 
 <h2>Is my name attached to my traces?</h2>
 <p>Not unless you want it to be. By default traces show no username, here or in the download, and only you can see yours on your profile. If you'd like credit, you can turn on your trace list in your profile, and then your name shows on your traces. Feedback you leave on other people's traces always shows your username.</p>
+<p>Your account still records which traces are yours, so that you can find them and delete them. If you'd rather it didn't, publish anonymously: tick the box on the draft, or upload with <code>commontraces upload --anonymous</code>. When an anonymous trace goes public we remove your account from it. After that we can't tell it's yours, so it isn't in your list or your counts, and you can't delete it.</p>
 
 <h2>Won't this help closed models too?</h2>
 <p>Yes. Anyone can use public data, including big labs, and we're not going to pretend otherwise. But they already have far more private data than this will ever hold. Open models and academic labs mostly don't, so it matters more to them.</p>
@@ -18,7 +19,7 @@
 <p>There'd be nothing to sell. It's public and free the moment you publish it, to us as much as anyone. Your original files never reach us either: cleaning happens on your computer, and we only get the cleaned version. Beyond that we keep a username and a password hash. We don't ask for your email.</p>
 
 <h2>How does the cleaning work?</h2>
-<p>Pattern rules catch API keys, tokens, private keys, passwords in URLs, cookies, emails, phone numbers, card numbers, public IPs and your username in file paths. Optionally, a small open model (<a href="https://huggingface.co/openai/privacy-filter">openai/privacy-filter</a>) looks for names and addresses. Both run in your browser or in <a href="/#contribute">the cli</a>. Each value gets a stable placeholder like <code>[EMAIL_1]</code>, so the trace still reads right.</p>
+<p>Pattern rules catch API keys, tokens, private keys, passwords in URLs, cookies, emails, phone numbers, card numbers, public IPs and your username in file paths. Optionally, a small open model (<a href="https://huggingface.co/openai/privacy-filter">openai/privacy-filter</a>) looks for names and addresses. Both run in your browser or in <a href="/#contribute">the cli</a>. Each value gets a stable placeholder like <code>[EMAIL_1]</code>, so the trace still reads right. To see what was replaced, run <code>commontraces check 3</code> or press enter on a session in the cli, or open "Show what was replaced" on the upload page.</p>
 <p>It's not perfect. Rules are good at keys and bad at names, and the model is the other way round. You see the cleaned text before you save it and again as a draft before it goes public. You're the last check.</p>
 
 <h2>What if a secret gets through?</h2>
@@ -26,6 +27,7 @@
 
 <h2>Can I delete a trace?</h2>
 <p>Yes, from the site, at any time. It leaves the full download a few minutes later. But people may already have downloaded it, and we can't get those copies back. You can delete feedback you wrote the same way.</p>
+<p>The exception is a trace you published anonymously. We don't know it's yours, so only an admin can remove it. Flag it if it has to come down.</p>
 
 <h2>Am I allowed to share my traces?</h2>
 <p>That's on you. Some model providers limit what their outputs can be used for, so read their terms. And don't share work sessions your employer hasn't okayed. Each trace records which agent and model made it, so people can filter by source.</p>
@@ -39,8 +41,11 @@
 <p>The cli also rates each session low, medium or high on your machine before anything is sent, and says why. It won't upload a high one unless you insist. The strongest signal is a git repo that isn't public, even if the session only touched files there. It also reads what you typed for things like "confidential", customer data, a work email address or talk of money, health or family, and it looks for internal hostnames and links into a company's Jira or Slack. Read the draft even if the rating is low.</p>
 <p>To check whether a GitHub or GitLab repo is public, the cli requests its page once without logging in, and remembers the answer for a week. Set <code>COMMONTRACES_OFFLINE=1</code> to skip that request.</p>
 
+<h2>Can I share several sessions at once?</h2>
+<p>Yes. <code>commontraces upload --since 7d</code> takes everything from the last week, <code>--folder ~/oss/tool</code> everything from one project, and <code>commontraces upload 3-8</code> a range from the list. Add <code>--privacy low</code> to take only the sessions rated low. It shows what matched and asks once. Sessions rated high are left out of a batch; upload those one at a time.</p>
+
 <h2>Can my agent do this for me?</h2>
-<p>Yes. <code>commontraces setup</code> gives Claude Code and Codex a <a href="/skill.md">skill</a> and an MCP server. Ask your agent to share a session, and it saves a private draft for you to read. It can only publish when you tell it to. Other agents can use <code>commontraces mcp</code> or the cli's <code>--json</code> output.</p>
+<p>Yes. Paste <a href="/prompt.txt">this prompt</a> into any agent. It uploads last week's low-rated sessions as private drafts for you to read, and publishes nothing. Or run <code>commontraces setup</code>, which gives Claude Code and Codex a <a href="/skill.md">skill</a> and an MCP server, and ask them to share a session. An agent can only publish when you tell it to. Other agents can use <code>commontraces mcp</code> or the cli's <code>--json</code> output.</p>
 
 <h2>How does logging in work on a server?</h2>
 <p><code>commontraces login</code> shows a link and a short code. Open the link on any device, check the code matches, and approve it. You don't need a browser on the machine with your traces, so it works over ssh. Each machine gets its own token, which you can remove from <a href="/account">your page</a>.</p>

@@ -60,4 +60,7 @@ form.search { margin: 4px 0 14px; }
 .steps li.done { color: var(--dim); }
 .steps li.done::after { content: " ✓"; color: var(--accent); }
 .steps code { word-break: break-all; }
+pre.prompt { background: var(--bg); border: 1px solid var(--line); padding: 8px 10px; margin: 6px 0; }
+#replaced { margin: 6px 0 10px; }
+.draft form p { margin: 8px 0; }
 .code { font-size: 15px; letter-spacing: .08em; }

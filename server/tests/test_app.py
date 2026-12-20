@@ -394,3 +394,139 @@ def test_draft_page_keeps_the_clis_rating():
     a.post(f"/item/{high}/publish", data={"csrf": ca, "ack": "yes"})
     with A.db() as c:                                           # the rating was for the draft page only
         assert c.execute("select cli_privacy from items where id=?", (high,)).fetchone()["cli_privacy"] is None
+
+
+def test_publish_anonymously():
+    a, ca = client("anna")
+    b, cb = client("ben")
+    h = {"X-CSRF": ca}
+    # marked when it's uploaded: the draft still belongs to anna, or she couldn't read it
+    iid = a.post("/api/draft", json={"title": "anonymous one", "content": trace("anon 1"), "anonymous": True}, headers=h).json()["id"]
+    page = a.get(f"/item/{iid}").text
+    assert 'name="anonymous" value="yes" checked' in page and b.get(f"/item/{iid}").status_code == 404
+    me = a.get("/api/me").json()
+    assert me["drafts"][0]["anonymous"] is True and me["daily_limit"] == 3
+    assert a.post(f"/item/{iid}/publish", data={"csrf": ca, "ack": "yes", "anonymous": "yes"}, follow_redirects=False).status_code == 303
+    with A.db() as c:
+        row = c.execute("select user_id, anonymous, published, created from items where id=?", (iid,)).fetchone()
+    assert row["user_id"] is None and row["anonymous"] == 1
+    assert row["published"] % 3600 == 0 and row["created"] == row["published"]     # no exact time to match against
+    # it's public, and nothing ties it to anna: not her page, her counts, the download, or "yours"
+    assert "anonymous one" in b.get("/").text and b.get(f"/item/{iid}").status_code == 200
+    mine = a.get("/user/anna").text
+    assert "anonymous one" not in mine and "0 traces" in mine
+    assert "yours" not in a.get(f"/item/{iid}").text and "yours" not in a.get("/").text
+    line = [json.loads(l) for l in b.get("/dump.jsonl").text.splitlines() if "anonymous one" in l][0]
+    assert "author" not in line and "anna" not in json.dumps(line)
+    assert a.get("/api/me").json()["traces"] == 0
+    # so she can't delete it; an admin can
+    assert a.post(f"/item/{iid}/delete", data={"csrf": ca}, follow_redirects=False).status_code == 404
+    assert b.get(f"/item/{iid}").status_code == 200
+    # feedback on it counts as feedback on someone else's trace
+    b.post(f"/item/{iid}/comment", data={"csrf": cb, "text": "step 1 is fine"})
+    assert "1 note" in b.get("/user/ben").text and "submitter" not in b.get(f"/item/{iid}").text
+    # the same trace can't be uploaded again, by her or anyone
+    assert a.post("/api/draft", json={"title": "again", "content": trace("anon 1")}, headers=h).json()["error"] == "this exact trace is already here"
+    # unticking the box on a draft marked anonymous publishes it under the account after all
+    i2 = a.post("/api/draft", json={"title": "named after all", "content": trace("anon 2"), "anonymous": True}, headers=h).json()["id"]
+    a.post(f"/item/{i2}/publish", data={"csrf": ca, "ack": "yes"}, follow_redirects=False)
+    assert "named after all" in a.get("/user/anna").text
+    # anonymous ones count toward the day's limit too: 1 anonymous + 1 named, so one more and then no
+    ids = [a.post("/api/draft", json={"title": f"more {i}", "content": trace(f"anon more {i}")}, headers=h).json()["id"] for i in range(2)]
+    codes = [a.post(f"/item/{i}/publish", data={"csrf": ca, "ack": "yes", "anonymous": "yes"}, follow_redirects=False).status_code for i in ids]
+    assert codes == [303, 429]
+    with A.db() as c:
+        assert c.execute("select user_id from items where id=?", (ids[1],)).fetchone()["user_id"] is not None   # still her draft
+        admin = c.execute("select name from users where is_admin=1").fetchone()["name"]
+        c.execute("update users set is_admin=1 where name='ben'")
+    assert b.post(f"/item/{iid}/delete", data={"csrf": cb}, follow_redirects=False).status_code == 303
+    assert b.get(f"/item/{iid}").status_code == 404
+    with A.db() as c:
+        c.execute("update users set is_admin=0 where name='ben' and name<>?", (admin,))
+
+
+def test_the_cli_publishes_anonymously():
+    A._hits.clear()
+    e, ce = client("cliuser")
+    tok = re.search(r'<code class="code">(ct_[^<]+)</code>', e.post("/user/token", data={"csrf": ce}).text).group(1)
+    h = {"Authorization": f"Bearer {tok}"}
+    api = TestClient(A.app)
+    marked = api.post("/api/draft", json={"title": "marked at upload", "content": trace("cli anon 1"), "anonymous": True}, headers=h).json()["id"]
+    plain = api.post("/api/draft", json={"title": "asked at publish", "content": trace("cli anon 2")}, headers=h).json()["id"]
+    named = api.post("/api/draft", json={"title": "kept under the account", "content": trace("cli anon 3")}, headers=h).json()["id"]
+    # left unsaid, a draft goes up the way it was marked
+    assert api.post(f"/api/item/{marked}/publish", json={"confirm": "public"}, headers=h).json()["anonymous"] is True
+    assert api.post(f"/api/item/{plain}/publish", json={"confirm": "public", "anonymous": True}, headers=h).json()["anonymous"] is True
+    assert api.post(f"/api/item/{named}/publish", json={"confirm": "public"}, headers=h).json()["anonymous"] is False
+    with A.db() as c:
+        owners = [c.execute("select user_id from items where id=?", (i,)).fetchone()["user_id"] for i in (marked, plain, named)]
+    assert owners[0] is None and owners[1] is None and owners[2] is not None
+    assert api.get("/api/me", headers=h).json()["traces"] == 1
+
+
+def test_an_older_database_lets_traces_lose_their_account(tmp_path):
+    import sqlite3, db as D
+    path = str(tmp_path / "old.db")
+    con = sqlite3.connect(path)
+    con.executescript("""
+        create table users(id integer primary key, name text unique not null, pw text not null, created real not null,
+          about text default '', is_admin integer default 0, api_token text unique);
+        create table items(id integer primary key, user_id integer not null, kind text not null, title text not null,
+          notes text default '', outcome text default 'unsure', harness text, model text, blob_key text not null,
+          bytes integer default 0, search_text text default '', n_msgs integer default 0, n_tools integer default 0,
+          sha text unique, created real not null, published real, flags integer default 0, dead integer default 0,
+          points integer default 0);
+        create index items_pub on items(published);
+        create index items_user on items(user_id);
+        insert into users(name, pw, created) values('old', 'x', 1);
+        insert into items(user_id, kind, title, blob_key, sha, created, published) values(1, 'trace', 'kept', 'k', 's', 1, 2);
+    """)
+    con.commit(); con.close()
+    d = D.DB(path)
+    d.init()
+    d.init()  # and again changes nothing
+    with d() as c:
+        it = c.execute("select * from items").fetchone()
+        assert it["title"] == "kept" and it["user_id"] == 1 and it["anonymous"] == 0
+        c.execute("update items set user_id=null where id=?", (it["id"],))
+        cols = {r["name"]: r["notnull"] for r in c.execute("pragma table_info(items)").fetchall()}
+        assert cols["user_id"] == 0 and "points" not in cols
+        names = {r["name"] for r in c.execute("select name from sqlite_master where type='index' and tbl_name='items'").fetchall()}
+        assert {"items_pub", "items_user"} <= names
+        assert not c.execute("select 1 from sqlite_master where name='items_old'").fetchall()
+
+
+def test_a_copy_is_refused_before_it_is_sent(monkeypatch):
+    import pytest, boto3, storage
+    moto = pytest.importorskip("moto")
+    os.environ.update(AWS_ACCESS_KEY_ID="x", AWS_SECRET_ACCESS_KEY="x", AWS_DEFAULT_REGION="us-east-1")
+    with moto.mock_aws():
+        boto3.client("s3").create_bucket(Bucket="cp-copy")
+        monkeypatch.setattr(A, "store", storage.S3Store("cp-copy"))
+        e, ce = client("copier")
+        f, cf = client("other")
+        body = ct.to_sts("pi", "m", [{"role": "user", "content": "a copy"}, {"role": "assistant", "content": "ok"}])
+        sha = ct.msgs_sha(ct.detect_and_convert(body)[2])
+        ask = {"bytes": len(body.encode()), "sha": sha}
+        assert e.post("/api/upload", json=ask, headers={"X-CSRF": ce}).status_code == 200     # nothing there yet
+        iid = e.post("/api/draft", json={"title": "the first copy", "content": body}, headers={"X-CSRF": ce}).json()["id"]
+        r = e.post("/api/upload", json=ask, headers={"X-CSRF": ce})
+        assert r.status_code == 409 and f"/item/{iid}" in r.json()["error"]
+        assert f.post("/api/upload", json=ask, headers={"X-CSRF": cf}).json()["error"] == "this exact trace is already here"
+        # asking doesn't use up the hour's uploads
+        for _ in range(70):
+            assert e.post("/api/upload", json=ask, headers={"X-CSRF": ce}).status_code == 409
+        assert e.post("/api/upload", json={"bytes": 10}, headers={"X-CSRF": ce}).status_code == 200
+
+
+def test_the_prompt_for_agents():
+    c = TestClient(A.app)
+    p = c.get("/prompt.txt")
+    assert p.status_code == 200 and "__SITE__" not in p.text and "--privacy low" in p.text and "Don't publish" in p.text
+    import html
+    front = html.unescape(c.get("/").text)
+    assert p.text.strip() in front and "works over ssh" not in front
+    # the README carries the same prompt, with the public address
+    readme = open(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "README.md")).read()
+    want = open(os.path.join(os.path.dirname(os.path.dirname(__file__)), "install", "prompt.txt")).read().replace("__SITE__", "https://commontraces.org").strip()
+    assert want in readme

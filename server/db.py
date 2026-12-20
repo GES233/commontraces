@@ -139,10 +139,23 @@ class DB:
                     c.raw.execute(f"alter table {table} add column if not exists {col} {kind}")
                 elif col not in {r[1] for r in c.raw.execute(f"pragma table_info({table})")}:
                     c.raw.execute(f"alter table {table} add column {col} {kind}")
+            # A trace published anonymously has no account on it, so items.user_id may be
+            # empty. Older databases made it required.
+            if self.pg:
+                c.raw.execute("alter table items alter column user_id drop not null")
+            elif any(r[1] == "user_id" and r[3] for r in c.raw.execute("pragma table_info(items)")):
+                # SQLite can't change a column, so move the rows into a table made by today's schema.
+                old = [r[1] for r in c.raw.execute("pragma table_info(items)")]
+                c.raw.execute("alter table items rename to items_old")
+                c.raw.executescript(sql)
+                cols = ",".join(x for x in old if x in {r[1] for r in c.raw.execute("pragma table_info(items)")})
+                c.raw.execute(f"insert into items({cols}) select {cols} from items_old")
+                c.raw.execute("drop table items_old")
+                c.raw.executescript(sql)  # the indexes went with the old table
 
 
 MIGRATE = (("users", "show_stats", "integer default 0"), ("users", "show_traces", "integer default 0"),
-           ("items", "cli_privacy", "text"))
+           ("items", "cli_privacy", "text"), ("items", "anonymous", "integer default 0"))
 
 
 class Tx:

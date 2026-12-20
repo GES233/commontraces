@@ -5,11 +5,12 @@ create table if not exists users(
   show_stats integer default 0, show_traces integer default 0);
 create table if not exists sessions(token text primary key, user_id integer not null, created real not null);
 create table if not exists items(
-  id integer primary key, user_id integer not null, kind text not null, title text not null,
+  id integer primary key, user_id integer, kind text not null, title text not null,
   notes text default '', outcome text default 'unsure', harness text, model text,
   blob_key text not null, bytes integer default 0, search_text text default '',
   n_msgs integer default 0, n_tools integer default 0, sha text unique, created real not null,
-  published real, flags integer default 0, dead integer default 0, cli_privacy text);
+  published real, flags integer default 0, dead integer default 0, cli_privacy text,
+  anonymous integer default 0);  -- user_id is empty once a trace is published anonymously
 create table if not exists comments(
   id integer primary key, item_id integer not null, user_id integer not null, step integer, verdict text,
   text text not null, created real not null, dead integer default 0);

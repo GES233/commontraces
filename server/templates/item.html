@@ -8,7 +8,8 @@
   {% if privacy.reasons %}<ul>{% for r in privacy.reasons %}<li>{{ r.why }}</li>{% endfor %}</ul>{% endif %}{% endif %}
   <form method="post" action="/item/{{ it.id }}/publish">
     <input type="hidden" name="csrf" value="{{ csrf }}">
-    <label><input type="checkbox" name="ack" value="yes" required> I've read it, there's nothing private left in it, and it's mine to share. Publish it into the public domain (CC0).</label>
+    <p><label><input type="checkbox" name="ack" value="yes" required> I've read it, there's nothing private left in it, and it's mine to share. Publish it into the public domain (CC0).</label></p>
+    <p><label><input type="checkbox" name="anonymous" value="yes"{% if it.anonymous %} checked{% endif %}> Publish it anonymously. We won't keep it under your account, so it won't be in your list and you won't be able to delete it.</label></p>
     <button>Publish</button>
   </form>
   <form method="post" action="/item/{{ it.id }}/delete"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">delete draft</button></form>

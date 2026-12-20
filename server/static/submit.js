@@ -34,11 +34,24 @@ const CHECKS = {
 };
 
 class Redactor {
-  constructor() { this.map = new Map(); this.counts = {}; this.found = {}; }
-  ph(value, label) {
+  constructor() { this.map = new Map(); this.counts = {}; this.found = {}; this.seen = new Map(); }
+  ph(value, label, kind = "pii", times = 1) {
     if (!this.map.has(value)) { this.counts[label] = (this.counts[label] || 0) + 1; this.map.set(value, `[${label}_${this.counts[label]}]`); }
-    this.found[label] = (this.found[label] || 0) + 1;
+    this.found[label] = (this.found[label] || 0) + times;
+    const s = this.seen.get(value) || { kind, times: 0 }; s.times += times; this.seen.set(value, s);
     return this.map.get(value);
+  }
+  // One line for each replaced value: the placeholder, then what it stood for. A key is
+  // cut short: enough to tell which one it is, without the whole key on screen.
+  replaced() {
+    const w = Math.max(0, ...[...this.map.values()].map((p) => p.length));
+    return [...this.map].map(([value, ph]) => {
+      const { kind, times } = this.seen.get(value);
+      let v = value.replace(/\s+/g, " ");
+      if (kind === "secret") v = v.length > 16 ? v.slice(0, 6) + "…" + v.slice(-4) : v.slice(0, 3) + "…";
+      else if (v.length > 70) v = v.slice(0, 67) + "…";
+      return `${ph.padEnd(w)}  ${v}${times > 1 ? `  (${times} times)` : ""}`;
+    });
   }
   // prefix is context the rules may read but not change: a JSON key, so that
   // {"api_key": "..."} is still seen as an assigned secret.
@@ -54,7 +67,7 @@ class Redactor {
     }
     spans.sort((x, y) => x[0] - y[0] || (y[1] - y[0]) - (x[1] - x[0]));
     let out = "", pos = 0;
-    for (const [s, e, v, r] of spans) { if (s < pos) continue; out += text.slice(pos, s) + this.ph(v, r.label); pos = e; }
+    for (const [s, e, v, r] of spans) { if (s < pos) continue; out += text.slice(pos, s) + this.ph(v, r.label, r.kind); pos = e; }
     return out + text.slice(pos);
   }
   // JSON and JSONL are redacted string by string, after decoding escapes: on the raw
@@ -76,8 +89,9 @@ class Redactor {
       if (v.length < 3 || v.includes('"') || v.includes("\\") || /\[[A-Z_]+_\d+\]/.test(v)) continue;
       // whole words only, so "Ann" doesn't turn "Annotate" into "[PERSON_1]otate"
       const rx = new RegExp("(?<![A-Za-z0-9_])" + v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?![A-Za-z0-9_])", "g");
-      if (!rx.test(text)) continue;
-      const ph = this.ph(v, label); rx.lastIndex = 0;
+      const n = (text.match(rx) || []).length;
+      if (!n) continue;
+      const ph = this.ph(v, label, "pii", n);
       text = text.replace(rx, () => ph);
     }
     return text;
@@ -132,6 +146,8 @@ $("redact").addEventListener("click", async () => {
     }
     const parts = Object.entries(r.found).map(([k, n]) => `${k.toLowerCase()} ${n}`);
     $("summary").textContent = parts.length ? `Replaced: ${parts.join(", ")}.` : "No matches. Read it anyway: names and private details can still be in there.";
+    const lines = r.replaced();
+    $("replaced").hidden = !lines.length; $("replaced").open = false; $("replaced-list").textContent = lines.join("\n");
     $("out").value = out; $("review").hidden = false;
     if (!$("status").textContent.startsWith("The privacy")) status("");
     if (!$("title").value) {

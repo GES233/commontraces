@@ -8,11 +8,12 @@ create table if not exists users(
 create table if not exists sessions(token text primary key, user_id bigint not null references users(id) on delete cascade,
   created double precision not null);
 create table if not exists items(
-  id bigint generated always as identity primary key, user_id bigint not null references users(id),
+  id bigint generated always as identity primary key, user_id bigint references users(id),
   kind text not null, title text not null, notes text default '', outcome text default 'unsure',
   harness text, model text, blob_key text not null, bytes integer default 0, search_text text default '',
   n_msgs integer default 0, n_tools integer default 0, sha text unique, created double precision not null,
   published double precision, flags integer default 0, dead integer default 0, cli_privacy text,
+  anonymous integer default 0,  -- user_id is empty once a trace is published anonymously
   tsv tsvector generated always as (
     setweight(to_tsvector('english', coalesce(title, '')), 'A') ||
     setweight(to_tsvector('english', coalesce(notes, '') || ' ' || coalesce(harness, '') || ' ' || coalesce(model, '')), 'B') ||

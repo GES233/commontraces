@@ -145,7 +145,7 @@ def test_prepare_reports_privacy_before_redaction(tmp_path):
 
 def test_upload_rules(tmp_path, monkeypatch):
     sent, rated = [], []
-    monkeypatch.setattr(ct, "upload_draft", lambda site, tok, content, title, notes="", outcome="unsure", privacy=None:
+    monkeypatch.setattr(ct, "upload_draft", lambda site, tok, content, title, notes="", outcome="unsure", privacy=None, anonymous=False:
                         (rated.append(privacy), sent.append(title))[0] or {"id": len(sent), "review_url": f"{site}/item/{len(sent)}"})
     up = lambda target, **kw: ct.upload_one("http://site", "tok", str(target), interactive=False, out=lambda *_: None, **kw)
     plain = tmp_path / "plain.jsonl"
@@ -303,3 +303,120 @@ def test_login_started_elsewhere_names_the_site(tmp_path, monkeypatch):
     assert ct.site_of() == ct.DEFAULT_SITE
     ct.save_config({"pending": {"site": "http://localhost:8000", "device_code": "x", "expires": 0}})
     assert ct.site_of() == "http://localhost:8000" and ct.site_of("http://other") == "http://other"
+
+
+def test_times_for_since_and_until():
+    import datetime as dt, time
+    now = time.time()
+    assert abs(ct.parse_when("7d") - (now - 7 * 86400)) < 5 and abs(ct.parse_when("12h") - (now - 12 * 3600)) < 5
+    assert abs(ct.parse_when("2w") - (now - 14 * 86400)) < 5 and abs(ct.parse_when("1mo") - (now - 30 * 86400)) < 5
+    day = dt.datetime(2026, 12, 1)
+    assert ct.parse_when("2026-12-01") == day.timestamp()
+    assert ct.parse_when("2026-12-01", end=True) == (day + dt.timedelta(days=1)).timestamp()   # through that day
+    assert ct.parse_when("2026-12-01 14:30") == day.replace(hour=14, minute=30).timestamp()
+    midnight = dt.datetime.combine(dt.date.today(), dt.time()).timestamp()
+    assert ct.parse_when("today") == midnight and ct.parse_when("yesterday", end=True) == midnight
+    for bad in ("soon", "2026-13-40", ""):
+        with pytest.raises(SystemExit, match="Can't read"):
+            ct.parse_when(bad)
+
+
+def some_sessions(tmp_path, monkeypatch):
+    """Five sessions: two projects, two agents, a day apart, and one in a private repo."""
+    import time
+    now = time.time()
+    work = repo(tmp_path, "git@git.acme.io:platform/billing.git", name="billing")
+    spec = [("a", "claude-code", "/home/jane/oss/tool", 0.5, "fix the parser"),
+            ("b", "codex", "/home/jane/oss/tool", 1.5, "add retries"),
+            ("c", "claude-code", "/home/jane/oss/tool/docs", 2.5, "write the docs"),
+            ("d", "claude-code", "/home/jane/oss/other", 3.5, "bump the version"),
+            ("e", "claude-code", work, 4.5, "refactor billing")]
+    order = []
+    for name, harness, cwd, days, text in spec:
+        f = tmp_path / f"{name}.jsonl"
+        f.write_text(raw(text, cwd=cwd))
+        order.append((harness, str(f), 300, now - days * 86400))
+    monkeypatch.setattr(ct, "discover", lambda sub=False, with_time=False: order if with_time else [x[:3] for x in order])
+    return order, now
+
+
+def test_narrowing_the_list(tmp_path, monkeypatch):
+    _, now = some_sessions(tmp_path, monkeypatch)
+    first = lambda **kw: [r["first"] for r in ct.sessions(limit=None, **kw)]
+    assert first(folders=["/home/jane/oss/tool"]) == ["fix the parser", "add retries", "write the docs"]   # and below
+    assert first(folders=["/home/jane/oss/*"]) == ["fix the parser", "add retries", "write the docs", "bump the version"]
+    assert first(since=now - 2 * 86400) == ["fix the parser", "add retries"]
+    assert first(until=now - 2 * 86400) == ["write the docs", "bump the version", "refactor billing"]
+    assert first(since=now - 3 * 86400, until=now - 86400) == ["add retries", "write the docs"]
+    assert first(agents=["codex"]) == ["add retries"] and len(first(agents=["claude"])) == 4
+    assert first(levels=["high"]) == ["refactor billing"] and "refactor billing" not in first(levels=["low"])
+    assert first(folders=["/home/jane/oss/tool"], agents=["claude"], since=now - 86400) == ["fix the parser"]
+    # the numbers are still the ones from the whole list, so `upload 2` means the same session
+    assert [r["n"] for r in ct.sessions(limit=None, agents=["codex"])] == [2]
+    # an excluded folder stays out, whatever is asked for
+    ct.save_config({"exclude": ["/home/jane/oss/other"]})
+    assert first(folders=["/home/jane/oss"]) == ["fix the parser", "add retries", "write the docs"]
+    # from the command line
+    ask = lambda **kw: type("A", (), dict(dict(folder=None, since=None, until=None, agent=None, privacy=None), **kw))()
+    assert ct.filters_of(ask(folder=["."], privacy=["low"])) == {"folders": ["."], "levels": ["low"]}
+    with pytest.raises(SystemExit, match="no agent called nope"):
+        ct.filters_of(ask(agent=["nope"]))
+    with pytest.raises(SystemExit, match="later than"):
+        ct.filters_of(ask(since="1d", until="3d"))
+
+
+def test_ranges():
+    assert ct.expand_targets(["3-5", "9", "a.jsonl"]) == ["3", "4", "5", "9", "a.jsonl"]
+    with pytest.raises(SystemExit, match="smaller number first"):
+        ct.expand_targets(["8-3"])
+
+
+def test_a_batch_leaves_out_high_and_stops_at_the_limit(tmp_path, monkeypatch):
+    order, _ = some_sessions(tmp_path, monkeypatch)
+    sent, said = [], []
+
+    def fake(site, tok, content, title, notes="", outcome="unsure", privacy=None, anonymous=False):
+        if title == "write the docs":
+            raise ct.SiteError(409, "you've already uploaded this one: http://site/item/7")
+        if title == "bump the version":
+            raise ct.SiteError(429, "slow down a little: 60 uploads an hour")
+        sent.append((title, anonymous))
+        return {"id": len(sent), "review_url": f"{site}/item/{len(sent)}"}
+    monkeypatch.setattr(ct, "upload_draft", fake)
+    rows = ct.sessions(limit=None)
+    res = ct.upload_batch("http://site", "tok", rows, interactive=False, yes=True, anonymous=True, say=said.append)
+    assert sent == [("fix the parser", True), ("add retries", True)]
+    assert [r["uploaded"] for r in res] == [True, True, False, False, False]
+    assert res[2]["status"] == 409 and res[3]["status"] == 429
+    assert "privacy check says high" in res[4]["stopped"]            # never tried, limit or not
+    assert any("draft 1" in x for x in said) and any("stopped taking uploads" in x for x in said)
+    assert any("commontraces publish 1 2" in x for x in said)
+    # a script has to say yes, as for one session
+    sent.clear()
+    res = ct.upload_batch("http://site", "tok", ct.sessions(limit=2), interactive=False, say=lambda *_: None)
+    assert not sent and all("--yes" in r["stopped"] for r in res)
+    # sessions you name go the same way, and force lets a high one through
+    monkeypatch.setattr(ct, "upload_draft", lambda *a, **k: (sent.append(a[3]), {"id": 9, "review_url": "u"})[1])
+    rows = ct.rows_for(["1", "5", order[1][1]])
+    assert [r["n"] for r in rows] == [1, 5, None] and rows[2]["harness"] == "codex"
+    ct.upload_batch("http://site", "tok", rows, interactive=False, yes=True, force=True, say=lambda *_: None)
+    assert sent == ["fix the parser", "refactor billing", "add retries"]
+
+
+def test_what_was_replaced_is_shown_to_you_only(tmp_path):
+    f = tmp_path / "s.jsonl"
+    f.write_text(raw("email jane.roe@acme.io and jane.roe@acme.io, key sk-ant-api03-AbCdEf1234567890XyZabcDEF4567"))
+    assert ct.session_info(str(f))["first"].startswith("email [EMAIL_1] and [EMAIL_1], key [")   # lists show it cleaned
+    red = ct.redacted_of(str(f))
+    by = {x["placeholder"].rsplit("_", 1)[0].strip("["): x for x in red}
+    assert by["EMAIL"]["value"] == "jane.roe@acme.io" and by["EMAIL"]["times"] == 2
+    lines = "\n".join(ct.replaced_lines(red))
+    assert "jane.roe@acme.io  (2 times)" in lines
+    assert "sk-ant…4567" in lines and "AbCdEf1234567890" not in lines       # a key is cut short
+    env = dict(os.environ, HOME=str(tmp_path), USERPROFILE=str(tmp_path), COMMONTRACES_SITE="http://127.0.0.1:9")
+    cli = [sys.executable, os.path.join(HERE, "commontraces.py")]
+    human = subprocess.run(cli + ["check", str(f)], capture_output=True, text=True, env=env).stdout
+    assert "jane.roe@acme.io" in human and "replaced with placeholders" in human
+    for cmd in (["check", str(f), "--json"], ["prep", str(f), "--json"]):                # an agent gets counts, not values
+        out = subprocess.run(cli + cmd, capture_output=True, text=True, env=env).stdout
+        assert "jane.roe" not in out and "AbCdEf" not in out and json.loads(out)["replaced"]["email"] == 2

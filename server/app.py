@@ -207,14 +207,20 @@ def render(request: Request, name: str, c, **ctx):
     u = current_user(request, c)
     ctx.setdefault("steps", None)
     ctx.update(request=request, me=u, site=SITE_NAME, ago=ago, source_url=SOURCE_URL, site_url=site_url(request), v=STATIC_V,
-               csrf=csrf_for(request.cookies.get("s", "")) if u else "", turnstile=TURNSTILE_SITEKEY)
+               csrf=csrf_for(request.cookies.get("s", "")) if u else "", turnstile=TURNSTILE_SITEKEY,
+               agent_prompt=agent_prompt(request))
     return tpl.TemplateResponse(request, name, ctx)
+
+
+def agent_prompt(request: Request) -> str:
+    """The prompt people paste into their agent, shown with the steps and served at /prompt.txt."""
+    return (ROOT / "install" / "prompt.txt").read_text().replace("__SITE__", site_url(request)).strip()
 
 
 def contributions(c, uid: int) -> dict:
     t = c.execute("select count(*), coalesce(sum(n_msgs),0) from items where user_id=? and published is not null and dead=0", (uid,)).fetchone()
-    fb = c.execute("select count(*) from comments c join items i on i.id=c.item_id where c.user_id=? and i.user_id!=? and c.dead=0",
-                   (uid, uid)).fetchone()[0]
+    fb = c.execute("""select count(*) from comments c join items i on i.id=c.item_id
+        where c.user_id=? and (i.user_id is null or i.user_id!=?) and c.dead=0""", (uid, uid)).fetchone()[0]
     return {"traces": t[0], "steps": t[1], "feedback": fb}
 
 
@@ -296,7 +302,8 @@ def search(request: Request, q: str = "", p: int = 1):
 
 
 def load_item(c, iid: int, request: Request):
-    it = c.execute(item_row_sql("i.id=?").replace("i.dead, i.user_id", "i.dead, i.user_id, i.notes, i.blob_key, i.cli_privacy"), (iid,)).fetchone()
+    it = c.execute(item_row_sql("i.id=?").replace("i.dead, i.user_id", "i.dead, i.user_id, i.notes, i.blob_key, i.cli_privacy, i.anonymous"),
+                   (iid,)).fetchone()
     if not it:
         raise HTTPException(404)
     me = current_user(request, c)
@@ -344,7 +351,7 @@ def dump_lines():
     with db() as c:
         items = c.execute("""select i.id, i.kind, i.title, i.notes, i.outcome, i.harness, i.model, i.blob_key, i.published,
             case when u.show_traces=1 then u.name end as author
-            from items i join users u on u.id=i.user_id where i.published is not null and i.dead=0 order by i.id""").fetchall()
+            from items i left join users u on u.id=i.user_id where i.published is not null and i.dead=0 order by i.id""").fetchall()
     for it in items:
         with db() as c:
             fb = [dict(step=r["step"], verdict=r["verdict"], text=r["text"]) for r in
@@ -796,6 +803,11 @@ def install_ps1(request: Request):
     return _script(request, "install.ps1", "text/plain")
 
 
+@app.get("/prompt.txt")
+def prompt_txt(request: Request):
+    return PlainTextResponse(agent_prompt(request) + "\n", headers={"Cache-Control": "no-cache"})
+
+
 @app.get("/skill.md")
 def skill_md(request: Request):
     return _script(request, "SKILL.md", "text/markdown")
@@ -827,15 +839,32 @@ async def api_upload(request: Request):
     with db() as c:
         u = require_user(request, c)
     try:
-        n = int((await request.json()).get("bytes") or 0)
-    except (ValueError, TypeError, json.JSONDecodeError):
+        d = await request.json()
+        n = int(d.get("bytes") or 0)
+    except (ValueError, TypeError, AttributeError, json.JSONDecodeError):
         raise HTTPException(400, "send JSON with the file's size in bytes")
     if not 0 < n <= MAX_BYTES:
         raise HTTPException(413, "traces are capped at 10 MB")
+    # The cli says what it's about to send, so a copy is refused here, before the file
+    # travels and without using up one of the hour's uploads. That lets someone run the
+    # same batch again after it was cut short.
+    sha = d.get("sha")
+    if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha):
+        if limited(f"have:{u['id']}", 600, 3600):
+            raise HTTPException(429, "slow down a little")
+        with db() as c:
+            refuse_copy(c, u, sha, request)
     if limited(f"upload:{u['id']}", 60, 3600):
         raise HTTPException(429, "slow down a little: 60 uploads an hour")
     key = f"incoming/{u['id']}/{secrets.token_urlsafe(18)}.jsonl"
     return {"key": key, "url": store.presign_put(key, n, UPLOAD_TYPE), "headers": {"Content-Type": UPLOAD_TYPE}}
+
+
+def refuse_copy(c, u, sha: str, request: Request):
+    dup = c.execute("select id, user_id from items where sha=?", (sha,)).fetchone()
+    if dup:
+        raise HTTPException(409, f"you've already uploaded this one: {site_url(request)}/item/{dup['id']}"
+                            if dup["user_id"] == u["id"] else "this exact trace is already here")
 
 
 def take_upload(u, key: str) -> str:
@@ -878,6 +907,8 @@ async def api_draft(request: Request):
         title = (d.get("title") or "").strip()[:120]
         if len(title) < 4:
             raise HTTPException(400, "give it a title")
+        if not d.get("key") and limited(f"upload:{u['id']}", 60, 3600):  # sent here and not to the bucket: the same limit
+            raise HTTPException(429, "slow down a little: 60 uploads an hour")
         content = take_upload(u, str(d["key"])) if d.get("key") else d.get("content")
         if not isinstance(content, str) or not content.strip():
             raise HTTPException(400, "there's nothing in that upload")
@@ -890,7 +921,7 @@ async def api_draft(request: Request):
         harness = model = None
         n_msgs = n_tools = 0
         search_text = content[:100_000]
-        same = content  # what makes two uploads the same one
+        sha = hashlib.sha256(content.encode()).hexdigest()  # what makes two uploads the same one
         if kind == "trace":
             try:
                 harness, model, msgs = ct.detect_and_convert(content)
@@ -901,41 +932,42 @@ async def api_draft(request: Request):
             if n_msgs < 2 or not any(m["role"] == "assistant" for m in msgs):
                 raise HTTPException(400, "a trace needs at least one user message and one model reply")
             harness = str(d.get("harness") or harness)[:40]
-            same = json.dumps(msgs, sort_keys=True, ensure_ascii=False)  # the messages, whatever the title says
+            sha = ct.msgs_sha(msgs)  # the messages, whatever the title says
             content = ct.to_sts(harness, model, msgs, title)
             search_text = "\n".join(m.get("content") or "" for m in msgs if m["role"] in ("user", "assistant"))[:100_000]
             if ct.scan_secrets(content):  # conversion can join split strings
                 raise HTTPException(422, "secrets found after conversion; redact and try again")
-        sha = hashlib.sha256(same.encode()).hexdigest()
-        dup = c.execute("select id, user_id from items where sha=?", (sha,)).fetchone()
-        if dup:
-            raise HTTPException(409, f"you've already uploaded this one: {site_url(request)}/item/{dup['id']}"
-                                if dup["user_id"] == u["id"] else "this exact trace is already here")
+        refuse_copy(c, u, sha, request)
         # Drafts get an unguessable key; the file moves to traces/ when it's published.
         key = f"drafts/{secrets.token_urlsafe(24)}.jsonl.gz"
         storage.put_text(store, key, content)
         # The cli's own rating of the session, one word. Its reasons name folders and repos, so they stay on that machine.
         cli_privacy = d.get("privacy") if d.get("privacy") in ("low", "medium", "high") else None
+        # A draft always belongs to an account, or nobody could read it. One marked anonymous
+        # loses the account when it's published (see do_publish).
         iid = c.execute("""insert into items(user_id, kind, title, notes, outcome, harness, model, blob_key, bytes, search_text,
-            n_msgs, n_tools, sha, created, cli_privacy) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) returning id""",
+            n_msgs, n_tools, sha, created, cli_privacy, anonymous) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) returning id""",
             (u["id"], kind, title, str(d.get("notes") or "")[:4000], outcome, harness, model, key, len(content.encode()),
-             search_text.replace("\x00", ""), n_msgs, n_tools, sha, time.time(), cli_privacy)).fetchone()["id"]
+             search_text.replace("\x00", ""), n_msgs, n_tools, sha, time.time(), cli_privacy,
+             int(d.get("anonymous") is True))).fetchone()["id"]
         return {"id": iid, "review_url": f"/item/{iid}"}
 
 
 @app.post("/item/{iid}/publish")
-def publish(request: Request, iid: int, csrf: str = Form(""), ack: str = Form("")):
+def publish(request: Request, iid: int, csrf: str = Form(""), ack: str = Form(""), anonymous: str = Form("")):
     with db() as c:
         u = require_user(request, c, csrf)
         if ack != "yes":
             raise HTTPException(400, "tick the box to confirm this becomes public")
-        do_publish(c, u, iid)
+        do_publish(c, u, iid, anonymous == "yes")
         return RedirectResponse(f"/item/{iid}", 303)
 
 
 @app.post("/api/item/{iid}/publish")
 async def api_publish(request: Request, iid: int):
-    """Publish a draft from the cli. The client must send {"confirm": "public"}."""
+    """Publish a draft from the cli. The client must send {"confirm": "public"}. With
+    "anonymous": true the trace loses its account as it goes public; left out, the
+    draft is published the way it was marked when it was uploaded."""
     try:
         d = await request.json()
     except (ValueError, json.JSONDecodeError):
@@ -944,32 +976,54 @@ async def api_publish(request: Request, iid: int):
         raise HTTPException(400, 'send {"confirm": "public"} to make this draft public')
     with db() as c:
         u = require_user(request, c)
-        do_publish(c, u, iid)
-        return {"id": iid, "url": f"/item/{iid}"}
+        anon = do_publish(c, u, iid, d["anonymous"] if isinstance(d.get("anonymous"), bool) else None)
+        return {"id": iid, "url": f"/item/{iid}", "anonymous": anon}
 
 
 @app.get("/api/me")
 def api_me(request: Request):
     with db() as c:
         u = require_user(request, c, check_csrf=False)
-        drafts = c.execute("select id, title, created from items where user_id=? and published is null order by created desc",
-                           (u["id"],)).fetchall()
-        return {"name": u["name"], "drafts": [dict(d) for d in drafts], **contributions(c, u["id"])}
+        drafts = c.execute("""select id, title, created, anonymous from items where user_id=? and published is null
+            order by created desc""", (u["id"],)).fetchall()
+        return {"name": u["name"], "drafts": [dict(d, anonymous=bool(d["anonymous"])) for d in drafts],
+                "daily_limit": None if u["is_admin"] else daily_cap(u), **contributions(c, u["id"])}
 
 
-def do_publish(c, u, iid: int):
+def do_publish(c, u, iid: int, anonymous: bool | None = None) -> bool:
+    """Make a draft public. Returns whether it went up anonymously.
+
+    Published anonymously, the row loses its user_id, so the database no longer says
+    whose trace it is. Its owner can't delete it after that, because the site can't
+    tell who the owner was; an admin still can. None means the way the draft was
+    marked when it was uploaded."""
     it = c.execute("select * from items where id=? and user_id=?", (iid, u["id"])).fetchone()
     if not it or it["published"]:
         raise HTTPException(404, "no draft with that number")
-    today = c.execute("select count(*) from items where user_id=? and published > ?", (u["id"], time.time() - 86400)).fetchone()[0]
+    anon = bool(it["anonymous"]) if anonymous is None else anonymous
+    now = time.time()
+    # Anonymous traces can't be counted from the table, which doesn't say whose they are.
+    # They're counted in memory, by account, for the same day.
+    mine = [t for t in _hits[f"anon:{u['id']}"] if now - t < 86400]
+    today = c.execute("select count(*) from items where user_id=? and published > ?", (u["id"], now - 86400)).fetchone()[0] + len(mine)
     if today >= daily_cap(u) and not u["is_admin"]:
-        raise HTTPException(429, f"you've published {today} today, which is the limit for now. Accounts get more room after their first week.")
+        raise HTTPException(429, f"you've published {today} today, which is the limit for now."
+                            + (" Accounts get more room after their first week." if now - u["created"] < NEW_ACCOUNT else ""))
     key = f"traces/{it['sha'][:2]}/{it['sha']}.jsonl.gz"
     if it["blob_key"] != key:
         store.copy(it["blob_key"], key)
-    c.execute("update items set published=?, blob_key=?, cli_privacy=null where id=?", (time.time(), key, iid))
+    if anon:
+        # Times are kept to the hour, so they can't be matched to the second against
+        # when an account's device was last used.
+        hour = now - now % 3600
+        c.execute("update items set published=?, created=?, blob_key=?, cli_privacy=null, anonymous=1, user_id=null where id=?",
+                  (hour, hour, key, iid))
+        _hits[f"anon:{u['id']}"] = mine + [now]
+    else:
+        c.execute("update items set published=?, blob_key=?, cli_privacy=null, anonymous=0 where id=?", (now, key, iid))
     if it["blob_key"] != key:
         store.delete(it["blob_key"])
+    return anon
 
 
 @app.post("/item/{iid}/delete")
