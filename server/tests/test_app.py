@@ -1,4 +1,4 @@
-import json, os, re, sys, tempfile
+import html, json, os, re, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 os.environ["CP_DATA_DIR"] = tempfile.mkdtemp()
 from fastapi.testclient import TestClient
@@ -37,9 +37,10 @@ def test_flow():
     assert "fix a bug" in b.get("/").text and "fix a bug" in b.get("/browse").text
     # the page used to be called "new", and the tab for the data says "download"
     assert b.get("/new", follow_redirects=False).headers["location"] == "/browse"
-    assert b.get("/download", follow_redirects=False).headers["location"] == "/data"
+    assert b.get("/download", follow_redirects=False).headers["location"] == "/download-data"
+    assert b.get("/data", follow_redirects=False).headers["location"] == "/download-data"   # its address until now
     nav = b.get("/").text.split("<header>")[1].split("</header>")[0]
-    assert [x.split("<")[0] for x in nav.split('">')[2:6]] == ["browse", "download", "submit", "faq"]
+    assert [x.split("<")[0] for x in nav.split('">')[2:6]] == ["browse", "download data", "submit", "faq"]
     assert b.post(f"/vote/i/{iid}", data={"csrf": cb}).status_code in (404, 405)  # no voting
     b.post(f"/item/{iid}/comment", data={"csrf": cb, "text": "step 2 skipped the tests", "step": "2", "verdict": "bad"})
     page = b.get(f"/item/{iid}").text
@@ -49,8 +50,8 @@ def test_flow():
     assert d[0]["feedback"][0]["verdict"] == "bad" and d[0]["license"] == "CC0-1.0" and d[0]["steps"] == 2
     assert d[0]["file"].endswith(f"/item/{iid}.jsonl") and "content" not in d[0]
     assert TestClient(A.app).get(d[0]["file"]).status_code == 200
-    assert "/data/index.jsonl" in b.get("/data").text and "1 trace so far" in b.get("/data").text
-    assert b.get("/dump.jsonl", follow_redirects=False).headers["location"] == "/data"
+    assert "/data/index.jsonl" in b.get("/download-data").text and "1 trace so far" in b.get("/download-data").text
+    assert b.get("/dump.jsonl", follow_redirects=False).headers["location"] == "/download-data"
     r = a.post("/api/draft", json={"title": "fix a bug", "content": trace()}, headers={"X-CSRF": ca})
     assert r.status_code == 409  # duplicate
     # traces are never linked to their submitter in public
@@ -113,7 +114,7 @@ def test_public_bucket(monkeypatch):
     line = [json.loads(l) for l in gzip.decompress(A.store.get("exports/index.jsonl.gz")).decode().splitlines()
             if "public bucket" in l][0]
     assert line["file"] == f"https://files.example.org/{key}"
-    assert "https://files.example.org/exports/index.jsonl.gz | gunzip" in anon.get("/data").text
+    assert "https://files.example.org/exports/index.jsonl.gz | gunzip" in anon.get("/download-data").text
     # an admin hiding it moves the file off its public address
     with A.db() as c:
         c.execute("update users set is_admin=1 where name='dana'")
@@ -612,9 +613,13 @@ def test_for_search_engines():
     assert '<meta name="description" content="It worked on the second try.">' in page
     front = anon.get("/").text
     assert "<title>commontraces: real coding-agent traces in the public domain</title>" in front
-    assert "level the playing field and accelerate open-source LLM research.</p>" in front and "Everything published here is CC0" in front
+    assert "level the playing field and accelerate open-source LLM research.</p>" in front
+    assert "<p><b>Privacy.</b> Our upload CLI redacts keys and personal details locally, on your device." in front
+    assert ("<p>Commontraces is a place to share your agent traces, such as your full log of a session with Claude Code, Codex or "
+            "another coding agent. Open models need real data to get better, and there is a lot of it sitting on people's laptops.</p>"
+            ) in html.unescape(anon.get("/faq").text) and "Everything published here is CC0" in front
     assert "<h1>Contribute the logs sitting on your computer to accelerate open-source LLM development.</h1>" in front
-    assert '<a href="/data">download and use</a>' in front and "the open-weight labs have almost none" in front
+    assert '<a href="/download-data">download and use</a>' in front and "the open-weight labs have almost none" in front
     assert "The <a href=\"/faq\">FAQ</a> has more on how we protect your privacy.</p>" in front
     assert "source</a>" not in front and "The code for" not in front  # only once the repository is public
     # no search bar at the foot of the page: a link, and the box is on the search page itself
@@ -647,7 +652,7 @@ def test_for_search_engines():
     robots = anon.get("/robots.txt").text
     assert "Disallow: /api/" in robots and "Sitemap: http://testserver/sitemap.xml" in robots
     assert f"<loc>http://testserver/item/{iid}</loc>" in anon.get("/sitemap.xml").text
-    assert '"@type": "Dataset"' in anon.get("/data").text
+    assert '"@type": "Dataset"' in anon.get("/download-data").text
     assert anon.get("/favicon.ico").headers["content-type"] == "image/png" and "favicon.svg" in front
     # the logo is a green circle: in the header, and at the top of the README in a light and a dark copy
     assert "header .name::before" in anon.get("/static/style.css").text

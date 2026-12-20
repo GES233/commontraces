@@ -1,16 +1,15 @@
-<h1><a href="https://commontraces.org"><picture><source media="(prefers-color-scheme: dark)" srcset="server/static/logo-dark.svg"><img src="server/static/logo.svg" width="24" height="24" alt=""></picture></a> commontraces</h1>
+<h1><a href="https://commontraces.org"><picture><source media="(prefers-color-scheme: dark)" srcset="server/static/logo-dark.svg"><img src="server/static/logo.svg" width="24" height="24" align="absmiddle" alt=""></picture></a> commontraces</h1>
+
+**Contribute the logs sitting on your computer to accelerate open-source LLM development.**<br>
+[commontraces.org](https://commontraces.org)
 
 <br>
 
-**Contribute the logs sitting on your computer to accelerate open-source LLM development.**
-
-The site is [commontraces.org](https://commontraces.org).
-
-commontraces is a crowdsourced collection of real coding agent traces. The uploaded traces are CC0 (public domain), free for any person or organization to [download and use](https://commontraces.org/data).
+commontraces is a crowdsourced collection of real coding agent traces. The uploaded traces are CC0 (public domain), free for any person or organization to [download and use](https://commontraces.org/download-data).
 
 Current closed-source AI labs see an enormous number of real sessions through their own products, and can mine them for training data. The open-source community and the open-weight labs have almost none. The goal of commontraces is to give them that data to level the playing field and accelerate open-source LLM research.
 
-**Privacy.** Our upload cli redacts keys and personal details locally, on your device. You can also flag sessions that shouldn't be uploaded at all using your own coding agent. You don't need an email to start contributing, and you can publish anonymously, in which case we don't store who the author was at all.
+**Privacy.** Our upload CLI redacts keys and personal details locally, on your device. You can also flag sessions that shouldn't be uploaded at all using your own coding agent. You don't need an email to start contributing, and you can publish anonymously, in which case we don't store who the author was at all.
 
 The [FAQ](https://commontraces.org/faq) has more on how we protect your privacy.
 
@@ -195,7 +194,7 @@ To see what the model flags in your own sessions, run `uv run eval/flag_review.p
 
 ## Getting the data
 
-Everything published is CC0, and you don't need an account to download it. [commontraces.org/data](https://commontraces.org/data) has an index with one line for each trace: its title, agent, model, steps, pictures, feedback and the address of its file. Each trace is its own JSONL file. There's no single archive, because one file of everything would grow with every trace.
+Everything published is CC0, and you don't need an account to download it. [commontraces.org/download-data](https://commontraces.org/download-data) has an index with one line for each trace: its title, agent, model, steps, pictures, feedback and the address of its file. Each trace is its own JSONL file. There's no single archive, because one file of everything would grow with every trace.
 
 ## Run the site
 

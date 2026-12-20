@@ -4,7 +4,7 @@
 {% block main %}
 <div class="faq">
 <h2 id="what"><a href="#what">What is this?</a></h2>
-<p>{{ site|capitalize }} is a place to share your agent traces, such as your full log of a session with Claude Code, Codex or another coding agent. Open models need real data to get better, and most of it is sitting on people's laptops.</p>
+<p>{{ site|capitalize }} is a place to share your agent traces, such as your full log of a session with Claude Code, Codex or another coding agent. Open models need real data to get better, and there is a lot of it sitting on people's laptops.</p>
 <p>Current closed-source AI labs see an enormous number of real sessions through their own products, and can mine them for training data. The open-source community and the open-weight labs have almost none. We think {{ site }} is a small step towards narrowing that gap.</p>
 
 <h2 id="agent"><a href="#agent">Can my agent do this for me?</a></h2>
@@ -12,7 +12,7 @@
 {{ code(agent_prompt, "prompt") }}
 
 <h2 id="public"><a href="#public">Who can see what I post?</a></h2>
-<p>Everyone. Published traces and feedback are public domain (<a href="https://creativecommons.org/publicdomain/zero/1.0/">CC0</a>), and anyone can <a href="/data">download all of it</a>. Treat it as public the moment you press publish.</p>
+<p>Everyone. Published traces and feedback are public domain (<a href="https://creativecommons.org/publicdomain/zero/1.0/">CC0</a>), and anyone can <a href="/download-data">download all of it</a>. Treat it as public the moment you press publish.</p>
 
 <h2 id="name"><a href="#name">Is my name attached to my traces?</a></h2>
 <p>No. A trace never shows the username that uploaded it, on the web viewer or in the data bucket. Only you can see which traces you have uploaded. Feedback you leave on other people's traces does show your username.</p>
@@ -84,6 +84,6 @@
 <p>Not which traces are yours. A published trace is public, but nothing on it says who shared it. Only you can see the traces you've uploaded that you didn't upload anonymously.</p>
 
 <h2 id="data"><a href="#data">How do I get the data?</a></h2>
-<p>See the <a href="/data">download</a> page.</p>
+<p>See the <a href="/download-data">download data</a> page.</p>
 </div>
 {% endblock %}

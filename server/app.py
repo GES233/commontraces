@@ -369,8 +369,9 @@ def old_newest():
 
 
 @app.get("/download")
+@app.get("/data")
 def download_page():
-    return RedirectResponse("/data", 302)  # the tab says "download"; the page and its files live under /data
+    return RedirectResponse("/download-data", 301)  # what the page has been called before
 
 
 @app.get("/browse", response_class=HTMLResponse)
@@ -475,7 +476,7 @@ def index_url() -> str:
     return public_url(INDEX_KEY) if PUBLIC_URL else "/data/index.jsonl"
 
 
-@app.get("/data", response_class=HTMLResponse)
+@app.get("/download-data", response_class=HTMLResponse)
 def data_page(request: Request):
     with db() as c:
         n = c.execute("select count(*), coalesce(sum(bytes),0) from items where published is not null and dead=0").fetchone()
@@ -493,7 +494,7 @@ def data_index(request: Request):
 @app.get("/dump.jsonl")
 def dump():
     """Where everything used to be one file. It grew with every trace, so now there's an index."""
-    return RedirectResponse("/data", 301)
+    return RedirectResponse("/download-data", 301)
 
 
 def write_export() -> int:
@@ -707,7 +708,7 @@ def sitemap(request: Request):
     with db() as c:
         rows = c.execute("""select id, published from items where published is not null and dead=0
             order by published desc limit 45000""").fetchall()
-    urls = [f"<url><loc>{base}{x}</loc></url>" for x in ("/", "/browse", "/faq", "/data")]
+    urls = [f"<url><loc>{base}{x}</loc></url>" for x in ("/", "/browse", "/faq", "/download-data")]
     urls += [f"<url><loc>{base}/item/{r['id']}</loc><lastmod>{time.strftime('%Y-%m-%d', time.gmtime(r['published']))}</lastmod></url>"
              for r in rows]
     return Response('<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'

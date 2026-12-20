@@ -68,7 +68,7 @@ In Cloudflare, **Turnstile → Add widget** for `commontraces.org`. Note the sit
 
 ## 5. The index
 
-Nothing to set up. `/data` points at `exports/index.jsonl.gz` in the bucket: one line for each published trace, with the address of its file. The site writes it when it starts, once a day after that, and a few minutes after a trace is published, deleted or hidden. Look for `index: wrote N traces` in the service's logs.
+Nothing to set up. `/download-data` points at `exports/index.jsonl.gz` in the bucket: one line for each published trace, with the address of its file. The site writes it when it starts, once a day after that, and a few minutes after a trace is published, deleted or hidden. Look for `index: wrote N traces` in the service's logs.
 
 ## Costs, roughly
 

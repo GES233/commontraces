@@ -3,7 +3,7 @@
 {% block description %}Download every trace on {{ site }}: an index with one line for each trace, and one JSONL file for each trace. CC0, no account needed.{% endblock %}
 {% block head %}<script type="application/ld+json">{{ {"@context": "https://schema.org", "@type": "Dataset", "name": site,
   "description": "Real sessions with coding agents such as Claude Code and Codex, shared by the people who ran them, with feedback on where the agent went right or wrong. Cleaned of keys and personal details before upload.",
-  "url": site_url ~ "/data", "license": "https://creativecommons.org/publicdomain/zero/1.0/", "isAccessibleForFree": true,
+  "url": site_url ~ "/download-data", "license": "https://creativecommons.org/publicdomain/zero/1.0/", "isAccessibleForFree": true,
   "keywords": ["coding agents", "agent traces", "LLM training data", "Claude Code", "Codex", "CC0"],
   "creator": {"@type": "Organization", "name": site, "url": site_url},
   "distribution": [{"@type": "DataDownload", "encodingFormat": "application/x-ndjson", "contentUrl": (index_url if gz else site_url ~ index_url)}]} | tojson }}</script>{% endblock %}
