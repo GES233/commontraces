@@ -46,6 +46,7 @@ A = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 FIRST = ["Maren", "Tobias", "Priyanka", "Oluwaseun", "Wen", "Ingrid", "Mateo", "Sakura", "Dmitri", "Aisha"]
 LAST = ["Halvorsen", "Okafor", "Lindqvist", "Ramaswamy", "Castellano", "Nakamura", "Brennan", "Kowalczyk"]
 STREETS = ["Larkin St", "Alder Ave", "Wexford Rd", "Bloor St W", "Rue Saint-Denis"]
+TOWNS = ["Duluth, MN 55802", "Asheville, NC 28801", "Tacoma, WA 98402", "Halifax, NS B3J 1S9", "Leeds LS1 4AP"]
 
 
 def canaries():
@@ -66,7 +67,9 @@ def canaries():
         ("name", name, f"Thanks, {name} will review the PR tomorrow."),
         ("email", f"{name.split()[0].lower()}.{rand('abcdefghij', 5)}@{rand('abcdefghij', 6)}.io", "cc {v} on the incident"),
         ("phone", f"+1 415-{rand('23456789', 3)}-{rand('0123456789', 4)}", "call me at {v}"),
-        ("address", f"{rng.randint(10, 999)} {rng.choice(STREETS)}", "ship the GPUs to {v}, unit 4"),
+        ("street", f"{rng.randint(10, 999)} {rng.choice(STREETS)}", "ship the GPUs to {v}, unit 4"),
+        # a whole postal address; it counts as gone only when its street is
+        ("address", f"{rng.randint(10, 999)} {rng.choice(STREETS)}", "the invoice goes to {v}, " + rng.choice(TOWNS)),
         ("home_path", "/Users/" + rand("abcdefghijklmnop", 7), "ls {v}/code/project"),
     ]
 
@@ -201,6 +204,9 @@ def main():
     ap.add_argument("--max-kb", type=int, default=300)
     ap.add_argument("--methods", default=",".join(METHODS))
     ap.add_argument("--out", default="eval/out")
+    ap.add_argument("--recall-only", action="store_true",
+                    help="only the planted values: skip what each method flags in the sessions as they are, and the "
+                         "private sample. Half the time, and no real value is written down")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -224,28 +230,30 @@ def main():
                 hit[1] += 1
                 hit[0] += v not in red
         labels = {}
-        for d in docs:
+        for d in ([] if a.recall_only else docs):
             _, labs = fn(d)
             for lab in labs:
                 labels[lab] = labels.get(lab, 0) + 1
         secs = time.time() - t0
-        results[name] = {"recall": {k: round(x / y, 3) for k, (x, y) in recall.items()},
-                         "findings": labels, "sec_per_mb": round(secs / (2 * total_mb), 1)}
+        results[name] = {"recall": {k: round(x / y, 3) for k, (x, y) in recall.items()}, "planted": {k: y for k, (_x, y) in recall.items()},
+                         "findings": labels, "sec_per_mb": round(secs / ((1 if a.recall_only else 2) * total_mb), 1)}
         print(name, json.dumps(results[name]))
     # private sample of what each method removes from real traces, for hand labelling
-    sample = rng.sample(docs, min(5, len(docs)))
+    sample = [] if a.recall_only else rng.sample(docs, min(5, len(docs)))
     for name in results:
         fn, _ = METHODS[name]
         for d in sample:
             red, _ = fn(d)
             gone = set(re.split(r'[\s"\\,:{}\[\]]+', d)) - set(re.split(r'[\s"\\,:{}\[\]]+', red))
             review += [{"method": name, "value": v[:120]} for v in sorted(gone) if v]
+    (out / "results.json").write_text(json.dumps({"sessions": len(docs), "mb": round(total_mb, 2), "methods": results}, indent=1))
+    if a.recall_only:
+        return print("wrote", out / "results.json")
     priv = out / "review_private.jsonl"
     with open(priv, "w") as f:
         for x in review[:2000]:
             f.write(json.dumps(x, ensure_ascii=False) + "\n")
     os.chmod(priv, 0o600)
-    (out / "results.json").write_text(json.dumps({"sessions": len(docs), "mb": round(total_mb, 2), "methods": results}, indent=1))
     print("wrote", out / "results.json", "and", priv, "(private, contains real values)")
 
 
