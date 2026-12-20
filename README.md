@@ -1,6 +1,18 @@
-# commontraces
+<p align="center">
+  <a href="https://commontraces.org">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="server/static/logo-dark.svg">
+      <img src="server/static/logo.svg" width="64" height="64" alt="commontraces">
+    </picture>
+  </a>
+</p>
 
-Use the logs sitting on your computer to help open-source LLM development.
+<h1 align="center">commontraces</h1>
+
+<p align="center">
+  Use the logs sitting on your computer to help open-source LLM development.<br>
+  <a href="https://commontraces.org">commontraces.org</a>
+</p>
 
 commontraces is a crowdsourced collection of real coding agent traces. The uploaded traces are CC0 (public domain), free for any person or organization to [download and use](https://commontraces.org/data).
 
@@ -8,7 +20,7 @@ Current closed-source AI labs see an enormous number of real sessions through th
 
 **Privacy.** Our upload cli redacts keys and personal details locally, on your device. You can also flag sessions that shouldn't be uploaded at all using your own coding agent. You don't need an email to start contributing, and you can publish anonymously, in which case we don't store who the author was at all.
 
-The [FAQ](https://commontraces.org/faq) has more on how we protect your privacy. The site is [commontraces.org](https://commontraces.org).
+The [FAQ](https://commontraces.org/faq) has more on how we protect your privacy.
 
 ```sh
 curl -fsSL https://commontraces.org/install.sh | sh      # macOS, Linux

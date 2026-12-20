@@ -649,6 +649,12 @@ def test_for_search_engines():
     assert f"<loc>http://testserver/item/{iid}</loc>" in anon.get("/sitemap.xml").text
     assert '"@type": "Dataset"' in anon.get("/data").text
     assert anon.get("/favicon.ico").headers["content-type"] == "image/png" and "favicon.svg" in front
+    # the logo is a green circle: in the header, and at the top of the README in a light and a dark copy
+    assert "header .name::before" in anon.get("/static/style.css").text
+    readme = (A.ROOT.parent / "README.md").read_text()
+    for name in ("logo.svg", "logo-dark.svg"):
+        assert f'"server/static/{name}"' in readme and "<circle" in anon.get(f"/static/{name}").text
+    assert '<a href="https://commontraces.org">commontraces.org</a>' in readme
     assert 'content="noindex"' in a.get("/user/sara").text and 'content="noindex"' in anon.get("/search?q=tabs").text
 
 
