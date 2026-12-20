@@ -18,6 +18,7 @@ draft you review on the site. Stdlib only. `--model` also needs
 from __future__ import annotations
 
 import argparse
+import base64
 import glob
 import hashlib
 import json
@@ -254,13 +255,26 @@ def _json_rows(text: str):
         return None
 
 
+def _is_blob(k: str, v: str, o: dict) -> bool:
+    """A picture's bytes. The rules read text; base64 would only cost time and set
+    them off by accident."""
+    if v.startswith("data:image/"):
+        return True
+    if k != "data":
+        return False
+    kind = o.get("type") if k == "data" and "/" in str(o.get("type") or "") else (
+        o.get("media_type") or o.get("mimeType") or o.get("mime_type") or o.get("mime"))
+    return isinstance(kind, str) and kind.startswith("image/")
+
+
 def _map_strings(o, fn):
     if isinstance(o, str):
         return fn(o)
     if isinstance(o, list):
         return [_map_strings(x, fn) for x in o]
     if isinstance(o, dict):  # a string value is read with its key, as `key=value`
-        return {fn(k): fn(v, prefix=k + "=") if isinstance(v, str) else _map_strings(v, fn) for k, v in o.items()}
+        return {fn(k): (v if _is_blob(k, v, o) else fn(v, prefix=k + "=")) if isinstance(v, str) else _map_strings(v, fn)
+                for k, v in o.items()}
     return o
 
 
@@ -274,7 +288,8 @@ def _strings(o):
         for k, v in o.items():
             yield k
             if isinstance(v, str):
-                yield f"{k}={v}"
+                if not _is_blob(k, v, o):
+                    yield f"{k}={v}"
             else:
                 yield from _strings(v)
 
@@ -331,7 +346,58 @@ def model_values(text: str, threshold: float = 0.85, chunk: int = 6000) -> list[
 # Metadata such as cwd, git branch and original session ids is dropped.
 # ---------------------------------------------------------------------------
 
-def _text_of(content) -> str:
+# Pictures. Agents keep the pictures a session used inside their logs: a screenshot a
+# tool took, one the person pasted. A trace keeps them too, each on the message it came
+# with, as  "attachments": [{"type": "image/png", "data": "<base64>"}],  and the text
+# says where each one stood: "[image 3]", numbered through the trace. Anything that
+# reads only the text still reads a whole trace.
+IMG = "\ue000"  # stands where a picture was, until finish() gives it its number
+IMAGE_TYPES = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
+MAX_IMAGES = 20  # pictures in one trace: what a person can look through, and what one check can read
+MAX_IMAGE = 5 * 2 ** 20  # one picture, in bytes
+MAX_TEXT = 10 * 2 ** 20  # everything in a trace that isn't a picture
+MAX_UPLOAD = 25 * 2 ** 20  # a whole trace, pictures included. The site checks the same numbers.
+MARKER = re.compile(r"\[image (\d+)\]")
+LEFT_OUT = re.compile(r"\[(?:image|file) left out: [^\]\n]*\]")
+
+
+def image_kind(raw: bytes) -> str | None:
+    """What a picture is, going by its first bytes and not by what it's called."""
+    if raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if raw[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if raw[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _blob_of(b: dict) -> tuple[str, str, str] | None:
+    """(type, base64, name) when a content block carries a file's bytes, in any of the
+    shapes agents write. A picture given only by path, link or file id has no bytes here."""
+    name = str(b.get("filename") or b.get("name") or b.get("title") or "")
+    src = b.get("source")
+    if isinstance(src, dict) and isinstance(src.get("data"), str) and src.get("type", "base64") == "base64":  # Anthropic
+        return str(src.get("media_type") or ""), src["data"], name
+    for k in ("image_url", "imageUrl", "url", "image"):  # OpenAI, Codex, Continue, OpenCode: a data: URL
+        u = b.get(k)
+        u = u.get("url") if isinstance(u, dict) else u
+        if isinstance(u, str) and u.startswith("data:") and ";base64," in u[:120]:
+            return u[5:u.index(";")], u[u.index(",") + 1:], name
+    inline = b.get("inlineData") or b.get("inline_data")  # Gemini
+    if isinstance(inline, dict) and isinstance(inline.get("data"), str):
+        return str(inline.get("mimeType") or inline.get("mime_type") or ""), inline["data"], name
+    kind = b.get("mimeType") or b.get("mime_type") or b.get("media_type") or b.get("mime")  # pi, Goose, MCP tools
+    if isinstance(b.get("data"), str) and isinstance(kind, str) and "/" in kind:
+        return kind, b["data"], name
+    return None
+
+
+def _text_of(content, att: list | None = None) -> str:
+    """The text of a message's content. Given a list, att collects the pictures met on
+    the way, and IMG marks where each stood."""
     if content is None:
         return ""
     if isinstance(content, str):
@@ -342,19 +408,135 @@ def _text_of(content) -> str:
             if isinstance(b, str):
                 parts.append(b)
             elif isinstance(b, dict):
-                t = b.get("type", "")
-                if "image" in t:
+                t = str(b.get("type") or "")
+                blob = _blob_of(b) if att is not None else None
+                if blob:
+                    att.append({"type": blob[0], "data": blob[1], "name": blob[2]})
+                    parts.append(IMG)
+                elif "image" in t:
                     parts.append("[image]")
                 elif "text" in b and isinstance(b["text"], str):
                     parts.append(b["text"])
                 elif "content" in b:
-                    parts.append(_text_of(b["content"]))
+                    parts.append(_text_of(b["content"], att))
                 elif "output" in b:
-                    parts.append(_text_of(b["output"]))
+                    parts.append(_text_of(b["output"], att))
         return "\n".join(p for p in parts if p)
     if isinstance(content, dict):
-        return _text_of(content.get("text") or content.get("content") or content.get("output"))
+        blob = _blob_of(content) if att is not None else None
+        if blob:
+            att.append({"type": blob[0], "data": blob[1], "name": blob[2]})
+            return IMG
+        return _text_of(content.get("text") or content.get("content") or content.get("output"), att)
     return str(content)
+
+
+def finish(msgs: list[dict], images: bool = True) -> list[dict]:
+    """The last step of reading any session: number its pictures through the trace, and
+    leave out what a trace doesn't carry, saying so where each one stood. A picture is
+    kept when it really is a PNG, JPEG, GIF or WebP, it's within MAX_IMAGE, it's among
+    the first MAX_IMAGES, and the whole trace stays within MAX_UPLOAD. Reading a trace
+    that was already through here changes nothing."""
+    slots = []  # every picture in order: [its attachment, why it's left out]
+    for m in msgs:
+        for a in m.get("attachments") or []:
+            slots.append([a, None] if isinstance(a, dict) else [{}, "unreadable"])
+    if not slots and not any(IMG in (m.get("content") or "") for m in msgs):
+        return msgs
+    kept = 0
+    for s in slots:
+        a = s[0]
+        kind, data = str(a.get("type") or ""), a.get("data")
+        if not images:
+            s[1] = "pictures are turned off"
+            continue
+        if kept >= MAX_IMAGES and (kind.startswith("image/") or "/" not in kind):
+            s[1] = f"a trace carries {MAX_IMAGES}"
+            continue
+        try:
+            raw = base64.b64decode("".join(data.split()), validate=True)
+        except (AttributeError, ValueError):
+            s[1] = "unreadable"
+            continue
+        real = image_kind(raw)
+        if not real:
+            s[1] = ("file", kind if "/" in kind and not kind.startswith("image/") else "not a PNG, JPEG, GIF or WebP")
+        elif len(raw) > MAX_IMAGE:
+            s[1] = f"over {MAX_IMAGE // 2 ** 20} MB"
+        elif kept >= MAX_IMAGES:
+            s[1] = f"a trace carries {MAX_IMAGES}"
+        else:
+            kept += 1
+            s[0] = {"type": real, "data": base64.b64encode(raw).decode()}
+    # The whole trace has a size too. The last pictures go first.
+    text = sum(len((m.get("content") or "").encode()) + len(json.dumps(m.get("toolCalls") or "")) + len(m.get("reasoningContent") or "")
+               for m in msgs)
+    room = MAX_UPLOAD - text - 200 * len(msgs)
+    for s in slots:
+        if s[1] is None:
+            room -= len(s[0]["data"]) + 60
+            if room < 0:
+                s[1] = f"the trace would be over {MAX_UPLOAD // 2 ** 20} MB"
+    n, i = 0, 0
+    for m in msgs:
+        mine = slots[i:i + len(m.get("attachments") or [])]
+        i += len(mine)
+        marks, keep = [], []
+        for a, why in mine:
+            if why is None:
+                n += 1
+                marks.append(f"[image {n}]")
+                keep.append(a)
+            elif isinstance(why, tuple):
+                marks.append(f"[file left out: {why[1]}]")
+            else:
+                marks.append(f"[image left out: {why}]")
+        bits = (m.get("content") or "").split(IMG)
+        out = bits[0]
+        for j, bit in enumerate(bits[1:]):
+            out += (marks[j] if j < len(marks) else "") + bit
+        if len(marks) > len(bits) - 1:  # its place in the text was lost: say it at the end
+            out = "\n".join(x for x in [out] + marks[len(bits) - 1:] if x)
+        m["content"] = out
+        if keep:
+            m["attachments"] = keep
+        else:
+            m.pop("attachments", None)
+    return msgs
+
+
+def attachments(msgs: list[dict]) -> list[dict]:
+    """Every picture in a trace, in the order its numbers go."""
+    return [a for m in msgs for a in m.get("attachments") or []]
+
+
+def without_pictures(msgs: list[dict]) -> list[dict]:
+    """The same messages with the pictures' bytes taken off, for anything that reads text."""
+    return [{k: v for k, v in m.items() if k != "attachments"} for m in msgs]
+
+
+KEEP_IMAGES = True  # --no-images turns this off for one run
+
+
+def save_pictures(cleaned: str, msgs: list[dict]) -> str | None:
+    """Write a cleaned trace's pictures as files beside it, named by their numbers, so a
+    person or an agent can look at them before anything is uploaded. Returns the folder."""
+    folder = re.sub(r"\.cleaned\.jsonl$", "", cleaned) + ".images"
+    if os.path.isdir(folder):
+        for f in os.listdir(folder):
+            if re.fullmatch(r"\d+\.(png|jpg|gif|webp)", f):
+                os.unlink(os.path.join(folder, f))
+    pics = attachments(msgs)
+    if not pics:
+        if os.path.isdir(folder) and not os.listdir(folder):
+            os.rmdir(folder)
+        return None
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    for n, a in enumerate(pics, 1):
+        fd = os.open(os.path.join(folder, f"{n}.{IMAGE_TYPES[a['type']]}"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(base64.b64decode(a["data"]))
+    return folder
 
 
 # Blocks harnesses inject into user turns: instructions files, memory, environment
@@ -420,11 +602,13 @@ def _add_anthropic(msgs, role, content, model=None, merge=False):
     plain = []
     for b in blocks:
         if isinstance(b, dict) and b.get("type") == "tool_result":
-            msgs.append(_msg("tool", _text_of(b.get("content")), toolCallId=b.get("tool_use_id")))
+            att = []
+            msgs.append(_msg("tool", _text_of(b.get("content"), att), toolCallId=b.get("tool_use_id"), attachments=att))
         else:
             plain.append(b)
     if plain:
-        m = _msg("user", _text_of(plain))
+        att = []
+        m = _msg("user", _text_of(plain, att), attachments=att)
         if m["content"]:
             msgs.append(m)
 
@@ -570,7 +754,8 @@ def from_codex(rows):
             role = p.get("role", "user")
             if role in ("developer", "system"):
                 continue  # harness system prompt, not part of the task
-            m = _msg(role, _text_of(p.get("content")))
+            att = []
+            m = _msg(role, _text_of(p.get("content"), att), attachments=att)
             if m["content"]:
                 msgs.append(m)
         elif t == "reasoning":
@@ -589,8 +774,9 @@ def from_codex(rows):
         elif t in ("function_call_output", "custom_tool_call_output", "local_shell_call_output"):
             out = p.get("output")
             if isinstance(out, dict):
-                out = out.get("content") or out.get("output")
-            msgs.append(_msg("tool", _text_of(out), toolCallId=p.get("call_id")))
+                out = out.get("content_items") or out.get("content") or out.get("output")
+            att = []
+            msgs.append(_msg("tool", _text_of(out, att), toolCallId=p.get("call_id"), attachments=att))
     return msgs, model
 
 
@@ -627,10 +813,14 @@ def from_pi_or_sts(rows):
             continue
         role = m.get("role")
         model = m.get("model") or model
-        if role in ("toolResult", "tool"):
-            msgs.append(_msg("tool", _text_of(m.get("content")), toolCallId=m.get("toolCallId")))
-            continue
+        # A trace in the shared format has its pictures beside the text, already numbered.
+        att = [a for a in m.get("attachments") or [] if isinstance(a, dict)] if isinstance(m.get("attachments"), list) else []
         content = m.get("content")
+        if att and isinstance(content, str):
+            content = MARKER.sub(IMG, content, count=len(att))
+        if role in ("toolResult", "tool"):
+            msgs.append(_msg("tool", _text_of(content, att), toolCallId=m.get("toolCallId"), attachments=att))
+            continue
         text, think, calls = [], [m.get("reasoningContent") or ""], list(m.get("toolCalls") or [])
         if isinstance(content, list):
             for b in content:
@@ -640,11 +830,12 @@ def from_pi_or_sts(rows):
                 elif bt == "thinking":
                     think.append(b.get("thinking", ""))
                 else:
-                    text.append(_text_of([b]))
+                    text.append(_text_of([b], att))
         else:
-            text.append(_text_of(content))
+            text.append(_text_of(content, att))
         msgs.append(_msg(role if role in ("user", "assistant", "system") else "user", "\n".join(x for x in text if x),
-                         reasoningContent="\n".join(x for x in think if x), toolCalls=calls, model=m.get("model")))
+                         reasoningContent="\n".join(x for x in think if x), toolCalls=calls, model=m.get("model"),
+                         attachments=att))
     return msgs, model, harness
 
 
@@ -666,8 +857,14 @@ def _swap(t):
     return (t[1], t[0])
 
 
-def detect_and_convert(raw: str):
-    """Return (harness, model, messages). Raises ValueError if unrecognised."""
+def detect_and_convert(raw: str, images: bool = True):
+    """Return (harness, model, messages). Raises ValueError if unrecognised.
+    images=False leaves every picture out."""
+    harness, model, msgs = _detect(raw)
+    return harness, model, finish(msgs, images)
+
+
+def _detect(raw: str):
     rows = _lines(raw, lenient=True)  # a session that's still running can end mid-line
     if rows and all(isinstance(r, dict) for r in rows):
         types = {r.get("type") for r in rows}
@@ -1274,7 +1471,7 @@ def sqlite_harness(path: str):
     return None
 
 
-def from_sqlite(ref: str):
+def from_sqlite(ref: str, images: bool = True):
     """(harness, model, messages, title) for "<database>#<session id>", or a
     database that holds a single session."""
     path, _, sid = ref.partition("#")
@@ -1288,7 +1485,7 @@ def from_sqlite(ref: str):
             raise ValueError(f"{path} holds {len(found)} sessions; run `commontraces list` and pick one by number")
         sid = next(iter(found))
     msgs, model = conv(path, sid)
-    return harness, model, msgs, found.get(sid, "")
+    return harness, model, finish(msgs, images), found.get(sid, "")
 
 
 # ---------------------------------------------------------------------------
@@ -1363,13 +1560,14 @@ def _is_sqlite(path: str) -> bool:
         return False
 
 
-def prep(path: str, use_model: bool) -> tuple[str, Redactor, str]:
+def prep(path: str, use_model: bool, images: bool | None = None) -> tuple[str, Redactor, str]:
+    images = KEEP_IMAGES if images is None else images
     if _is_sqlite(path):
-        harness, model, msgs, _title = from_sqlite(path)
+        harness, model, msgs, _title = from_sqlite(path, images)
     else:
         with open(path, encoding="utf-8", errors="replace") as f:
             raw = f.read()
-        harness, model, msgs = detect_and_convert(raw)
+        harness, model, msgs = detect_and_convert(raw, images)
     if not msgs:
         raise SystemExit(f"{path}: no messages found")
     sts = to_sts(harness, model, msgs)  # convert first: drops cwd, ids, metadata
@@ -1390,7 +1588,7 @@ def prep(path: str, use_model: bool) -> tuple[str, Redactor, str]:
 # it asks the network is whether the project's repo page is public, and
 # COMMONTRACES_OFFLINE=1 turns that off.
 # ---------------------------------------------------------------------------
-CHECK_VERSION = 5  # bump when the check changes, so cached results are redone
+CHECK_VERSION = 6  # bump when the check changes, so cached results are redone
 FREE_MAIL = {"gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "yahoo.com", "icloud.com",
              "me.com", "proton.me", "protonmail.com", "fastmail.com", "aol.com", "gmx.com", "hey.com", "qq.com",
              "163.com", "users.noreply.github.com", "noreply.github.com", "github.com", "anthropic.com", "openai.com",
@@ -1642,6 +1840,10 @@ def privacy_check(text: str, folder: str | None = None, cache: dict | None = Non
             domains.add(dom)
     if domains:
         add("company", 2, f"you typed an email address at {some(domains)}")
+    pics = len(set(MARKER.findall(everything)))
+    if pics:
+        add("pictures", 1, f"it has {pics} picture{'' if pics == 1 else 's'}, which the rules can't read: look at "
+                           f"{'it' if pics == 1 else 'each one'}")
     level = "high" if score >= 5 else "medium" if score >= 2 else "low"
     return {"level": level, "score": score, "reasons": reasons}
 
@@ -1727,8 +1929,8 @@ def short_dir(folder: str | None) -> str:
     return "~" + folder[len(HOME):] if folder == HOME or folder.startswith((HOME + "/", HOME + os.sep)) else folder
 
 
-def _summary_text(path: str) -> tuple[str, str, int]:
-    """(converted text, first user message, message count). The text is as it was typed,
+def _summary_text(path: str) -> tuple[str, str, int, int]:
+    """(converted text, first user message, message count, pictures). The text is as it was typed,
     for the privacy check. The first message is what lists show, to people and to
     agents, so keys and emails in it are replaced as they would be on upload."""
     if _is_sqlite(path):
@@ -1739,7 +1941,7 @@ def _summary_text(path: str) -> tuple[str, str, int]:
     first = next((m.get("content") for m in msgs if m.get("role") == "user"
                   and isinstance(m.get("content"), str) and m["content"].strip()), "") or ""
     first = Redactor().apply_rules(re.sub(r"\s+", " ", first).strip()[:400])
-    return to_sts(harness, model, msgs), first[:100], len(msgs)
+    return to_sts(harness, model, without_pictures(msgs)), first[:100], len(msgs), len(attachments(msgs))
 
 
 def session_info(path: str, check: bool = True, cache: dict | None = None) -> dict:
@@ -1755,8 +1957,8 @@ def session_info(path: str, check: bool = True, cache: dict | None = None) -> di
     info = {"stamp": stamp, "folder": session_folder(path)}
     if check:
         try:
-            text, first, n = _summary_text(path)
-            info.update(first=first, messages=n, cleaned_bytes=len(text),
+            text, first, n, pics = _summary_text(path)
+            info.update(first=first, messages=n, cleaned_bytes=len(text), images=pics,
                         privacy=privacy_check(text, info["folder"], cache, local=True))
         except (ValueError, OSError, sqlite3.Error, KeyError, TypeError) as e:
             info.update(first="", messages=0, privacy={"level": "unknown", "score": 0,
@@ -1857,12 +2059,12 @@ def sessions(include_sub: bool = False, limit: int | None = 50, check: bool = Tr
                 if progress:
                     progress(checked)
                 info = session_info(p, check=True, cache=cache)
-            too_big = (info.get("cleaned_bytes") or 0) > MAX_UPLOAD
+            too_big = (info.get("cleaned_bytes") or 0) > MAX_TEXT
             if levels and _risk_word(info.get("privacy"), too_big) not in levels:
                 continue
             out.append({"n": n, "harness": h, "path": p, "bytes": size, "folder": info.get("folder"),
                         "first": info.get("first", ""), "messages": info.get("messages"),
-                        "cleaned_bytes": info.get("cleaned_bytes"), "too_big": too_big,
+                        "cleaned_bytes": info.get("cleaned_bytes"), "too_big": too_big, "images": info.get("images") or 0,
                         "privacy": info.get("privacy"), "modified": mtime})
     finally:  # keep what was checked, even if you stop it halfway
         save_cache(cache)
@@ -1882,7 +2084,6 @@ def _age(t: float) -> str:
 # Talking to the site: config, login (device flow), upload, publish.
 # ---------------------------------------------------------------------------
 DEFAULT_SITE = "https://commontraces.org"
-MAX_UPLOAD = 10 * 1024 * 1024  # the site's limit for one trace
 
 
 def config_path() -> pathlib.Path:
@@ -2155,11 +2356,14 @@ def prepare(target: str, use_model: bool = False, include_sub: bool = False, out
     privacy = privacy_check(original, folder, cache, repos=repos)
     save_cache(cache)
     size = len(text.encode())
+    words = size - sum(len(a.get("data") or "") for a in attachments(msgs))  # everything but the pictures
     return {"path": dest, "source": source, "harness": harness, "replaced": by, "secret_lines": left,
-            "messages": len(msgs), "bytes": size, "suggested_title": title, "folder": folder,
+            "messages": len(msgs), "bytes": size, "text_bytes": words, "suggested_title": title, "folder": folder,
             "privacy": privacy, "text": text, "redacted": redacted,
+            "images": len(attachments(msgs)), "image_dir": save_pictures(dest, msgs),
+            "left_out": sum(len(LEFT_OUT.findall(m.get("content") or "")) for m in msgs),
             # a turn is one thing the person asked; tokens are an estimate (see thanks)
-            "turns": sum(1 for m in msgs if m.get("role") == "user"), "tokens": size // 4,
+            "turns": sum(1 for m in msgs if m.get("role") == "user"), "tokens": words // 4,
             "not_a_session": not_a_session(session_text(msgs))}
 
 
@@ -2446,7 +2650,7 @@ def upload_one(site: str, tok: str, target: str, *, title: str | None = None, no
     r = prepare(target, model, include_sub)
     folder, pv = r["folder"], r["privacy"]
     res = {"path": r["path"], "source": r["source"], "harness": r["harness"], "replaced": r["replaced"],
-           "privacy": pv, "folder": folder, "uploaded": False}
+           "privacy": pv, "folder": folder, "uploaded": False, "images": r["images"], "image_dir": r["image_dir"]}
 
     def stop(why):
         res["stopped"] = why
@@ -2455,10 +2659,13 @@ def upload_one(site: str, tok: str, target: str, *, title: str | None = None, no
         + (", ".join(f"{k} {v}" for k, v in sorted(r["replaced"].items())) or "nothing"))
     out(f"The cleaned copy is at {r['path']}")
     out(f"Privacy check: {pv['level']}" + "".join(f"\n  - {x['why']}" for x in pv["reasons"]))
+    if r["images"]:
+        out(f"Its {r['images']} picture{'' if r['images'] == 1 else 's'}: {r['image_dir']}"
+            + (f" ({r['left_out']} more left out)" if r["left_out"] else ""))
     if r["secret_lines"]:
         return stop(f"lines {r['secret_lines']} of {r['path']} still look like secrets; edit the file and upload it again")
-    if r["bytes"] > MAX_UPLOAD:
-        return stop(f"it's {r['bytes'] / 1e6:.0f} MB after cleaning, and the site takes traces up to {MAX_UPLOAD // 2 ** 20} MB")
+    if r["text_bytes"] > MAX_TEXT or r["bytes"] > MAX_UPLOAD:
+        return stop(f"it's {r['text_bytes'] / 1e6:.0f} MB of text after cleaning, and the site takes traces up to {MAX_TEXT // 2 ** 20} MB")
     if r["not_a_session"]:
         return stop(f"this doesn't read like an agent session: {r['not_a_session']}")
     if folder and not folder_allowed(folder) and not force:
@@ -2539,7 +2746,7 @@ def rows_for(targets: list[str], include_sub: bool = False) -> list[dict]:
         harness, when = known.get(path) or ("file", when)
         rows.append({"n": int(t) if t.isdigit() else None, "harness": harness, "path": path, "folder": info.get("folder"),
                      "first": info.get("first", ""), "privacy": info.get("privacy"), "modified": when,
-                     "too_big": (info.get("cleaned_bytes") or 0) > MAX_UPLOAD})
+                     "too_big": (info.get("cleaned_bytes") or 0) > MAX_TEXT})
     save_cache(cache)
     return rows
 
@@ -2566,13 +2773,13 @@ def upload_batch(site: str, tok: str, rows: list[dict], *, interactive: bool, ye
                 show(i)
             info = session_info(r["path"], check=True, cache=cache)
             r.update(first=info.get("first", ""), privacy=info.get("privacy"),
-                     too_big=(info.get("cleaned_bytes") or 0) > MAX_UPLOAD)
+                     too_big=(info.get("cleaned_bytes") or 0) > MAX_TEXT)
     clear()
     save_cache(cache)
     skip = {}
     for r in rows:
         if r.get("too_big"):
-            skip[r["path"]] = f"it's over {MAX_UPLOAD // 2 ** 20} MB once cleaned, which is more than the site takes"
+            skip[r["path"]] = f"it's over {MAX_TEXT // 2 ** 20} MB of text once cleaned, which is more than the site takes"
         elif (r.get("privacy") or {}).get("level") == "high" and not force:
             skip[r["path"]] = "the privacy check says high; upload it by itself if it's fine to share"
     todo = [r for r in rows if r["path"] not in skip]
@@ -2585,7 +2792,7 @@ def upload_batch(site: str, tok: str, rows: list[dict], *, interactive: bool, ye
             print(f"Leaving out {_and(high)}: rated high. `commontraces check {high[0]}` says why, and "
                   f"`commontraces upload {high[0]}` uploads one after asking you.")
         if big:
-            print(f"Leaving out {_and(big)}: over {MAX_UPLOAD // 2 ** 20} MB once cleaned.")
+            print(f"Leaving out {_and(big)}: over {MAX_TEXT // 2 ** 20} MB of text once cleaned.")
         if not todo:
             print("Nothing left to upload.")
             return [{"source": r["path"], "uploaded": False, "stopped": skip[r["path"]]} for r in rows]
@@ -2736,7 +2943,7 @@ def tui(site: str, include_sub: bool = False) -> int:
                     r = pending[0]
                     info = session_info(r["path"], check=True, cache=cache)
                     r.update(first=info.get("first", ""), privacy=info.get("privacy"), messages=info.get("messages"),
-                             too_big=(info.get("cleaned_bytes") or 0) > MAX_UPLOAD)
+                             too_big=(info.get("cleaned_bytes") or 0) > MAX_TEXT)
                     if not any(x.get("privacy") is None for x in rows[top:top + body]):
                         save_cache(cache)
                     continue
@@ -2876,6 +3083,7 @@ def main(argv=None):
     p.add_argument("--model", action="store_true", help="also run openai/privacy-filter locally")
     p.add_argument("--all", action="store_true", help="count subagent runs, as `list --all` does")
     p.add_argument("-o", "--out", help="where to write the cleaned file (default: the commontraces cache folder)")
+    p.add_argument("--no-images", action="store_true", help="leave the session's pictures out")
     p.add_argument("--json", **J)
     u = sub.add_parser("upload", help="scrub, check and upload sessions as private drafts")
     u.add_argument("targets", nargs="*", help="numbers from `list` (3, or 3-8 for a range), files, or .cleaned.jsonl "
@@ -2887,6 +3095,7 @@ def main(argv=None):
     u.add_argument("--notes", default="")
     u.add_argument("--outcome", choices=["worked", "partly", "failed", "unsure"], default="unsure")
     u.add_argument("--model", action="store_true", help="also run openai/privacy-filter locally")
+    u.add_argument("--no-images", action="store_true", help="leave the sessions' pictures out")
     u.add_argument("--all", action="store_true", help="count subagent runs, as `list --all` does")
     u.add_argument("-y", "--yes", action="store_true", help="don't stop to ask before uploading the draft")
     u.add_argument("--force", action="store_true", help="upload even if the privacy check says high or the folder is excluded")
@@ -2920,6 +3129,9 @@ def main(argv=None):
             return 0
     site = site_of(a.site)
     as_json = getattr(a, "json", False)
+    if getattr(a, "no_images", False):
+        global KEEP_IMAGES
+        KEEP_IMAGES = False
     try:
         return run(a, site)
     except SiteError as e:
@@ -3053,7 +3265,7 @@ def run(a, site: str) -> int:
         print("\nprivacy: how likely a session is to hold company or personal information. "
               "`commontraces check <n>` says why.")
         if any(r.get("too_big") for r in rows):
-            print(f"too big: over {MAX_UPLOAD // 2 ** 20} MB once cleaned, which is more than the site takes.")
+            print(f"too big: over {MAX_TEXT // 2 ** 20} MB of text once cleaned, which is more than the site takes.")
         return 0
     if a.cmd == "check":
         path = resolve(a.target)
