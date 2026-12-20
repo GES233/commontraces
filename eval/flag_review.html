@@ -69,19 +69,19 @@ td.n { font-variant-numeric: tabular-nums; }
 <body>
 <header>
   <h1>what the privacy <span>model flags</span></h1>
-  <p><a href="index.html">All the sessions read so far</a></p>
+  <p><a href="index.html">All sessions</a></p>
   <p class="session" id="title"></p>
   <p class="dim" id="where"></p>
   <p id="sum"></p>
-  <p><span class="r">Filled text</span> is what the cli would replace with a placeholder like [PERSON_1].
-     <span class="t">Underlined text</span> was tagged by the model but stays as it is.
-     Click either to find it in the list, and mark it there.</p>
+  <p><span class="r">Shaded text</span> would become a placeholder like [PERSON_1].
+     <span class="t">Underlined text</span> was tagged and stays as written.
+     Click either to find it in the list.</p>
   <div class="controls">
-    <div><label for="cut">Replace when the score is at least</label>
+    <div><label for="cut">Cut-off</label>
       <input type="range" id="cut" min="0.5" max="1" step="0.01"> <b id="cutv"></b>
       <span class="dim" id="cutnote"></span></div>
     <div id="labels"></div>
-    <div><label><input type="checkbox" id="only"> Only show steps where something was tagged</label></div>
+    <div><label><input type="checkbox" id="only"> Only show steps with tags</label></div>
   </div>
 </header>
 <main>
@@ -90,8 +90,8 @@ td.n { font-variant-numeric: tabular-nums; }
     <p id="progress"></p>
     <table id="bylabel"></table>
     <p><button type="button" id="save">Download my marks</button></p>
-    <p class="dim">Keys: j and k move through the list, n shows the next place, f marks a false flag, r marks it real.</p>
-    <h2>Replaced</h2>
+    <p class="dim">Keys: j next value, k previous value, n next place, f false flag, r real.</p>
+    <h2>Would replace</h2>
     <ul id="play"></ul>
     <details id="restbox"><summary id="restsum"></summary><ul id="rest"></ul></details>
   </aside>
@@ -160,7 +160,7 @@ function fwd(T, b) {
   return nl >= 0 && nl <= b + 160 ? nl : sp >= 0 && sp <= b + 40 ? sp : b;
 }
 
-const gap = n => `<button type="button" class="gap">${n.toLocaleString()} characters with nothing tagged. Show them.</button>`;
+const gap = n => `<button type="button" class="gap">Show ${n.toLocaleString()} untagged characters</button>`;
 
 function draw(f) {
   const T = f.t, tk = f.taken.filter(o => shown(o[2])), mk = f.m.filter(m => shown(m[2]));
@@ -210,10 +210,10 @@ function row(i) {
   const v = V[i], play = inPlay(i), n = count[i] || 0, got = verdict(i);
   const shownText = v.v.length > 160 ? v.v.slice(0, 160) + "…" : v.v;
   let why;
-  if (v.skip) why = `It stays: ${v.skip}.`;
-  else if (!play) why = "It stays: the score is under the cut-off.";
-  else if (!n && !v.struct) why = "It isn't a whole word anywhere, so nothing is replaced.";
-  else why = `Replaced in ${plural(n + v.struct, "place", "places")}.`;
+  if (v.skip) why = v.skip[0].toUpperCase() + v.skip.slice(1) + ".";
+  else if (!play) why = "Score below the cut-off.";
+  else if (!n && !v.struct) why = "No whole-word match, so nothing is replaced.";
+  else why = `Would be replaced in ${plural(n + v.struct, "place", "places")}.`;
   if (play && v.struct) why += ` ${plural(v.struct, "is", "are")} in the file's own structure, not in the conversation, which would damage the file.`;
   const tags = v.n > 1 ? `, tagged ${v.n} times, top score ${v.max.toFixed(2)}` : `, scored ${v.max.toFixed(2)}`;
   return `<li class="row${i === sel ? " sel" : ""}" data-i="${i}">
@@ -229,15 +229,15 @@ function lists() {
   order = play.concat(rest);
   $("play").innerHTML = play.map(row).join("") || '<li class="dim">Nothing at this cut-off.</li>';
   $("rest").innerHTML = rest.map(row).join("");
-  $("restsum").textContent = `Tagged but left as it is (${rest.length})`;
+  $("restsum").textContent = `Tagged and kept (${rest.length})`;
   $("restbox").hidden = !rest.length;
   const every = V.map((v, i) => i).filter(inPlay);
   const places = every.reduce((n, i) => n + (count[i] || 0) + V[i].struct, 0);
   const tags = V.reduce((n, v) => n + v.n, 0);
-  $("sum").textContent = `The model tagged ${plural(tags, "piece", "pieces")} of text in this session. `
-    + `With the cut-off at ${cutoff.toFixed(2)}, the cli would replace ${plural(every.length, "different value", "different values")} in ${plural(places, "place", "places")}.`;
+  $("sum").textContent = `At ${cutoff.toFixed(2)}, the cli would replace ${plural(every.length, "different value", "different values")} in ${plural(places, "place", "places")}. `
+    + `The model tagged text ${plural(tags, "time", "times")}.`;
   const f = every.filter(i => verdict(i) === "false").length, r = every.filter(i => verdict(i) === "real").length;
-  $("progress").textContent = `Of the ${plural(every.length, "value", "values")} it would replace, you have marked ${f} false and ${r} real. ${plural(every.length - f - r, "is", "are")} left.`;
+  $("progress").textContent = `${every.length - f - r} of ${plural(every.length, "value", "values")} left to review. You marked ${f} false and ${r} real.`;
   let t = "<tr><th>label</th><th>replaced</th><th>false</th><th>real</th></tr>";
   for (const l of Object.keys(LAB)) {
     const mine = every.filter(i => V[i].l === l);
@@ -329,7 +329,7 @@ $("save").addEventListener("click", () => {
 });
 
 $("title").textContent = D.title;
-$("where").textContent = `${D.source}, a ${D.harness} session, ${Math.round(D.bytes / 1024)} KB once the rules had cleaned it. The model read it on ${D.made}. Nothing on this page was uploaded.`;
+$("where").textContent = `${D.source}, a ${D.harness} session, ${Math.round(D.bytes / 1024)} KB after cleaning. The model read it on ${D.made}. Nothing was uploaded.`;
 $("cut").value = cutoff;
 $("cutv").textContent = cutoff.toFixed(2);
 $("cutnote").textContent = `The cli uses ${D.cutoff.toFixed(2)}.`;

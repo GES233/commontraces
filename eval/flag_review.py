@@ -149,7 +149,7 @@ def analyse(path: str, say=print) -> dict:
             index[key] = len(values)
             skip = ct.Redactor.unsafe_value(raw)
             if ct.MODEL_LABELS.get(s["label"]) == "DATE":
-                skip = "the cli leaves dates in"
+                skip = "the cli keeps dates"
             elif s["label"] not in ct.MODEL_LABELS:
                 skip = "the cli doesn't use this label"
             values.append({"v": raw, "l": s["label"], "max": 0.0, "n": 0, "skip": skip, "out": 0, "struct": 0})
