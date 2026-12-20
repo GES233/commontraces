@@ -16,7 +16,7 @@ Run `commontraces whoami --json`.
 - If the command isn't found, offer to install it: `curl -fsSL __SITE__/install.sh | sh` on macOS and Linux, or `irm __SITE__/install.ps1 | iex` in Windows PowerShell. It may land in `~/.local/bin`, which isn't always on your PATH.
 - If it says `"logged_in": false`, run `commontraces login --json`. It returns a link and a code at once. Show both to the user and ask them to approve the code in a browser, on any device. The machine you're on doesn't need a browser. When they say they have, run `commontraces whoami --json` again, which finishes the login.
 
-Then run `commontraces model --json`. A privacy model can read each session on this machine and take out people's names and addresses, which the rules can't know. If `"installed"` is false, tell the user it's a one-time install of about 4 GB and ask whether they want it: `commontraces model install`. If they'd rather not, carry on. You are then the only reader for names.
+Then run `commontraces model --json`. A privacy model can read each session on this machine and take out people's names and addresses, which the rules can't know. If `"installed"` is false, tell the user it's a one-time install of about 300 MB and ask whether they want it: `commontraces model install`. If they'd rather not, carry on. You are then the only reader for names.
 
 ## 2. Pick the session
 
@@ -34,7 +34,7 @@ The user can keep folders out with `commontraces exclude <folder>`. Sessions fro
 
 This converts the session to the shared trace format and cleans it in two passes, both on this machine. Rules replace keys, tokens, emails, phone numbers, public IPs and the user's username with placeholders like `[EMAIL_1]`. Then the privacy model, if it's installed, replaces the names and addresses it's sure of. Nothing is sent anywhere, to the site or to any other service.
 
-The model is slow without a graphics card: a 1 MB session takes about 8 minutes on a 4-core machine, and longer on a smaller one. For a long one, run `prep` in the background and wait for it.
+The model takes about 14 seconds for a 1 MB session on a 4-core machine, and longer on a smaller one. For a long session, run `prep` in the background and wait for it.
 
 It prints the paths of what it wrote:
 

@@ -12,6 +12,8 @@ def sandbox(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     monkeypatch.setenv("COMMONTRACES_OFFLINE", "1")
+    # the model tests here feed the tags a torch model gives, so they name one: the default is read as ONNX
+    monkeypatch.setenv("COMMONTRACES_PII_MODEL", "openai/privacy-filter")
     ct._MEMO.clear()
 
 

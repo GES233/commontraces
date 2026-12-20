@@ -39,7 +39,7 @@ import urllib.error
 import urllib.request
 import zlib
 
-__version__ = "0.4.1"
+__version__ = "0.4.2"
 
 # ---------------------------------------------------------------------------
 # Redaction rules. The server serves these as /rules.json and the browser
@@ -413,7 +413,8 @@ def scan_secrets(text: str) -> list[dict]:
 
 # ---------------------------------------------------------------------------
 # The privacy model. It runs on this machine: a session is never sent anywhere to
-# be cleaned. openai/privacy-filter (Apache 2.0) unless another is chosen.
+# be cleaned. jonathanli/pii-trace-redactor-l6, trained for coding-agent traces, unless
+# another is chosen.
 # ---------------------------------------------------------------------------
 MODEL_LABELS = {
     "private_person": "PERSON", "private_email": "EMAIL", "private_phone": "PHONE",
@@ -506,7 +507,7 @@ def model_kept(value: str, label: str, names=(), raw: str = "") -> str | None:
 
 
 def model_spans(text: str, chunk: int = 6000, progress=None, margin: int = 200) -> list[dict]:
-    """Everything openai/privacy-filter tags in a piece of plain text, whatever its
+    """Everything the model tags in a piece of plain text, whatever its
     score, in order: [{"start", "end", "label", "score"}]. label is the model's own
     (private_person, ...). The model reads chunk characters at a time with margin more
     on each side, so what stands at a seam is read whole, with its surroundings."""
@@ -613,10 +614,18 @@ def model_values(text: str, threshold: float | None = None, chunk: int = 6000) -
 # own (`commontraces model install`) and the model runs there as a second process. If
 # they're already installed beside the cli, it runs in this one.
 #
-# There are two kinds. One is read with torch and transformers: openai/privacy-filter,
-# 2.7 GB and about 1 GB of libraries. The other is a token classifier saved as ONNX, read
-# with onnxruntime: a few hundred MB all told, and far quicker on a CPU.
-DEFAULT_MODEL = "openai/privacy-filter"
+# There are two kinds. One is a token classifier saved as ONNX, read with onnxruntime: a
+# few hundred MB all told, and quick on a CPU. Ours is that kind. The other is read with
+# torch and transformers, like openai/privacy-filter: 2.7 GB and about 1 GB of libraries.
+DEFAULT_MODEL = "jonathanli/pii-trace-redactor-l6"
+# Models whose files are known, so nothing has to be looked up to plan for them. Ours is
+# fetched at one commit of its repository: what runs on your machine is the version this
+# release was tested with, and a change to the repository can't swap it for another.
+KNOWN_MODELS = {
+    DEFAULT_MODEL: {"kind": "onnx", "file": "model.small.onnx", "bytes": 94_780_617,
+                    "revision": "3ef335b34b0608ef86a0b25ba3c56b6abafbe4d2"},
+    "openai/privacy-filter": {"kind": "torch", "file": None, "bytes": 2_669_000_000},
+}
 ONNX_CUTOFF = 0.5   # an ONNX model's tag is replaced from here up: more likely private than not
 ONNX_FLOOR = 0.2    # and from here up it's listed for review
 NEEDS = {"torch": ("transformers", "torch"), "onnx": ("onnxruntime", "tokenizers", "numpy", "huggingface_hub")}
@@ -658,8 +667,8 @@ def model_plan(name: str | None = None) -> dict:
     download}. A repo with an ONNX file and no torch weights is the first kind. Looked up
     once and remembered."""
     name = name or pii_model()
-    if name == DEFAULT_MODEL:
-        return {"kind": "torch", "file": None, "bytes": 2_669_000_000}
+    if name in KNOWN_MODELS:
+        return dict(KNOWN_MODELS[name])
     if name in _PLANS:
         return _PLANS[name]
     known = cache_dir() / "models.json"
@@ -747,7 +756,8 @@ def _onnx_load():
         folder = name
         if not os.path.isdir(name):
             from huggingface_hub import snapshot_download
-            folder = snapshot_download(name, allow_patterns=[plan["file"], "tokenizer.json", "config.json"])
+            folder = snapshot_download(name, revision=plan.get("revision"),
+                                       allow_patterns=[plan["file"], "tokenizer.json", "config.json"])
         tok = Tokenizer.from_file(os.path.join(folder, "tokenizer.json"))
         if not hasattr(tok, "no_truncation"):  # tokenizers 1.0 no longer says where in the text a token stands
             raise RuntimeError("this needs tokenizers older than 1.0: `commontraces model install` puts it in")
@@ -956,7 +966,7 @@ def _spans_worker(args: list[str]) -> int:
 
 def model_size(plan: dict) -> str:
     """Roughly what `model install` downloads, in words."""
-    total = plan["bytes"] + (1_100_000_000 if plan["kind"] == "torch" else 150_000_000)
+    total = plan["bytes"] + (1_100_000_000 if plan["kind"] == "torch" else 170_000_000)
     return f"{round(total / 1e9)} GB" if total >= 1.5e9 else f"{max(100, round(total / 1e8) * 100)} MB"
 
 

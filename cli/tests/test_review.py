@@ -49,25 +49,25 @@ def test_the_model_runs_after_the_rules_and_says_what_it_left(tmp_path, monkeypa
     a_model(monkeypatch, {"Maren Halvorsen": ("private_person", 0.99),
                           'Duluth."': ("private_address", 0.97),      # the tag ran over the end of the string
                           "Bash": ("private_person", 0.95),           # a tool's name
-                          "Wen Oduya": ("private_person", 0.6)})      # not sure enough
+                          "Wen Oduya": ("private_person", 0.4)})      # not sure enough
     r = ct.prepare(session(tmp_path), out=str(tmp_path / "s.cleaned.jsonl"))
     msgs = [json.loads(x)["message"] for x in open(r["path"]).read().splitlines()[1:]]
     assert msgs[0]["content"] == "Ask [PERSON_1] at 41 Tolliver Lane, [ADDRESS_1]."
     assert msgs[1]["toolCalls"][0]["function"]["name"] == "Bash" and msgs[2]["content"].startswith("Bash says Wen Oduya")
-    assert r["model"]["ran"] and r["model"]["replaced"] == 2 and r["cleaned_by"] == "openai/privacy-filter"
-    assert [(u["text"], u["label"], u["score"], u["line"]) for u in r["model"]["unsure"]] == [("Wen Oduya", "PERSON", 0.6, 4)]
+    assert r["model"]["ran"] and r["model"]["replaced"] == 2 and r["cleaned_by"] == "jonathanli/pii-trace-redactor-l6"
+    assert [(u["text"], u["label"], u["score"], u["line"]) for u in r["model"]["unsure"]] == [("Wen Oduya", "PERSON", 0.4, 4)]
 
     review = json.load(open(r["review"]))
     assert r["review"] == str(tmp_path / "s.review.json") and stat.S_IMODE(os.stat(r["review"]).st_mode) == 0o600
-    assert review["model"] == {"name": "openai/privacy-filter", "ran": True, "replaced": 2}
-    assert review["unsure"][0]["text"] == "Wen Oduya" and "under the 0.85" in review["unsure"][0]["why"]
+    assert review["model"] == {"name": "jonathanli/pii-trace-redactor-l6", "ran": True, "replaced": 2}
+    assert review["unsure"][0]["text"] == "Wen Oduya" and "under the 0.5" in review["unsure"][0]["why"]
     assert {x["placeholder"] for x in review["replaced"]} == {"[PERSON_1]", "[ADDRESS_1]"}
     assert "Maren" not in json.dumps(review) and "Duluth" not in json.dumps(review)   # what was taken out isn't written down again
 
     # The cleaned file is uploaded as it stands: the model isn't run again, and the upload still knows which one cleaned it.
     monkeypatch.setattr(ct, "find_spans", lambda text: pytest.fail("ran again"))
     again = ct.prepare(r["path"])
-    assert again["model"] is None and again["cleaned_by"] == "openai/privacy-filter" and again["review"] == r["review"]
+    assert again["model"] is None and again["cleaned_by"] == "jonathanli/pii-trace-redactor-l6" and again["review"] == r["review"]
 
 
 def test_without_the_model_it_says_so(tmp_path, monkeypatch):
@@ -107,17 +107,17 @@ def test_uploads_are_written_down_on_this_machine(tmp_path, monkeypatch, capsys)
 
 
 def test_another_model_is_a_setting(monkeypatch, capsys):
-    assert ct.pii_model() == "openai/privacy-filter"
+    assert ct.pii_model() == ct.DEFAULT_MODEL == "jonathanli/pii-trace-redactor-l6"
     assert ct.main(["model", "use", "someone/their-model"]) == 0 and ct.pii_model() == "someone/their-model"
     monkeypatch.setenv("COMMONTRACES_PII_MODEL", "/a/folder")
     assert ct.pii_model() == "/a/folder"
     monkeypatch.delenv("COMMONTRACES_PII_MODEL")
-    assert ct.main(["model", "use", "default"]) == 0 and ct.pii_model() == "openai/privacy-filter"
+    assert ct.main(["model", "use", "default"]) == 0 and ct.pii_model() == ct.DEFAULT_MODEL
     monkeypatch.setattr(ct, "model_here", lambda: False)
     capsys.readouterr()
     assert ct.main(["model", "--json"]) == 0
-    assert json.loads(capsys.readouterr().out) == {"model": "openai/privacy-filter", "installed": False, "where": None,
-                                                   "kind": "torch", "download": "4 GB", "cutoff": 0.85, "error": None}
+    assert json.loads(capsys.readouterr().out) == {"model": "jonathanli/pii-trace-redactor-l6", "installed": False, "where": None,
+                                                   "kind": "onnx", "download": "300 MB", "cutoff": 0.5, "error": None}
     # a model with labels of its own still gets sensible placeholders
     assert [ct.placeholder_label(x) for x in ("private_person", "EMAIL_ADDRESS", "ip_address", "USERNAME", "ORG", "street_address",
                                                "API_KEY", "date_of_birth", "DATE", "weird thing")] == [
@@ -126,6 +126,7 @@ def test_another_model_is_a_setting(monkeypatch, capsys):
 
 def test_the_model_process_reads_a_file_and_writes_its_tags(tmp_path, monkeypatch):
     text = "Thanks, Maren."
+    monkeypatch.setenv("COMMONTRACES_PII_MODEL", "openai/privacy-filter")   # the tags below are a torch model's
     monkeypatch.setattr(ct, "_CLF", lambda part: [{"entity": "S-private_person", "index": 3, "score": 0.9, "start": 7, "end": 13}])
     (tmp_path / "in.txt").write_text(text)
     assert ct.main(["_spans", str(tmp_path / "in.txt"), str(tmp_path / "out.json")]) == 0
@@ -133,8 +134,12 @@ def test_the_model_process_reads_a_file_and_writes_its_tags(tmp_path, monkeypatc
 
 
 def test_a_model_saved_as_onnx_is_another_kind(tmp_path, monkeypatch, capsys):
-    # the default needs no looking up
-    assert ct.model_plan()["kind"] == "torch" and ct.model_cutoff() == ct.MODEL_CUTOFF and ct.model_size(ct.model_plan()) == "4 GB"
+    # the default needs no looking up, and neither does the big one it replaced
+    ours = ct.model_plan()
+    assert ours["kind"] == "onnx" and ct.model_cutoff() == ct.ONNX_CUTOFF and ct.model_size(ours) == "300 MB"
+    assert ours["file"] == "model.small.onnx" and len(ours["revision"]) == 40   # one commit of its repository, not whatever is newest
+    big = ct.model_plan("openai/privacy-filter")
+    assert big["kind"] == "torch" and ct.model_size(big) == "4 GB"
     # a folder: an ONNX file, a tokenizer and no torch weights
     small = tmp_path / "small"
     small.mkdir()

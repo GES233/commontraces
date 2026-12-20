@@ -617,7 +617,9 @@ def test_for_search_engines():
     assert "<p><b>Privacy.</b> Our upload CLI redacts keys and personal details locally, on your device." in front
     assert ("<p>Commontraces is a place to share your agent traces, such as your full log of a session with Claude Code, Codex or "
             "another coding agent. Open models need real data to get better, and there is a lot of it sitting on people's laptops.</p>"
-            ) in html.unescape(anon.get("/faq").text) and "Everything published here is CC0" in front
+            ) in html.unescape(anon.get("/faq").text)
+    # the model paragraph names the model the cli installs, and links to it
+    assert f'<a href="https://huggingface.co/{ct.DEFAULT_MODEL}">{ct.DEFAULT_MODEL}</a>) made for coding agent traces' in anon.get("/faq").text and "Everything published here is CC0" in front
     assert "<h1>Contribute the logs sitting on your computer to accelerate open-source LLM development.</h1>" in front
     assert '<a href="/download-data">download and use</a>' in front and "the open-weight labs have almost none" in front
     assert "The <a href=\"/faq\">FAQ</a> has more on how we protect your privacy.</p>" in front

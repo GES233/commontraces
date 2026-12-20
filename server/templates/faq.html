@@ -34,7 +34,7 @@
 <p>Our upload CLI runs two cleaning passes to preserve your privacy and prevent leaked credentials and personal information. Both passes run locally on your computer.</p>
 <ol>
 <li>Pattern rules replace API keys, tokens, private keys, passwords in URLs, cookies, emails, phone numbers, card numbers, and public IPs.</li>
-<li>A privacy redaction model reads the session and redacts names and addresses not caught by the pattern rules. For now it is <a href="https://huggingface.co/openai/privacy-filter">openai/privacy-filter</a>, which you add with <code>commontraces model install</code>. It takes about 4 GB of disk space and is slow on a CPU: it processes 1 MB of traces in about 8 minutes on 4 cores. Until you install it, only the pattern rules run, and the cli tells you so.</li>
+<li>We trained a privacy redaction model (<a href="https://huggingface.co/jonathanli/pii-trace-redactor-l6">jonathanli/pii-trace-redactor-l6</a>) made for coding agent traces, which reads the session and redacts content not caught by the pattern rules. This model can run on your CPU, is about 72M parameters (a 78 MB file, about 300 MB on disk with the libraries it runs on), and can process 1 MB of traces in about 14 seconds on 4 cores. You add it with <code>commontraces model install</code>. Until you do, only the pattern rules run, and the cli tells you so.</li>
 </ol>
 <p>Each value gets a stable placeholder like <code>[EMAIL_1]</code>, so the trace still reads right. To see what was replaced, run <code>commontraces check 3</code> or press enter on a session in the cli, or open "Show what was replaced" on the upload page.</p>
 <p>It's not perfect. We recommend reading the cleaned file yourself, or <a href="/prompt.txt">asking your own agent to</a>.</p>

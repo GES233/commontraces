@@ -8,6 +8,7 @@ spec.loader.exec_module(fr)
 
 
 def test_page_data_shows_what_the_cli_would_replace(tmp_path, monkeypatch):
+    monkeypatch.setenv("COMMONTRACES_PII_MODEL", "openai/privacy-filter")   # the tags below are a torch model's
     rows = [{"type": "user", "sessionId": "s", "uuid": "u1", "message": {"role": "user", "content": 'Ask "Maren Halvorsen" first.\nMaren Halvorsen signs off on 2026-01-05. Marenda does not. A user, error.'}},
             {"type": "assistant", "sessionId": "s", "uuid": "u2", "message": {"role": "assistant", "model": "m-1", "content": [
                 {"type": "text", "text": "Done. Northfold Logistics has it."},
