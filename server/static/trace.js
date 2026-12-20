@@ -17,7 +17,9 @@
       box.appendChild(el("pre", "artifact", text));
       return;
     }
-    let n = 0;
+    let n = 0, pics = 0;
+    const shown = { "image/png": 1, "image/jpeg": 1, "image/gif": 1, "image/webp": 1 };
+    const hidden = (name, value) => { const i = el("input"); i.type = "hidden"; i.name = name; i.value = value; return i; };
     for (const line of text.split("\n")) {
       let o;
       try { o = JSON.parse(line); } catch (e) { continue; }
@@ -42,6 +44,23 @@
         step.appendChild(d);
       } else if (c) {
         step.appendChild(el("pre", "", c));
+      }
+      for (const a of m.attachments || []) {  // pictures, numbered through the trace as [image N]
+        if (!a || !shown[a.type] || typeof a.data !== "string") continue;
+        pics += 1;
+        const pic = el("div", "pic"), img = el("img");
+        img.src = "data:" + a.type + ";base64," + a.data;
+        img.alt = "image " + pics;
+        img.loading = "lazy";
+        pic.appendChild(img);
+        if (box.dataset.drop) {  // a draft, seen by its owner
+          const f = el("form");
+          f.method = "post";
+          f.action = box.dataset.drop;
+          f.append(hidden("csrf", box.dataset.csrf), hidden("n", String(pics)), el("button", "link", "leave image " + pics + " out"));
+          pic.appendChild(f);
+        }
+        step.appendChild(pic);
       }
       for (const call of m.toolCalls || []) {
         const f = (call && call.function) || {};

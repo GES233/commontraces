@@ -537,79 +537,6 @@ def test_the_prompt_for_agents():
     assert want in readme
 
 
-def test_the_site_reads_a_draft_again_before_it_goes_public(monkeypatch):
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
-    asked = []
-
-    def model(text, session=True):
-        asked.append(text)
-        if "Dana Whitfield" in text:
-            return {"hold": True, "session": True, "findings": [
-                {"step": 1, "kind": "person", "text": "Dana Whitfield", "why": "A named person and what she owes."}]}
-        return {"hold": False, "session": True, "findings": []}
-    monkeypatch.setattr(A.check, "read", model)
-    a, ca = client("cora")
-    b, _ = client("carl")
-    h = {"X-CSRF": ca}
-    assert "read my trace again when I publish" in a.get("/faq").text and "use-model" not in a.get("/submit").text
-    iid = a.post("/api/draft", json={"title": "chase an invoice", "content": trace("and ask Dana Whitfield what she owes")},
-                 headers=h).json()["id"]
-    # held: it stays a draft, and its page says what was found and where
-    r = a.post(f"/item/{iid}/publish", data={"csrf": ca, "ack": "yes"}, follow_redirects=False)
-    assert r.status_code == 303 and b.get(f"/item/{iid}").status_code == 404
-    page = a.get(f"/item/{iid}").text
-    assert "Not published" in page and "Dana Whitfield" in page and "Replace these with placeholders" in page
-    assert 'name="ack"' not in page and len(asked) == 1 and "step 1 (user)" in asked[0]
-    # asking again gets the same answer without paying for another read
-    r = a.post(f"/api/item/{iid}/publish", json={"confirm": "public"}, headers=h)
-    assert r.status_code == 422 and "step 1: A named person" in r.json()["error"] and len(asked) == 1
-    assert a.get("/api/me").json()["drafts"][0]["held"] is True
-    # one click swaps what it found for a placeholder, in the draft itself
-    assert b.post(f"/item/{iid}/replace", data={"csrf": ca}).status_code in (403, 404)
-    r = a.post(f"/item/{iid}/replace", data={"csrf": ca}, follow_redirects=False)
-    assert r.status_code == 303 and r.headers["location"].endswith("replaced=1")
-    text = a.get(f"/item/{iid}.jsonl").text
-    assert "Dana Whitfield" not in text and "[NAME_1]" in text
-    assert "Replaced 1 value." in a.get(r.headers["location"]).text
-    # then it's read afresh, and goes out
-    assert a.post(f"/api/item/{iid}/publish", json={"confirm": "public"}, headers=h).status_code == 200
-    assert len(asked) == 2 and b.get(f"/item/{iid}").status_code == 200
-    # if the model can't be reached, nothing goes out, and the try isn't used up
-    def down(text, session=True):
-        raise A.check.Unavailable("no route")
-    monkeypatch.setattr(A.check, "read", down)
-    two = a.post("/api/draft", json={"title": "second one", "content": trace("something else")}, headers=h).json()["id"]
-    r = a.post(f"/api/item/{two}/publish", json={"confirm": "public"}, headers=h)
-    assert r.status_code == 503 and b.get(f"/item/{two}").status_code == 404
-    with A.db() as c:
-        uid = c.execute("select id from users where name='cora'").fetchone()["id"]
-    assert len(A._hits[f"check:{uid}"]) == 2 and len(A._hits["check:all"]) == 2
-    # an account gets twice its daily publishes in checks, then waits
-    monkeypatch.setattr(A.check, "read", model)
-    A._hits[f"check:{uid}"] = [__import__("time").time()] * 6
-    r = a.post(f"/api/item/{two}/publish", json={"confirm": "public"}, headers=h)
-    assert r.status_code == 429 and "checked today" in r.json()["error"]
-    # and the whole site has a ceiling for the day
-    A._hits[f"check:{uid}"] = []
-    monkeypatch.setattr(A, "CHECK_DAILY", 2)
-    assert a.post(f"/api/item/{two}/publish", json={"confirm": "public"}, headers=h).status_code == 503
-    assert A._hits[f"check:{uid}"] == []
-
-
-def test_what_the_model_is_shown():
-    msgs = [{"role": "user", "content": "read the customers table"},
-            {"role": "assistant", "content": "ok", "reasoningContent": "they want the list",
-             "toolCalls": [{"id": "1", "function": {"name": "sql", "arguments": "select * from customers"}}]},
-            {"role": "tool", "content": "row " * 5000 + "LAST ROW"}, {"role": "assistant", "content": "done"}]
-    d = A.check.digest(msgs, "a title", "some notes", budget=2000)
-    assert "Title: a title" in d and "Notes: some notes" in d and "--- step 1 (user)\nread the customers table" in d
-    assert "[calls sql] select * from customers" in d and "[the agent's reasoning] they want the list" in d
-    assert "characters left out" in d and d.rstrip().endswith("done") and "LAST ROW" in d and len(d) < 3000
-    # what people typed is never shortened to make room for tool output
-    long = [{"role": "user", "content": "word " * 300}, {"role": "tool", "content": "x" * 50_000}, {"role": "assistant", "content": "k"}]
-    assert "word " * 300 in A.check.digest(long, budget=2000)
-
-
 def test_not_for_storing_files(monkeypatch):
     a, ca = client("stan")
     h = {"X-CSRF": ca}
@@ -653,3 +580,44 @@ def test_for_search_engines():
     assert '"@type": "Dataset"' in anon.get("/data").text
     assert anon.get("/favicon.ico").headers["content-type"] == "image/png" and "favicon.svg" in front
     assert 'content="noindex"' in a.get("/user/sara").text and 'content="noindex"' in anon.get("/search?q=tabs").text
+
+
+PNG = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")  # one pixel
+
+
+def test_pictures_come_with_a_trace_and_its_owner_can_leave_them_out():
+    a, ca = client("pia")
+    b, cb = client("quinn")
+    shot = lambda data, kind="image/png": {"type": "image", "source": {"type": "base64", "media_type": kind, "data": data}}
+    other = PNG[:-12] + "AAAAAAAAAAA="   # a second picture, so the two aren't one
+    rows = [{"type": "user", "sessionId": "s", "cwd": "/Users/jane/p", "message": {"role": "user", "content": [
+                {"type": "text", "text": "why is the button off-centre?"}, shot(PNG),
+                shot("PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+", "image/svg+xml")]}},      # an SVG can carry script: never kept
+            {"type": "assistant", "message": {"id": "m", "model": "claude-x", "role": "assistant", "content": [
+                {"type": "text", "text": "Let me look."}, {"type": "tool_use", "id": "t", "name": "Read", "input": {"file_path": "shot.png"}}]}},
+            {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": [shot(other)]}]}}]
+    r = a.post("/api/draft", json={"title": "centre a button", "content": "\n".join(json.dumps(x) for x in rows)}, headers={"X-CSRF": ca})
+    assert r.status_code == 200, r.text
+    iid = r.json()["id"]
+    msgs = lambda: [json.loads(x)["message"] for x in a.get(f"/item/{iid}.jsonl").text.splitlines()[1:]]
+    m = msgs()
+    assert m[0]["content"] == "why is the button off-centre?\n[image 1]\n[file left out: not a PNG, JPEG, GIF or WebP]"
+    assert [x["type"] for x in m[0]["attachments"]] == ["image/png"] and m[2]["content"] == "[image 2]"
+    page = a.get(f"/item/{iid}").text
+    assert "It has 2 pictures" in page and f'data-drop="/item/{iid}/pictures"' in page
+    assert "it has 2 pictures" in page                      # and the privacy check counts them: never low unseen
+    # only its owner, and only while it's a draft
+    assert b.post(f"/item/{iid}/pictures", data={"csrf": cb, "n": "1"}).status_code == 404
+    assert a.post(f"/item/{iid}/pictures", data={"csrf": ca, "n": "x"}).status_code == 400
+    assert a.post(f"/item/{iid}/pictures", data={"csrf": ca, "n": "1"}, follow_redirects=False).status_code == 303
+    m = msgs()
+    assert m[0]["content"].startswith("why is the button off-centre?\n[image left out: taken out before publishing]")
+    assert "attachments" not in m[0] and m[2]["content"] == "[image 1]" and len(m[2]["attachments"]) == 1   # numbered again
+    assert "It has 1 picture." in a.get(f"/item/{iid}").text
+    assert a.post(f"/item/{iid}/publish", data={"csrf": ca, "ack": "yes"}, follow_redirects=False).status_code == 303
+    line = [json.loads(x) for x in b.get("/data/index.jsonl").text.splitlines() if json.loads(x)["id"] == iid][0]
+    assert line["pictures"] == 1
+    assert 'data-drop' not in b.get(f"/item/{iid}").text and 'data-drop' not in a.get(f"/item/{iid}").text
+    assert a.post(f"/item/{iid}/pictures", data={"csrf": ca, "n": "all"}).status_code == 404           # published: it stays as it is
+    # the text has its own limit, whatever the pictures weigh
+    assert "25 MB" in A.TOO_BIG and A.MAX_BYTES == 25 * 2 ** 20 and ct.MAX_TEXT == 10 * 2 ** 20

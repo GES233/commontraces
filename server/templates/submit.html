@@ -13,8 +13,7 @@
 
 <p><input type="file" id="file" accept=".jsonl,.json,.txt,.md,.log,.diff,.patch"></p>
 <p><textarea id="paste" rows="4" placeholder="or paste here"></textarea></p>
-{% if check_on %}<p class="dim">The rules here catch keys, emails and the like. Names and company details are looked for when you publish: our server reads the draft once more and holds it back if something private is left.</p>
-{% else %}<p><label><input type="checkbox" id="use-model"> Also look for names and addresses with a small model that runs in your browser (a few hundred MB download, slow on long traces)</label></p>{% endif %}
+<p><label><input type="checkbox" id="use-model"> Also look for names and addresses with a model that runs in your browser (an 875 MB download the first time, slow on long traces)</label></p>
 <p><button id="redact">Redact on this device</button> <span id="status" class="dim"></span></p>
 
 <div id="review" hidden>

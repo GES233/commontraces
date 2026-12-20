@@ -797,6 +797,20 @@ def attachments(msgs: list[dict]) -> list[dict]:
     return [a for m in msgs for a in m.get("attachments") or []]
 
 
+def drop_pictures(text: str, numbers: set | None = None, why: str = "taken out before publishing") -> tuple[str, list[dict]]:
+    """A trace with some of its pictures left out: numbers as in "[image 2]", or None for
+    all of them. Each leaves a note where it stood and the rest are numbered again.
+    Returns (the trace, its messages)."""
+    head = (_lines(text, lenient=True) or [{}])[0]
+    harness, model, msgs = _detect(text)
+    for n, a in enumerate(attachments(msgs), 1):
+        if isinstance(a, dict) and (numbers is None or n in numbers):
+            a.pop("data", None)
+            a["left_out"] = why
+    msgs = finish(msgs)
+    return to_sts(harness, model, msgs, str(head.get("name") or "") if isinstance(head, dict) else ""), msgs
+
+
 def without_pictures(msgs: list[dict]) -> list[dict]:
     """The same messages with the pictures' bytes taken off, for anything that reads text."""
     return [{k: v for k, v in m.items() if k != "attachments"} for m in msgs]

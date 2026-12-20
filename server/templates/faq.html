@@ -20,13 +20,12 @@
 <p>There'd be nothing to sell. It's public and free the moment you publish it, to us as much as anyone. Your original files never reach us either: cleaning happens on your computer, and we only get the cleaned version. Beyond that we keep a username and a password hash. We don't ask for your email.</p>
 
 <h2>How does the cleaning work?</h2>
-<p>Pattern rules catch API keys, tokens, private keys, passwords in URLs, cookies, emails, phone numbers, card numbers, public IPs and your username in file paths. Optionally, a small open model (<a href="https://huggingface.co/openai/privacy-filter">openai/privacy-filter</a>) looks for names and addresses. Both run in your browser or in <a href="/#contribute">the cli</a>. Each value gets a stable placeholder like <code>[EMAIL_1]</code>, so the trace still reads right. To see what was replaced, run <code>commontraces check 3</code> or press enter on a session in the cli, or open "Show what was replaced" on the upload page.</p>
-<p>It's not perfect. Rules are good at keys and bad at names, and the small model is slow and misses a lot. The best reader for names and company details is a real model: your own agent, if you <a href="/prompt.txt">ask it to help</a>, since it reads the cleaned file before uploading{% if check_on %}, and ours when you publish (next question){% endif %}. You see the cleaned text before you save it and again as a draft before it goes public. You're the last check.</p>
-{% if check_on %}
-<h2>Why does the site read my trace again when I publish?</h2>
-<p>To keep private things out and to keep the data real. A published trace is public domain and can't be recalled. Rules catch keys and emails, but not a colleague's name or a customer list, and people skim their own drafts. So when you press publish, a model on our server reads the draft once. If something looks private, the draft stays a draft and you're shown what it found and at which step. You can replace those with placeholders in one click and publish again. It also holds back uploads that aren't agent sessions at all.</p>
-<p>The model is Claude, through Anthropic's API. It's sent the cleaned draft, at the moment you choose to make it public, and nothing before that. A draft that gets held back has still been sent there. Very long tool output is shortened to its start and end before it's read, so the check can miss things, and it can also be wrong the other way. It's a second pair of eyes, not a guarantee.</p>
-{% endif %}
+<p>In two passes, both on your computer. Pattern rules replace API keys, tokens, private keys, passwords in URLs, cookies, emails, phone numbers, card numbers, public IPs and your username in file paths. Then a privacy model (<a href="https://huggingface.co/openai/privacy-filter">openai/privacy-filter</a>, for now) reads the session and replaces the names and addresses it's sure of. Each value gets a stable placeholder like <code>[EMAIL_1]</code>, so the trace still reads right. To see what was replaced, run <code>commontraces check 3</code> or press enter on a session in the cli, or open "Show what was replaced" on the upload page.</p>
+<p>The model is a one-time install of about 4 GB (<code>commontraces model install</code>), and it's slow without a graphics card: a 1 MB session took about 25 minutes on our test machine. Without it you get the rules alone, and the cli tells you so.</p>
+<p>It's not perfect. The rules are good at keys and bad at names. The model is fair at people's names and has no idea what a company or an internal project is. So the cli also writes a short file next to the cleaned session: what it replaced, and what the model tagged but wasn't sure enough to touch. Read the cleaned file yourself, or <a href="/prompt.txt">ask your own agent to</a>. It reads the file on your machine and takes out whatever else it finds with <code>commontraces redact</code>. You see the cleaned text before you save it and again as a draft before it goes public. You're the last check.</p>
+
+<h2>Does any other service read my trace?</h2>
+<p>No. A session is never sent to us or to anyone else to be cleaned or checked. The rules and the model run on your computer, and if you ask an agent to review the file, it's your agent. What reaches the site is the cleaned draft you chose to upload, and it stays private until you publish it.</p>
 
 <h2>What if a secret gets through?</h2>
 <p>We check every upload for key and token patterns and refuse any that still match. If you spot one in a published trace, flag it, and rotate the key. Once something is public, assume someone has it.</p>
@@ -60,7 +59,7 @@
 <p><code>commontraces login</code> shows a link and a short code. Open the link on any device, check the code matches, and approve it. You don't need a browser on the machine with your traces, so it works over ssh. Each machine gets its own token, which you can remove from <a href="/account">your page</a>.</p>
 
 <h2>Do you review uploads?</h2>
-<p>Not by hand. A trace has to be a real session with at least one model reply, and we reject duplicates and anything that looks like it holds a secret.{% if check_on %} A model reads each draft when it's published, for private information only.{% endif %} After that, feedback and flags sort out what's useful. A review queue would be slow, and it would mean us deciding for everyone what good data is.</p>
+<p>Not by hand. A trace has to be a real session with at least one model reply, and we reject duplicates and anything that looks like it holds a secret. After that, feedback and flags sort out what's useful. A review queue would be slow, and it would mean us deciding for everyone what good data is.</p>
 
 <h2>What makes a good trace?</h2>
 <p>A real task, an honest outcome, and a line on what happened. Failures are as useful as successes, especially if you say where it went wrong. On other people's traces, the most useful thing you can leave is a correction to one step.</p>
@@ -69,7 +68,7 @@
 <p>New accounts can publish three traces a day in their first week, and thirty a day after that. We reject duplicates and limit how often people can upload or comment. Any account older than a day can flag a trace. Three flags hide it, and an admin can put it back or delete it.</p>
 
 <h2>Can I use this to store files?</h2>
-<p>It wouldn't be much use. A trace is capped at 10 MB and an account at 200 MB of uploads a day. A draft is deleted after 24 hours, and anything you publish is public. Large uploads also have to read like a session: one that's mostly encoded or packed data is refused.</p>
+<p>It wouldn't be much use. A trace is capped at 10 MB of text, or 25 MB with its pictures, and an account at 200 MB of uploads a day. A draft is deleted after 24 hours, and anything you publish is public. Large uploads also have to read like a session: one that's mostly encoded or packed data is refused.</p>
 
 <h2>Can other people see what I've contributed?</h2>
 <p>No. Your page shows your traces and your counts to you and nobody else, and there are no points or rankings.</p>

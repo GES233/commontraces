@@ -1,6 +1,6 @@
 ---
 name: commontraces
-description: Share the user's coding-agent sessions on commontraces (__SITE__), a public dataset of agent traces. Use when the user asks to share, upload, contribute or publish a session or trace there. Covers finding the session, checking it for company and personal information, cleaning it on this machine, and uploading it as a private draft.
+description: Share the user's coding-agent sessions on commontraces (__SITE__), a public dataset of agent traces. Use when the user asks to share, upload, contribute or publish a session or trace there. Covers finding the session, cleaning it on this machine, reviewing it for company and personal information, and uploading it as a private draft.
 ---
 
 # Sharing a session on commontraces
@@ -16,6 +16,8 @@ Run `commontraces whoami --json`.
 - If the command isn't found, offer to install it: `curl -fsSL __SITE__/install.sh | sh` on macOS and Linux, or `irm __SITE__/install.ps1 | iex` in Windows PowerShell. It may land in `~/.local/bin`, which isn't always on your PATH.
 - If it says `"logged_in": false`, run `commontraces login --json`. It returns a link and a code at once. Show both to the user and ask them to approve the code in a browser, on any device. The machine you're on doesn't need a browser. When they say they have, run `commontraces whoami --json` again, which finishes the login.
 
+Then run `commontraces model --json`. A privacy model can read each session on this machine and take out people's names and addresses, which the rules can't know. If `"installed"` is false, tell the user it's a one-time install of about 4 GB and ask whether they want it: `commontraces model install`. If they'd rather not, carry on. You are then the only reader for names.
+
 ## 2. Pick the session
 
 `commontraces list --json` lists sessions on this machine, newest first, each with its folder, first message and a privacy check. Confirm with the user which one they mean. The session you're running in is usually near the top, and it may still be growing.
@@ -30,11 +32,19 @@ The user can keep folders out with `commontraces exclude <folder>`. Sessions fro
 
 `commontraces prep <number or path> --json`
 
-This converts the session to the shared trace format, replaces keys, tokens, emails, phone numbers, public IPs and the user's username with placeholders like `[EMAIL_1]`, and writes the result to the `path` it prints. Nothing is sent.
+This converts the session to the shared trace format and cleans it in two passes, both on this machine. Rules replace keys, tokens, emails, phone numbers, public IPs and the user's username with placeholders like `[EMAIL_1]`. Then the privacy model, if it's installed, replaces the names and addresses it's sure of. Nothing is sent anywhere, to the site or to any other service.
+
+The model is slow without a graphics card: a 1 MB session can take 25 minutes. For a long one, run `prep` in the background and wait for it.
+
+It prints the paths of what it wrote:
+
+- `path`: the cleaned file. This is what gets uploaded.
+- `review`: a small JSON file that says what was replaced, why the privacy check rated the session as it did, and under `unsure` the text the model tagged but left in, each with its line in the cleaned file.
+- `image_dir`: the session's pictures as files, when it has any.
 
 ## 4. Review it yourself
 
-Read the whole cleaned file, not a sample. The rules are good at keys and bad at everything else. Look for:
+Read the review file, then the whole cleaned file, not a sample. The rules are good at keys and the model is fair at people's names. Neither knows a company, a customer or an internal project when it sees one. Look for:
 
 - people's names, and emails or handles the rules missed
 - company, client and customer names, and anything about them that isn't public
@@ -42,7 +52,11 @@ Read the whole cleaned file, not a sample. The rules are good at keys and bad at
 - private repo names, and code or documents that aren't the user's to share
 - secrets in unusual formats: passwords in commands, connection strings, cookies, tokens in URLs
 
-Replace each one with a placeholder in the same style, the same placeholder for the same value (`[NAME_1]`, `[COMPANY_1]`, `[HOST_1]`). Edit only inside JSON strings and keep one JSON object per line. If the session is mostly about something that can't be shared, say so and stop.
+To take one out, run `commontraces redact <cleaned file> "the exact text" --as COMPANY`. It replaces the text everywhere in the file with one placeholder (`[COMPANY_1]`), numbered on from the ones already there, and several strings can go in one command. Check each entry under `unsure` this way too. If `redact` says it left something alone, edit the file by hand: only inside JSON strings, one JSON object per line.
+
+Look at every picture in `image_dir`. A screenshot can show anything, and nothing has read it. Delete the file of any picture that shouldn't be public and it's left out of the upload.
+
+If the session is mostly about something that can't be shared, say so and stop.
 
 Then tell the user what the session is, what you removed, and anything you were unsure about. Ask whether to upload it as a private draft.
 
@@ -56,8 +70,6 @@ Keep the title and notes free of private names. If it stops because the privacy 
 
 It prints the draft's `review_url`. Give that to the user: the draft is private until they publish it, and it's deleted after 24 hours if they don't.
 
-When the user publishes, the site may read the draft once more and hold it back, listing what looked private and at which step. They can replace those from the draft's page. If they ask you to fix it instead, edit the cleaned file and upload it again.
-
 If the user asks for several sessions ("everything from this week", "all the low ones"), list them with the filters above and do steps 3 to 5 for each one. Don't hand the filters to `upload` to skip reading the files. Tell the user at the end which ones you uploaded, which you skipped, and why.
 
 If the user leaves the choice to you ("share what's safe"), start from `commontraces list --privacy low --since 14d --json`. Leave out sessions that are trivially short and ones in folders that look like work. Show the user your list, with each session's folder, age and first message, and wait for their OK before you clean or upload any of them. Then do steps 3 to 5 for each one they agreed to.
@@ -67,5 +79,9 @@ If the user wants a trace to be anonymous, add `--anonymous` to `upload`. The dr
 ## 6. Publishing
 
 Publishing makes the trace public and can't be undone. Run `commontraces publish <id> --yes --json` only when the user has looked at the draft and told you to publish it. Otherwise leave it for them to publish from the link.
+
+## Reminders
+
+`commontraces remind on` shows the user one line when a session starts in Claude Code, Codex or Antigravity, at most once a day, when finished sessions look safe to share. `commontraces remind off` removes it and `commontraces remind status` says where it's on. Turn it on only if the user asks. If the user mentions that line, list the candidates with `commontraces list --privacy low --since 14d --json` and carry on from step 2.
 
 If the commontraces MCP server is connected, its tools (`list_sessions`, `prepare_session`, `upload_draft`, `publish_draft`, `folders`, `account`, `login`) do the same steps, take the same filters, and the same rules apply.

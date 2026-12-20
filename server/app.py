@@ -23,13 +23,11 @@ from pathlib import Path
 from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from starlette.concurrency import run_in_threadpool
 from fastapi.templating import Jinja2Templates
 
 ROOT = Path(__file__).parent
 sys.path.insert(0, str(ROOT.parent / "cli"))
 import commontraces as ct  # noqa: E402  (the cli's redaction rules and importers)
-import check  # noqa: E402  (the model's look at a draft before it goes public)
 import db as dblib  # noqa: E402
 import storage  # noqa: E402
 
@@ -46,9 +44,6 @@ INDEX_KEY = "exports/index.jsonl.gz"
 # How often this process rewrites that file when CP_PUBLIC_URL is set. 0 turns it off
 # (run export.py from cron yourself).
 EXPORT_HOURS = float(os.environ.get("CP_EXPORT_HOURS", "24") or 0)
-# The model check (check.py) runs when a draft is published. This caps how many the
-# whole site runs in a day, so a flood of sign-ups can't run up the bill.
-CHECK_DAILY = int(os.environ.get("CP_CHECK_DAILY", "200") or 0)
 # Optional Cloudflare Turnstile bot check on sign-up. Both empty means off.
 TURNSTILE_SITEKEY = os.environ.get("CP_TURNSTILE_SITEKEY", "")
 TURNSTILE_SECRET = os.environ.get("CP_TURNSTILE_SECRET", "")
@@ -58,7 +53,8 @@ CLIENT_IP_HEADER = os.environ.get("CP_CLIENT_IP_HEADER", "")
 # If set, requests must carry X-Origin-Auth with this value. Have the proxy add it
 # (a Cloudflare request header rule), so nobody can reach the app around the proxy.
 ORIGIN_SECRET = os.environ.get("CP_ORIGIN_SECRET", "")
-MAX_BYTES = ct.MAX_UPLOAD  # 10 MB, the same number the cli checks before it uploads
+MAX_BYTES = ct.MAX_UPLOAD  # a whole trace, pictures included: the same number the cli checks before it uploads
+TOO_BIG = "a trace is capped at 25 MB with its pictures, and 10 MB without them"
 ARTIFACT_BYTES = 2 ** 20  # a diff or some notes; nothing that isn't a session needs more
 DAILY_BYTES = 200 * 2 ** 20  # what one account may upload in a day, drafts included
 DRAFT_TTL = 24 * 3600
@@ -217,7 +213,7 @@ def render(request: Request, name: str, c, **ctx):
     ctx.setdefault("steps", None)
     ctx.update(request=request, me=u, site=SITE_NAME, ago=ago, source_url=SOURCE_URL if SOURCE_OK else "",
                site_url=site_url(request), v=STATIC_V, csrf=csrf_for(request.cookies.get("s", "")) if u else "",
-               turnstile=TURNSTILE_SITEKEY, agent_prompt=agent_prompt(request), check_on=check.on(),
+               turnstile=TURNSTILE_SITEKEY, agent_prompt=agent_prompt(request),
                path=request.url.path)
     return tpl.TemplateResponse(request, name, ctx)
 
@@ -329,7 +325,7 @@ def search(request: Request, q: str = "", p: int = 1):
 
 def load_item(c, iid: int, request: Request):
     it = c.execute(item_row_sql("i.id=?").replace(
-        "i.dead, i.user_id", "i.dead, i.user_id, i.notes, i.blob_key, i.cli_privacy, i.anonymous, i.held, "
+        "i.dead, i.user_id", "i.dead, i.user_id, i.notes, i.blob_key, i.cli_privacy, i.anonymous, i.n_images, "
         "substr(i.search_text, 1, 300) as excerpt"), (iid,)).fetchone()
     if not it:
         raise HTTPException(404)
@@ -358,11 +354,8 @@ def item(request: Request, iid: int):
         from_cli = bool(privacy) and it["cli_privacy"] in levels and levels.index(it["cli_privacy"]) > levels.index(privacy["level"])
         if from_cli:
             privacy = dict(privacy, level=it["cli_privacy"])
-        held = json.loads(it["held"]) if draft and owner and it["held"] else None
         return render(request, "item.html", c, it=it, src=trace_src(it), comments=comments, owner=owner,
-                      draft=draft, privacy=privacy, from_cli=from_cli, held=held,
-                      fixable=bool(held) and any(f.get("text") for f in held),
-                      replaced=request.query_params.get("replaced", ""))
+                      draft=draft, privacy=privacy, from_cli=from_cli)
 
 
 @app.get("/item/{iid:int}.jsonl")
@@ -383,7 +376,7 @@ def index_lines(base: str = ""):
     last = 0
     while True:
         with db() as c:
-            items = c.execute("""select id, kind, title, notes, outcome, harness, model, n_msgs, bytes, blob_key, published
+            items = c.execute("""select id, kind, title, notes, outcome, harness, model, n_msgs, n_images, bytes, blob_key, published
                 from items where published is not null and dead=0 and id > ? order by id limit 1000""", (last,)).fetchall()
             if not items:
                 return
@@ -394,7 +387,7 @@ def index_lines(base: str = ""):
                 fb[r["item_id"]].append({"step": r["step"], "verdict": r["verdict"], "text": r["text"]})
         for it in items:
             d = {k: it[k] for k in ("id", "kind", "title", "notes", "outcome", "harness", "model")}
-            d.update(steps=it["n_msgs"], bytes=it["bytes"], published=int(it["published"]), license="CC0-1.0",
+            d.update(steps=it["n_msgs"], pictures=it["n_images"] or 0, bytes=it["bytes"], published=int(it["published"]), license="CC0-1.0",
                      url=f"{base}/item/{it['id']}",
                      file=public_url(it["blob_key"]) if PUBLIC_URL else f"{base}/item/{it['id']}.jsonl",
                      feedback=fb.get(it["id"], []))
@@ -923,7 +916,7 @@ async def api_upload(request: Request):
     except (ValueError, TypeError, AttributeError, json.JSONDecodeError):
         raise HTTPException(400, "send JSON with the file's size in bytes")
     if not 0 < n <= MAX_BYTES:
-        raise HTTPException(413, "traces are capped at 10 MB")
+        raise HTTPException(413, TOO_BIG)
     # The cli says what it's about to send, so a copy is refused here, before the file
     # travels and without using up one of the hour's uploads. That lets someone run the
     # same batch again after it was cut short.
@@ -954,7 +947,7 @@ def take_upload(u, key: str) -> str:
         raise HTTPException(400, "that upload isn't yours")
     try:
         if store.size(key) > MAX_BYTES:
-            raise HTTPException(413, "traces are capped at 10 MB")
+            raise HTTPException(413, TOO_BIG)
         data = store.get(key)
     except HTTPException:
         store.delete(key)
@@ -972,10 +965,10 @@ def take_upload(u, key: str) -> str:
 async def api_draft(request: Request):
     declared = request.headers.get("content-length", "")
     if declared.isdigit() and int(declared) > MAX_BYTES + 100_000:  # before reading it all in
-        raise HTTPException(413, "traces are capped at 10 MB")
+        raise HTTPException(413, TOO_BIG)
     body = await request.body()
     if len(body) > MAX_BYTES + 100_000:
-        raise HTTPException(413, "traces are capped at 10 MB")
+        raise HTTPException(413, TOO_BIG)
     with db() as c:
         u = require_user(request, c)
         cleanup(c)
@@ -995,7 +988,7 @@ async def api_draft(request: Request):
             raise HTTPException(400, "there's nothing in that upload")
         kind = "artifact" if d.get("kind") == "artifact" else "trace"
         if kind == "artifact" and len(content.encode()) > ARTIFACT_BYTES:
-            raise HTTPException(413, "a file that isn't a session is capped at 1 MB; traces can be up to 10 MB")
+            raise HTTPException(413, "a file that isn't a session is capped at 1 MB")
         room_for(c, u, len(content.encode()))
         outcome = d.get("outcome") if d.get("outcome") in ("worked", "partly", "failed", "unsure") else "unsure"
         leftover = ct.scan_secrets(content)
@@ -1003,7 +996,7 @@ async def api_draft(request: Request):
             lines = sorted({h["line"] for h in leftover})[:10]
             raise HTTPException(422, f"this still looks like it has secrets ({', '.join(sorted({h['rule'] for h in leftover}))}) on lines {lines}. Redact them and try again.")
         harness = model = None
-        n_msgs = n_tools = 0
+        n_msgs = n_tools = n_images = 0
         search_text = content[:100_000]
         sha = hashlib.sha256(content.encode()).hexdigest()  # what makes two uploads the same one
         if kind == "trace":
@@ -1021,6 +1014,10 @@ async def api_draft(request: Request):
             harness = str(d.get("harness") or harness)[:40]
             sha = ct.msgs_sha(msgs)  # the messages, whatever the title says
             content = ct.to_sts(harness, model, msgs, title)
+            pics = ct.attachments(msgs)  # checked for what they are, and capped, by detect_and_convert
+            n_images = len(pics)
+            if len(content.encode()) - sum(len(a.get("data") or "") for a in pics) > ct.MAX_TEXT:
+                raise HTTPException(413, TOO_BIG)
             search_text = "\n".join(m.get("content") or "" for m in msgs if m["role"] in ("user", "assistant"))[:100_000]
             if ct.scan_secrets(content):  # conversion can join split strings
                 raise HTTPException(422, "secrets found after conversion; redact and try again")
@@ -1035,74 +1032,11 @@ async def api_draft(request: Request):
         # A draft always belongs to an account, or nobody could read it. One marked anonymous
         # loses the account when it's published (see do_publish).
         iid = c.execute("""insert into items(user_id, kind, title, notes, outcome, harness, model, blob_key, bytes, search_text,
-            n_msgs, n_tools, sha, created, cli_privacy, anonymous) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) returning id""",
+            n_msgs, n_tools, sha, created, cli_privacy, anonymous, n_images) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) returning id""",
             (u["id"], kind, title, str(d.get("notes") or "")[:4000], outcome, harness, model, key, len(content.encode()),
              search_text.replace("\x00", ""), n_msgs, n_tools, sha, time.time(), cli_privacy,
-             int(d.get("anonymous") is True))).fetchone()["id"]
+             int(d.get("anonymous") is True), n_images)).fetchone()["id"]
         return {"id": iid, "review_url": f"/item/{iid}"}
-
-
-_screening: set[int] = set()  # drafts being read by the model right now
-
-
-def held_text(found: list[dict]) -> str:
-    lines = [("  " + (f"step {f['step']}: " if f.get("step") else "") + f["why"]
-              + (f' ("{f["text"]}")' if f.get("text") else "")) for f in found]
-    return ("Not published. Our server read the draft once more and found things that look private:\n"
-            + "\n".join(lines) + "\nReplace them from the draft's page, or fix the cleaned file and upload it again.")
-
-
-def screen(u, iid: int) -> str | None:
-    """The model's look at a draft, when its owner presses publish. Returns the hash of
-    what it read, which do_publish wants back, or None when the check is off.
-
-    It runs here and not at upload because only now has someone decided this text
-    should be public, and because the daily publishing limit then bounds what it costs.
-    The database connection is given back while the model reads."""
-    with db() as c:
-        it = c.execute("select * from items where id=? and user_id=?", (iid, u["id"])).fetchone()
-        if not it or it["published"]:
-            raise HTTPException(404, "no draft with that number")
-        publishing_room(c, u)  # before spending a check on something that couldn't go out anyway
-        if it["held"]:
-            raise HTTPException(422, held_text(json.loads(it["held"])))
-        if not check.on():
-            return None
-        text = content_of(it)
-    if iid in _screening:
-        raise HTTPException(409, "this draft is being checked right now; give it a minute")
-    mine, everyone = f"check:{u['id']}", "check:all"
-    if not u["is_admin"] and limited(mine, 2 * daily_cap(u), 86400):
-        raise HTTPException(429, "you've had as many drafts checked today as an account gets. Try again tomorrow.")
-    if limited(everyone, CHECK_DAILY, 86400):
-        if not u["is_admin"]:
-            _hits[mine].pop()
-        raise HTTPException(503, "The site has run all the privacy checks it can today, so nothing more can be "
-                                 "published until tomorrow.")
-    _screening.add(iid)
-    try:
-        if it["kind"] == "trace":
-            msgs = ct.detect_and_convert(text)[2]
-        else:
-            msgs = [{"role": "user", "content": text}]
-        res = check.read(check.digest(msgs, it["title"], it["notes"] or ""), session=it["kind"] == "trace")
-    except (check.Unavailable, ValueError) as e:
-        # Not their fault: give the try back, and publish nothing that wasn't read.
-        _hits[everyone].pop()
-        if not u["is_admin"]:
-            _hits[mine].pop()
-        print(f"check: draft {iid}: {e}", file=sys.stderr, flush=True)
-        raise HTTPException(503, "The privacy check on our server couldn't run just now, so nothing was published. "
-                                 "Try again in a few minutes.")
-    finally:
-        _screening.discard(iid)
-    if res["hold"]:
-        found = res["findings"] or [{"step": 0, "kind": "other", "text": "", "why": "It looks private as a whole."}]
-        with db() as c:
-            c.execute("update items set held=? where id=? and user_id=? and published is null and sha=?",
-                      (json.dumps(found, ensure_ascii=False), iid, u["id"], it["sha"]))
-        raise HTTPException(422, held_text(found))
-    return it["sha"]
 
 
 @app.post("/item/{iid}/publish")
@@ -1111,56 +1045,31 @@ def publish(request: Request, iid: int, csrf: str = Form(""), ack: str = Form(""
         u = require_user(request, c, csrf)
     if ack != "yes":
         raise HTTPException(400, "tick the box to confirm this becomes public")
-    try:
-        checked = screen(u, iid)
-    except HTTPException as e:
-        if e.status_code == 422:  # held: its page says what was found
-            return RedirectResponse(f"/item/{iid}", 303)
-        raise
     with db() as c:
-        do_publish(c, u, iid, anonymous == "yes", checked)
+        do_publish(c, u, iid, anonymous == "yes")
     return RedirectResponse(f"/item/{iid}", 303)
 
 
-@app.post("/item/{iid}/replace")
-def replace_found(request: Request, iid: int, csrf: str = Form("")):
-    """Swap what the check found for placeholders, in the draft itself, so its owner
-    doesn't have to edit a file and upload it again. The next publish reads it afresh."""
+@app.post("/item/{iid}/pictures")
+def leave_pictures_out(request: Request, iid: int, csrf: str = Form(""), n: str = Form("all")):
+    """Take one picture, or all of them, out of a draft. Nothing reads a screenshot but
+    its owner, on the draft's page, so that page is where one can be left out."""
+    if n != "all" and not (n.isdigit() and 0 < int(n) <= ct.MAX_IMAGES):
+        raise HTTPException(400, "which picture?")
     with db() as c:
         u = require_user(request, c, csrf)
-        it = c.execute("select * from items where id=? and user_id=? and published is null", (iid, u["id"])).fetchone()
-        if not it or not it["held"]:
+        it = c.execute("select * from items where id=? and user_id=? and published is null and kind='trace'",
+                       (iid, u["id"])).fetchone()
+        if not it:
             raise HTTPException(404)
-        values = [(f["text"], check.KINDS.get(f["kind"], "PRIVATE")) for f in json.loads(it["held"]) if f.get("text")]
-        old = content_of(it)
-        red = ct.Redactor()
-        for label, n in re.findall(r"\[([A-Z][A-Z_]*)_(\d+)\]", old):  # number on from the placeholders already there
-            red.counts[label] = max(red.counts.get(label, 0), int(n))
-        new = red.apply_values(old, values, "site_check")
-        if new == old:
-            raise HTTPException(400, "Couldn't find those exact strings in the draft. Delete it, fix the cleaned file "
-                                     "on your computer and upload it again.")
-        title, notes = red.apply_values(it["title"], values, "site_check"), red.apply_values(it["notes"] or "", values, "site_check")
-        sha, search_text = hashlib.sha256(new.encode()).hexdigest(), new[:100_000]
-        if it["kind"] == "trace":
-            msgs = ct.detect_and_convert(new)[2]
-            sha = ct.msgs_sha(msgs)
-            search_text = "\n".join(m.get("content") or "" for m in msgs if m["role"] in ("user", "assistant"))[:100_000]
+        new, msgs = ct.drop_pictures(content_of(it), None if n == "all" else {int(n)})
+        sha = ct.msgs_sha(msgs)
         if c.execute("select 1 from items where sha=? and id<>?", (sha, iid)).fetchone():
-            raise HTTPException(409, "with those replaced, this is the same as a trace that's already here")
+            raise HTTPException(409, "without that picture, this is the same as a trace that's already here")
         storage.put_text(store, it["blob_key"], new)
-        c.execute("update items set held=null, sha=?, bytes=?, search_text=?, title=?, notes=? where id=?",
-                  (sha, len(new.encode()), search_text.replace("\x00", ""), title, notes, iid))
-        return RedirectResponse(f"/item/{iid}?replaced={len(red.map)}", 303)
-
-
-def _api_publish(request: Request, iid: int, d: dict) -> dict:
-    with db() as c:
-        u = require_user(request, c)
-    checked = screen(u, iid)
-    with db() as c:
-        anon = do_publish(c, u, iid, d["anonymous"] if isinstance(d.get("anonymous"), bool) else None, checked)
-    return {"id": iid, "url": f"/item/{iid}", "anonymous": anon}
+        c.execute("update items set sha=?, bytes=?, n_images=? where id=?",
+                  (sha, len(new.encode()), len(ct.attachments(msgs)), iid))
+    return RedirectResponse(f"/item/{iid}", 303)
 
 
 @app.post("/api/item/{iid}/publish")
@@ -1174,16 +1083,19 @@ async def api_publish(request: Request, iid: int):
         d = {}
     if not isinstance(d, dict) or d.get("confirm") != "public":
         raise HTTPException(400, 'send {"confirm": "public"} to make this draft public')
-    return await run_in_threadpool(_api_publish, request, iid, d)  # the model's look can take a while
+    with db() as c:
+        u = require_user(request, c)
+        anon = do_publish(c, u, iid, d["anonymous"] if isinstance(d.get("anonymous"), bool) else None)
+    return {"id": iid, "url": f"/item/{iid}", "anonymous": anon}
 
 
 @app.get("/api/me")
 def api_me(request: Request):
     with db() as c:
         u = require_user(request, c, check_csrf=False)
-        drafts = c.execute("""select id, title, created, anonymous, held is not null as held from items
+        drafts = c.execute("""select id, title, created, anonymous from items
             where user_id=? and published is null order by created desc""", (u["id"],)).fetchall()
-        return {"name": u["name"], "drafts": [dict(d, anonymous=bool(d["anonymous"]), held=bool(d["held"])) for d in drafts],
+        return {"name": u["name"], "drafts": [dict(d, anonymous=bool(d["anonymous"])) for d in drafts],
                 "daily_limit": None if u["is_admin"] else daily_cap(u), **contributions(c, u["id"])}
 
 
@@ -1200,9 +1112,8 @@ def publishing_room(c, u) -> list[float]:
     return mine
 
 
-def do_publish(c, u, iid: int, anonymous: bool | None = None, checked: str | None = None) -> bool:
-    """Make a draft public. Returns whether it went up anonymously. checked is the hash
-    screen() read; with the check on, a draft goes out only as it was read.
+def do_publish(c, u, iid: int, anonymous: bool | None = None) -> bool:
+    """Make a draft public. Returns whether it went up anonymously.
 
     Published anonymously, the row loses its user_id, so the database no longer says
     whose trace it is. Its owner can't delete it after that, because the site can't
@@ -1211,10 +1122,6 @@ def do_publish(c, u, iid: int, anonymous: bool | None = None, checked: str | Non
     it = c.execute("select * from items where id=? and user_id=?", (iid, u["id"])).fetchone()
     if not it or it["published"]:
         raise HTTPException(404, "no draft with that number")
-    if it["held"]:
-        raise HTTPException(422, held_text(json.loads(it["held"])))
-    if check.on() and checked != it["sha"]:
-        raise HTTPException(409, "the draft changed while it was being checked; publish it again")
     anon = bool(it["anonymous"]) if anonymous is None else anonymous
     now = time.time()
     mine = publishing_room(c, u)

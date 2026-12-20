@@ -4,7 +4,7 @@
     <code>curl -fsSL {{ site_url }}/install.sh | sh</code><br>
     <span class="dim">Windows PowerShell:</span> <code>irm {{ site_url }}/install.ps1 | iex</code></li>
   <li class="{{ 'done' if steps and steps.login else '' }}">Log in: <code>commontraces login</code>.</li>
-  <li class="{{ 'done' if steps and steps.upload else '' }}">Upload: run <code>commontraces</code> and pick sessions with the arrow keys. Each one is cleaned and checked for company and personal information on your machine, then saved here as a private draft.</li>
+  <li class="{{ 'done' if steps and steps.upload else '' }}">Upload: run <code>commontraces</code> and pick sessions with the arrow keys. Each one is cleaned on your machine and checked there for company and personal information, then saved here as a private draft.</li>
   <li class="{{ 'done' if steps and steps.publish else '' }}">Read the draft and publish it. Once it's published it's public domain, and it can't be taken back.</li>
 </ol>
 <p>Or ask your agent. Paste this into Claude Code, Codex or any other one: <button class="link" type="button" onclick="navigator.clipboard.writeText(document.getElementById('prompt').textContent).then(() => { this.textContent = 'copied' })">copy</button></p>

@@ -129,7 +129,7 @@ let fileText = "";
 const status = (s) => ($("status").textContent = s);
 $("file").addEventListener("change", async (e) => {
   const f = e.target.files[0]; if (!f) return;
-  if (f.size > 10 * 1024 * 1024) { $("status").textContent = "That file is over 10 MB."; return; }
+  if (f.size > 25 * 1024 * 1024) { $("status").textContent = "That file is over 25 MB."; return; }
   fileText = await f.text(); $("status").textContent = `${f.name}, ${Math.round(f.size / 1024)} KB`;
 });
 
