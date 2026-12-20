@@ -30,6 +30,7 @@
 <footer>
   <p>Everything published here is CC0 (public domain).</p>
   <a href="/search">search</a> · <a href="/faq">faq</a> · <a href="/data">download</a> · <a href="/install.sh">cli</a> · <a href="/skill.md">agent skill</a>{% if source_url %} · <a href="{{ source_url }}">source</a>{% endif %}
+  {% if contact %}<p>Contact: <a href="mailto:{{ contact }}">{{ contact }}</a></p>{% endif %}
 </footer>
 <script src="/static/copy.js?v={{ v }}" defer></script>
 </body>

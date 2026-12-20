@@ -1,18 +1,13 @@
-<p align="center">
-  <a href="https://commontraces.org">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="server/static/logo-dark.svg">
-      <img src="server/static/logo.svg" width="64" height="64" alt="commontraces">
-    </picture>
-  </a>
-</p>
+<h1>
+  <a href="https://commontraces.org"><picture><source media="(prefers-color-scheme: dark)" srcset="server/static/logo-dark.svg"><img src="server/static/logo.svg" width="24" height="24" alt=""></picture></a>
+  commontraces
+</h1>
 
-<h1 align="center">commontraces</h1>
+<br>
 
-<p align="center">
-  Use the logs sitting on your computer to help open-source LLM development.<br>
-  <a href="https://commontraces.org">commontraces.org</a>
-</p>
+**Use the logs sitting on your computer to help open-source LLM development.**
+
+The site is [commontraces.org](https://commontraces.org).
 
 commontraces is a crowdsourced collection of real coding agent traces. The uploaded traces are CC0 (public domain), free for any person or organization to [download and use](https://commontraces.org/data).
 

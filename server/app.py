@@ -36,6 +36,7 @@ DATA = Path(os.environ.get("CP_DATA_DIR", ROOT / "data"))
 SECRET = os.environ.get("CP_SECRET") or secrets.token_hex(32)
 SITE_NAME = os.environ.get("CP_NAME", "commontraces")
 SOURCE_URL = os.environ.get("CP_SOURCE_URL", "https://github.com/")
+CONTACT = os.environ.get("CP_CONTACT", "").strip()  # an email address for the footer; none shown when unset
 # Public address of the bucket (e.g. an R2 custom domain). When set, trace pages,
 # downloads and the index of everything are read straight from the bucket, not the server.
 PUBLIC_URL = os.environ.get("CP_PUBLIC_URL", "").rstrip("/")
@@ -224,7 +225,7 @@ STATIC_V = _static_version()
 def render(request: Request, name: str, c, **ctx):
     u = current_user(request, c)
     ctx.setdefault("steps", None)
-    ctx.update(request=request, me=u, site=SITE_NAME, ago=ago, until=until, draft_ttl=DRAFT_TTL, source_url=SOURCE_URL if SOURCE_OK else "",
+    ctx.update(request=request, me=u, site=SITE_NAME, ago=ago, until=until, draft_ttl=DRAFT_TTL, source_url=SOURCE_URL if SOURCE_OK else "", contact=CONTACT,
                site_url=site_url(request), v=STATIC_V, csrf=csrf_for(request.cookies.get("s", "")) if u else "",
                turnstile=TURNSTILE_SITEKEY, agent_prompt=agent_prompt(request),
                uv_install="uv tool install " + ("commontraces" if PYPI_OK else f"{site_url(request)}/dl/{WHEEL_NAME}"),

@@ -654,7 +654,16 @@ def test_for_search_engines():
     readme = (A.ROOT.parent / "README.md").read_text()
     for name in ("logo.svg", "logo-dark.svg"):
         assert f'"server/static/{name}"' in readme and "<circle" in anon.get(f"/static/{name}").text
-    assert '<a href="https://commontraces.org">commontraces.org</a>' in readme
+    assert "[commontraces.org](https://commontraces.org)" in readme
+    # the site has one look, light, whatever the visitor's system is set to
+    assert "prefers-color-scheme" not in anon.get("/static/style.css").text
+    # a contact address shows in the footer once one is set
+    assert "mailto:" not in front
+    was_contact, A.CONTACT = A.CONTACT, "team@example.org"
+    try:
+        assert 'Contact: <a href="mailto:team@example.org">team@example.org</a>' in anon.get("/faq").text
+    finally:
+        A.CONTACT = was_contact
     assert 'content="noindex"' in a.get("/user/sara").text and 'content="noindex"' in anon.get("/search?q=tabs").text
 
 
