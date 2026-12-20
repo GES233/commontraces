@@ -35,6 +35,12 @@ def test_flow():
     assert a.post(f"/item/{iid}/publish", data={"csrf": ca}, follow_redirects=False).status_code == 400
     assert a.post(f"/item/{iid}/publish", data={"csrf": ca, "ack": "yes"}, follow_redirects=False).status_code == 303
     assert "fix a bug" in b.get("/").text and "fix a bug" in b.get("/browse").text
+    # the home page is the home page for everyone: someone logged in who has published still gets
+    # the introduction and the steps there, and the list by itself is at /browse
+    home = a.get("/").text
+    assert "<h1>Contribute your agent logs to accelerate open-source LLM development.</h1>" in home
+    assert "Contribute your own traces" in home and "fix a bug" in home
+    assert "<h1>Contribute your agent logs" not in a.get("/browse").text and "<h1>Contribute your agent logs" not in a.get("/?p=2").text
     # the page used to be called "new", and the tab for the data says "download"
     assert b.get("/new", follow_redirects=False).headers["location"] == "/browse"
     assert b.get("/download", follow_redirects=False).headers["location"] == "/download-data"

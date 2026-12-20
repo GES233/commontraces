@@ -367,11 +367,12 @@ def front(request: Request, p: int = 1):
         now = time.time()
         # Recent traces rise, and feedback keeps them up a little longer.
         rows = sorted(rows, key=lambda r: -(r["n_comments"] + 1) / ((now - r["published"]) / 3600 + 2) ** 1.5)
-        # Until you've published something, the front page shows how to.
+        # The home page is the same for everyone, logged in or not: what this is and how to
+        # contribute, then the traces. The steps you've done are ticked.
         me = current_user(request, c)
         steps = start_steps(c, me) if me else None
         return render(request, "list.html", c, items=rows[(p - 1) * 30:p * 30], page=p, more=len(rows) > p * 30,
-                      start=(p - 1) * 30, contribute=p == 1 and not (steps and steps["publish"]), steps=steps)
+                      start=(p - 1) * 30, contribute=p == 1, steps=steps)
 
 
 @app.get("/new")
