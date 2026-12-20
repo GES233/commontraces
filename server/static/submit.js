@@ -87,8 +87,9 @@ class Redactor {
     for (const [raw, label] of vals) {
       const v = raw.trim();
       if (v.length < 3 || v.includes('"') || v.includes("\\") || /\[[A-Z_]+_\d+\]/.test(v)) continue;
-      // whole words only, so "Ann" doesn't turn "Annotate" into "[PERSON_1]otate"
-      const rx = new RegExp("(?<![A-Za-z0-9_])" + v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?![A-Za-z0-9_])", "g");
+      // whole words only, so "Ann" doesn't turn "Annotate" into "[PERSON_1]otate". The text is JSON,
+      // where a new line is written \n: a word right after one starts a line, though an n comes before it.
+      const rx = new RegExp("(?:(?<![A-Za-z0-9_])|(?<=\\\\[nrt]))" + v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?![A-Za-z0-9_])", "g");
       const n = (text.match(rx) || []).length;
       if (!n) continue;
       const ph = this.ph(v, label, "pii", n);
