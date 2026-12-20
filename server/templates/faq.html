@@ -38,7 +38,7 @@
 <p>That's on you. Some model providers limit what their outputs can be used for, so read their terms. And don't share work sessions your employer hasn't okayed. Each trace records which agent and model made it, so people can filter by source.</p>
 
 <h2>Which agents work?</h2>
-<p>Claude Code, Codex, Gemini CLI, Qwen Code, GitHub Copilot CLI, Cline, Roo Code, Kilo, Continue and Pi: upload the session file as it is. Cursor, OpenCode and Goose keep every session in one database, so use the cli for those; it pulls out one session at a time. Run <code>commontraces list</code> to find the ones on your machine. Everything is stored in <a href="https://huggingface.co/docs/hub/en/session-traces-format">Hugging Face's trace format</a>, so downloads open in their trace viewer.</p>
+<p>Claude Code, Codex, Qwen Code, GitHub Copilot CLI, Cline, Roo Code, Kilo, Continue and Pi: upload the session file as it is. Antigravity, Cursor, OpenCode and Goose keep sessions in a database, so use the cli for those; it pulls out one session at a time. Older Gemini CLI sessions work too. Run <code>commontraces list</code> to find the ones on your machine. Everything is stored in <a href="https://huggingface.co/docs/hub/en/session-traces-format">Hugging Face's trace format</a>, so downloads open in their trace viewer.</p>
 <p>We drop the instructions agents quietly add to your messages, like CLAUDE.md and AGENTS.md, and metadata like your working directory and git branch.</p>
 
 <h2>How do I keep work or personal sessions out?</h2>
@@ -53,7 +53,13 @@
 <p>Yes. Paste <a href="/prompt.txt">this prompt</a> into any agent. It reads <a href="/skill.md">the instructions</a>, picks sessions that look safe, shows you its list and waits for your OK. What it uploads are private drafts for you to read; it publishes nothing unless you tell it to. Or run <code>commontraces setup</code>, which gives Claude Code and Codex the same instructions as a skill, plus an MCP server, so you can just ask them to share a session. Other agents can use <code>commontraces mcp</code> or the cli's <code>--json</code> output.</p>
 
 <h2>Does anything get uploaded or published by itself?</h2>
-<p>No. Nothing leaves your machine until you upload it, and nothing is public until you've read the draft and pressed publish. We thought about uploading automatically and publishing after a few days unless you object, and decided against it: we don't have your email, so we couldn't warn you, and a trace can't be recalled once it's public.</p>
+<p>No. Nothing leaves your machine until you upload it, and nothing is public until you've read the draft and pressed publish. We thought about uploading automatically and publishing after a few days unless you object, and decided against it: we don't have your email, so we couldn't warn you, and a trace can't be recalled once it's public. We'd rather have fewer traces that someone has read than more that nobody has. That's what keeps the data safe to publish and good enough to train on.</p>
+
+<h2>Will it remind me to share?</h2>
+<p>Only if you ask it to. <code>commontraces remind on</code> adds a note to Claude Code, Codex and Antigravity. When you start a session and some finished ones look safe to share, you see one line saying how many. It shows at most once a day, and less often each time you ignore it. It uploads nothing, and <code>commontraces remind off</code> takes it out again.</p>
+
+<h2>Are screenshots uploaded?</h2>
+<p>Yes, when a session has them: PNG, JPEG, GIF and WebP, up to 20 in a trace. PDFs and other attached files are left out for now. Nothing reads a picture for you, so a session with pictures is never rated low, and you should look at each one before you publish. The cli saves them as files beside the cleaned session, and a picture whose file you delete isn't uploaded. On the draft's page each picture has a button to take it out. <code>--no-images</code> leaves them all out.</p>
 
 <h2>How does logging in work on a server?</h2>
 <p><code>commontraces login</code> shows a link and a short code. Open the link on any device, check the code matches, and approve it. You don't need a browser on the machine with your traces, so it works over ssh. Each machine gets its own token, which you can remove from <a href="/account">your page</a>.</p>

@@ -604,7 +604,7 @@ def test_pictures_come_with_a_trace_and_its_owner_can_leave_them_out():
     assert m[0]["content"] == "why is the button off-centre?\n[image 1]\n[file left out: not a PNG, JPEG, GIF or WebP]"
     assert [x["type"] for x in m[0]["attachments"]] == ["image/png"] and m[2]["content"] == "[image 2]"
     page = a.get(f"/item/{iid}").text
-    assert "It has 2 pictures" in page and f'data-drop="/item/{iid}/pictures"' in page
+    assert "Leave all 2 pictures out" in page and f'data-drop="/item/{iid}/pictures"' in page
     assert "it has 2 pictures" in page                      # and the privacy check counts them: never low unseen
     # only its owner, and only while it's a draft
     assert b.post(f"/item/{iid}/pictures", data={"csrf": cb, "n": "1"}).status_code == 404
@@ -613,7 +613,7 @@ def test_pictures_come_with_a_trace_and_its_owner_can_leave_them_out():
     m = msgs()
     assert m[0]["content"].startswith("why is the button off-centre?\n[image left out: taken out before publishing]")
     assert "attachments" not in m[0] and m[2]["content"] == "[image 1]" and len(m[2]["attachments"]) == 1   # numbered again
-    assert "It has 1 picture." in a.get(f"/item/{iid}").text
+    assert "Leave the picture out" in a.get(f"/item/{iid}").text
     assert a.post(f"/item/{iid}/publish", data={"csrf": ca, "ack": "yes"}, follow_redirects=False).status_code == 303
     line = [json.loads(x) for x in b.get("/data/index.jsonl").text.splitlines() if json.loads(x)["id"] == iid][0]
     assert line["pictures"] == 1

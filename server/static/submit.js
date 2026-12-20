@@ -125,7 +125,23 @@ async function modelValues(text, status) {
   return vals;
 }
 
-let fileText = "";
+// A picture's bytes are held aside while the text is cleaned. The rules and the model read
+// text: megabytes of base64 would slow them to a crawl, and a chance match would break the picture.
+const isBlob = (k, v, o) => v.startsWith("data:image/") || (k === "data" && /^image\//.test(
+  String((String(o.type || "").includes("/") ? o.type : o.media_type || o.mimeType || o.mime_type || o.mime) || "")));
+function holdPictures(text) {
+  let held = [];
+  const walk = (o) => Array.isArray(o) ? o.map(walk)
+    : o && typeof o === "object" ? Object.fromEntries(Object.entries(o).map(([k, v]) =>
+        [k, typeof v === "string" && v.length > 100 && isBlob(k, v, o) ? `<picture ${held.push(v)}, kept as it is>` : walk(v)])) : o;
+  const lines = text.split("\n").filter((l) => l.trim());
+  try { return [lines.map((l) => JSON.stringify(walk(JSON.parse(l)))).join("\n") + "\n", held]; } catch { held = []; }
+  try { return [JSON.stringify(walk(JSON.parse(text))), held]; } catch {}
+  return [text, []];
+}
+const putPictures = (text, held) => text.replace(/<picture (\d+), kept as it is>/g, (m, n) => held[n - 1] ?? m);
+
+let fileText = "", pictures = [];
 const status = (s) => ($("status").textContent = s);
 $("file").addEventListener("change", async (e) => {
   const f = e.target.files[0]; if (!f) return;
@@ -140,13 +156,16 @@ $("redact").addEventListener("click", async () => {
   try {
     rules = rules || await (await fetch("/rules.json")).json();
     const r = new Redactor();
-    let out = r.applyStructured(text);
+    const [body, held] = holdPictures(text);
+    pictures = held;
+    let out = r.applyStructured(body);
     if ($("use-model")?.checked) {
       try { out = r.applyValues(out, await modelValues(out, status)); }
       catch (err) { status(`The privacy model didn't load here (${err.message}). The pattern rules still ran.`); }
     }
     const parts = Object.entries(r.found).map(([k, n]) => `${k.toLowerCase()} ${n}`);
-    $("summary").textContent = parts.length ? `Replaced: ${parts.join(", ")}.` : "No matches. Read it anyway: names and private details can still be in there.";
+    $("summary").textContent = (parts.length ? `Replaced: ${parts.join(", ")}.` : "No matches. Read it anyway: names and private details can still be in there.")
+      + (held.length ? ` It has ${held.length} picture${held.length === 1 ? "" : "s"}, and nothing reads a picture for you: look at ${held.length === 1 ? "it" : "each one"} on the draft's page before you publish.` : "");
     const lines = r.replaced();
     $("replaced").hidden = !lines.length; $("replaced").open = false; $("replaced-list").textContent = lines.join("\n");
     $("out").value = out; $("review").hidden = false;
@@ -162,7 +181,8 @@ $("save").addEventListener("click", async () => {
   try {
     const headers = { "Content-Type": "application/json", "X-CSRF": root.dataset.csrf };
     const meta = { title: $("title").value, notes: $("notes").value, outcome: $("outcome").value, kind: $("kind").value };
-    const file = new Blob([$("out").value], { type: "application/x-ndjson" });
+    const content = putPictures($("out").value, pictures);
+    const file = new Blob([content], { type: "application/x-ndjson" });
     // With a bucket, the file goes straight to it and only the metadata comes here.
     const up = await fetch("/api/upload", { method: "POST", headers, body: JSON.stringify({ bytes: file.size }) });
     if (up.ok) {
@@ -172,7 +192,7 @@ $("save").addEventListener("click", async () => {
       if (!put.ok) throw new Error("the upload to storage failed (" + put.status + "), try again");
       meta.key = u.key;
     } else if (up.status === 404) {
-      meta.content = $("out").value;
+      meta.content = content;
     } else {
       throw new Error((await up.json()).error || up.statusText);
     }

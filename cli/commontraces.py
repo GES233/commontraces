@@ -2641,8 +2641,8 @@ def privacy_check(text: str, folder: str | None = None, cache: dict | None = Non
         add("company", 2, f"you typed an email address at {some(domains)}")
     pics = count_pictures(text) if pictures is None else pictures  # the list reads sessions without their pictures
     if pics:  # a screenshot can show anything, and no rule reads one: never low until someone has looked
-        add("pictures", 2, f"it has {pics} picture{'' if pics == 1 else 's'}, which the rules can't read: look at "
-                           f"{'it' if pics == 1 else 'each one'}, or leave {'it' if pics == 1 else 'them'} out with --no-images")
+        add("pictures", 2, f"it has {pics} picture{'' if pics == 1 else 's'}, and nothing reads a picture for you: "
+                           f"look at {'it' if pics == 1 else 'each one'} before you share it")
     level = "high" if score >= 5 else "medium" if score >= 2 else "low"
     return {"level": level, "score": score, "reasons": reasons}
 
@@ -3586,7 +3586,8 @@ def upload_one(site: str, tok: str, target: str, *, title: str | None = None, no
         res["review"] = r["review"]
     if r["images"]:
         out(f"Its {r['images']} picture{'' if r['images'] == 1 else 's'}: {r['image_dir']}"
-            + (f" ({r['left_out']} more left out)" if r["left_out"] else ""))
+            + (f" ({r['left_out']} more left out)" if r["left_out"] else "")
+            + ". Look at each one. Delete a file to leave that picture out, or pass --no-images.")
     if r["secret_lines"]:
         return stop(f"lines {r['secret_lines']} of {r['path']} still look like secrets; edit the file and upload it again")
     if r["text_bytes"] > MAX_TEXT or r["bytes"] > MAX_UPLOAD:

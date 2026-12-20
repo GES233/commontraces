@@ -1,17 +1,28 @@
 # commontraces
 
-A public commons for coding-agent traces.
+commontraces is a crowdsourced collection of real sessions with coding agents like Claude Code and Codex: the logs already sitting on your computer. Once you publish a trace it's CC0 (public domain) for good, free for any person or organization to use.
 
-Share the full log of a Claude Code, Codex or Gemini CLI session, say where it went right or wrong, and it goes into a public-domain dataset that anyone can train on. Traces are scrubbed on your own machine before anything is sent, and they're never shown with your name.
+Anthropic and OpenAI see an enormous number of real sessions through their own products, and can mine them for training data. The open-source community and the labs that are behind have almost none. We want to give them that data and level the playing field.
+
+The site is [commontraces.org](https://commontraces.org).
 
 ```sh
 curl -fsSL https://commontraces.org/install.sh | sh      # macOS, Linux
 irm https://commontraces.org/install.ps1 | iex           # Windows PowerShell
-commontraces login     # approve a code in any browser; works over ssh
+commontraces login     # approve a code in any browser
 commontraces           # pick sessions with the keyboard and upload them as private drafts
 ```
 
 The installer uses [uv](https://docs.astral.sh/uv/) if you have it, and plain Python 3.9+ otherwise. With uv you can also run it without installing: `uvx --from https://commontraces.org/dl/commontraces-0.3.0-py3-none-any.whl commontraces`. You can also skip the cli and upload a file in the browser.
+
+## What happens to a session
+
+1. **It's cleaned on your machine.** Rules replace keys, tokens, emails and the like. Then a privacy model, also on your machine, replaces the names and addresses it's sure of. No session is sent to us or to any other service to be cleaned or checked.
+2. **You review it, or your agent does.** The cli writes the cleaned file, and beside it a short file that says what was replaced and what the model wasn't sure about.
+3. **It's uploaded as a private draft.** Only you can see it. Drafts are deleted after 24 hours.
+4. **You publish it.** From then on it's public domain and can't be taken back. It's never shown with your name, and you can publish it with no record that it was yours.
+
+Nothing is ever uploaded or published by itself.
 
 ## Let your agent do it
 
@@ -21,7 +32,7 @@ Paste this into Claude Code, Codex or any other agent:
 Help me share my coding-agent sessions on https://commontraces.org. Read https://commontraces.org/skill.md first. Pick sessions that are safe to share, with nothing personal, confidential or otherwise sensitive in them, and wait for my OK on your list before you upload anything.
 ```
 
-It saves private drafts for you to read and publishes nothing. Change `7d` to go further back, or drop `--privacy low` to take every session.
+The agent shows you which sessions it would share and waits. Then it cleans each one, reads the cleaned file, takes out what the cleaning missed, and saves private drafts. It publishes nothing unless you tell it to.
 
 `commontraces setup` gives Claude Code and Codex the same steps as a skill, plus an MCP server, so you can just ask them to share a session.
 
@@ -33,15 +44,43 @@ It saves private drafts for you to read and publishes nothing. Change `7d` to go
 | `commontraces list` | sessions on this machine, newest first, with folder and privacy check |
 | `commontraces check 3` | why session 3 looks private, or doesn't, and each value that gets replaced |
 | `commontraces prep 3` | write session 3's cleaned file without uploading, to read or edit |
+| `commontraces redact file "Acme Corp"` | replace a string everywhere in a cleaned file |
 | `commontraces upload 3` | clean, check and upload session 3 as a private draft |
 | `commontraces upload --since 7d` | upload several at once, by date, folder, agent or rating |
 | `commontraces publish 12` | make draft 12 public |
+| `commontraces log` | what this machine has uploaded |
+| `commontraces model install` | add the privacy model (see Cleaning) |
 | `commontraces include ~/oss` | only share sessions from these folders |
 | `commontraces exclude ~/work` | never share sessions from these folders |
+| `commontraces remind on` | one line when you start an agent if finished sessions look safe to share |
 | `commontraces setup` | add the skill and MCP server to Claude Code and Codex |
 | `commontraces mcp` | the MCP server, for any other agent (stdio) |
 
-Every command that agents use takes `--json` and then never prompts. `upload` stops without uploading when a secret is left or the trace is over 10 MB. It also stops when the session's folder is excluded or the privacy check says high, unless you pass `--force`.
+Every command that agents use takes `--json` and then never prompts. `upload` stops without uploading when a secret is left or the trace is too big: 10 MB of text, or 25 MB with its pictures. It also stops when the session's folder is excluded or the privacy check says high, unless you pass `--force`.
+
+## Cleaning
+
+Cleaning has two passes, and both run on your computer.
+
+**Rules.** Patterns replace API keys, tokens, private keys, cookies, passwords in URLs, emails, phone numbers, card numbers, public IPs and your username in file paths. Each value gets a placeholder like `[EMAIL_1]`, the same one every time it appears, so the trace still reads right.
+
+**The privacy model.** [openai/privacy-filter](https://huggingface.co/openai/privacy-filter) reads the session after the rules and replaces the names and addresses it's sure of. It isn't installed by default because it's big: `commontraces model install` downloads about 4 GB, and the cli offers this once before your first upload. It's also slow without a graphics card. A 1 MB session took about 25 minutes on our test machine's CPU. Without the model you get the rules alone, and the cli says so. `commontraces model use <hugging face repo or folder>` swaps in another model.
+
+**What it writes.** `commontraces prep 3` leaves these side by side:
+
+- `name.cleaned.jsonl`, the cleaned session. This is what gets uploaded.
+- `name.review.json`: what was replaced, why the privacy check rated the session as it did, and the text the model tagged but wasn't sure enough to replace, each with its line in the cleaned file.
+- `name.images/`, the session's pictures as files, if it has any.
+
+To take something else out, run `commontraces redact name.cleaned.jsonl "Acme Corp" --as COMPANY`, or edit the file. Then `commontraces upload name.cleaned.jsonl` sends it as it stands.
+
+Neither pass knows a company name, a customer or an internal project when it sees one. That's what the review is for.
+
+## Pictures
+
+Screenshots and other pictures in a session are kept with its trace: PNG, JPEG, GIF and WebP, up to 20 in a trace and 5 MB each. PDFs and other attached files are left out for now, with a note where each one stood.
+
+Nothing reads a picture for you. So a session with pictures is never rated low, and the cleaned file's pictures are plain files you can open. Delete one and it's left out of the upload, or pass `--no-images` to leave them all out. On the draft's page each picture has its own button to take it out.
 
 ## Several at once
 
@@ -64,33 +103,27 @@ A batch shows what matched and asks once, then titles each draft with the sessio
 
 In the TUI, `f` narrows the list to the folder of the session you're on, and `*` picks everything shown.
 
+## Reminders
+
+`commontraces remind on` adds a note to Claude Code, Codex and Antigravity. When you start a session and some finished ones look safe to share, you see one line saying how many. It shows at most once a day, and less often each time you ignore it. It only tells you: nothing is uploaded. It's off until you turn it on, and `commontraces remind off` takes it out again.
+
 ## Anonymous traces
 
-A trace is never shown with your name unless you turn that on. Your account still records which traces are yours, so that you can find them and delete them.
+A trace is never shown with your name. Your account still records which traces are yours, so that you can find them and delete them.
 
 To leave no record, publish anonymously: tick the box on the draft's page, or use `commontraces upload 3 --anonymous` or `commontraces publish 12 --anonymous`. The draft still belongs to your account, because only you may read it. When it goes public, the site removes your account from it. After that it isn't in your list or your counts, and you can't delete it. Only an admin can.
 
 ## The privacy check
 
-Redaction replaces keys and emails. It can't tell that a whole session is about your employer's code. So before anything is uploaded, each session is rated low, medium or high, with reasons. A high one isn't uploaded unless you insist.
+Cleaning replaces keys and names. It can't tell that a whole session is about your employer's code. So before anything is uploaded, each session is rated low, medium or high, with reasons. A high one isn't uploaded unless you insist.
 
 The strongest signal is whether the session ran in a git repo that visitors can't see: a repo on a company's own git server, or a private one on GitHub or GitLab. A session started somewhere else, like your home folder, gets the same check for each repo it read or changed files in. To check, the cli requests the repo's page once without logging in, and remembers the answer for a week. Set `COMMONTRACES_OFFLINE=1` to skip that request.
 
 It also reads what you typed for things like "confidential", customer or production data, a work email address, and personal matters like money, health or family. And it looks through the whole session for internal hostnames, links into a company's Jira, Slack or Notion, and cloud account ids.
 
-Each signal adds points. A repo visitors can't see is 5. Text marked confidential, internal hostnames, and money, health or ID details are 3 each. The rest are 2 each: links to work tools, cloud account ids, talk of customers, your employer or family, a work email address, and a folder named something like `work` or `client`. A total of 5 or more is high, 2 to 4 is medium, and less is low. So a private repo is high by itself, and so are two smaller signals together.
+Each signal adds points. A repo visitors can't see is 5. Text marked confidential, internal hostnames, and money, health or ID details are 3 each. The rest are 2 each: links to work tools, cloud account ids, talk of customers, your employer or family, a work email address, a folder named something like `work` or `client`, and pictures. A total of 5 or more is high, 2 to 4 is medium, and less is low. So a private repo is high by itself, and so are two smaller signals together.
 
 Even a low-rated session can hold private details. Read the draft before you publish it.
-
-## How it works
-
-1. **Find.** `commontraces list` reads the folders where agents keep their sessions.
-2. **Convert.** Each session becomes [Hugging Face's trace format](https://huggingface.co/docs/hub/en/session-traces-format). Instructions the agent adds to your messages (CLAUDE.md, AGENTS.md, system prompts) and metadata like your working directory are dropped.
-3. **Scrub.** Pattern rules replace keys, tokens, cookies, passwords in URLs, emails, phone numbers, public IPs and your username in paths with placeholders like `[EMAIL_1]`. With `--model`, [openai/privacy-filter](https://huggingface.co/openai/privacy-filter) also looks for names and addresses. `commontraces check 3` lists each value and the placeholder that replaces it, and so does pressing enter on a session in the TUI.
-4. **Review.** You read the result. Uploading only saves a private draft, and you publish it from the site, under your account or anonymously.
-5. **Share.** Published traces are CC0. Anyone can download everything from `/dump.jsonl`.
-
-The server re-checks every upload for secrets and refuses any that still match, but it never sees your original file.
 
 ## Supported agents
 
@@ -98,7 +131,8 @@ The server re-checks every upload for secrets and refuses any that still match, 
 |---|---|
 | Claude Code | `~/.claude/projects` |
 | Codex | `~/.codex/sessions` |
-| Gemini CLI | `~/.gemini/tmp/*/chats` |
+| Antigravity | `~/.gemini/antigravity-cli/conversations` |
+| Gemini CLI (older sessions) | `~/.gemini/tmp/*/chats` |
 | Qwen Code | `~/.qwen/projects/*/chats` |
 | GitHub Copilot CLI | `~/.copilot/session-state` |
 | Cline, Roo Code, Kilo | your editor's `globalStorage/*/tasks` |
@@ -109,21 +143,27 @@ The server re-checks every upload for secrets and refuses any that still match, 
 | OpenCode | `~/.local/share/opencode/opencode.db` |
 | Goose | `~/.local/share/goose/sessions/sessions.db` |
 
-OpenAI-style message lists and Hugging Face trace files work too. Cursor, OpenCode and Goose keep many sessions in one SQLite database, so use the cli for them: `commontraces list` shows each session, and `prep` reads the database without changing it.
+OpenAI-style message lists and Hugging Face trace files work too. Antigravity, Cursor, OpenCode and Goose keep sessions in SQLite databases, so use the cli for them: `commontraces list` shows each session, and `prep` reads the database without changing it.
 
-## How good is the scrubbing?
+Each session becomes [Hugging Face's trace format](https://huggingface.co/docs/hub/en/session-traces-format). Instructions the agent adds to your messages (CLAUDE.md, AGENTS.md, system prompts) and metadata like your working directory are dropped.
+
+## How good is the cleaning?
 
 We planted fake secrets and personal details into 40 real Claude Code and Codex sessions and checked what each method removed:
 
 | Method | Keys and tokens | Emails, phones | Names | Addresses | Speed |
 |---|---|---|---|---|---|
-| Rules (default) | 100% | 100% | 0% | 0% | ~0.3 s/MB |
-| Rules + privacy-filter (`--model`) | 100% | 100% | 90-95% | 5-15% | ~400 s/MB on CPU |
+| Rules | 100% | 100% | 0% | 0% | ~0.3 s/MB |
+| Rules + the privacy model | 100% | 100% | 90-95% | 5-15% | ~25 min/MB on our CPU |
 | gitleaks | 75% | 0% | 0% | 0% | ~7 s/MB |
 
-Rules are precise but don't know what a name is; the model finds names but also flags a lot of harmless text. Neither is perfect, which is why you review every trace before it goes public. The script is in [`eval/`](eval/).
+Rules are precise but don't know what a name is. The model finds names but also flags a lot of harmless text, and it has no label for a company or a project. Neither is perfect, which is why every trace is reviewed before it goes public. The script is in [`eval/`](eval/).
 
 To see what the model flags in your own sessions, run `uv run eval/flag_review.py`. It writes one private page per session: the session as the rules left it, every piece of text the model tagged with its label and score, and each place the cli would put a placeholder. You mark the false flags there and download the list.
+
+## Getting the data
+
+Everything published is CC0, and you don't need an account to download it. [commontraces.org/data](https://commontraces.org/data) has an index with one line for each trace: its title, agent, model, steps, pictures, feedback and the address of its file. Each trace is its own JSONL file. There's no single archive, because one file of everything would grow with every trace.
 
 ## Run the site
 
@@ -138,19 +178,21 @@ That uses SQLite and a local folder. For production:
 - **Database:** set `DATABASE_URL` to Postgres (Supabase works). It holds accounts, metadata and the search index.
 - **Files:** set `CP_BUCKET` to an S3-compatible bucket for trace files. We use Cloudflare R2, which doesn't charge for downloads.
 - **Uploads straight to the bucket:** with `CP_BUCKET` set, the site and the cli get a short-lived signed URL and send the file to the bucket themselves. The server reads it back once to check it for secrets and convert it, then saves the compressed result. In the bucket's CORS settings, allow `PUT` with a `Content-Type` header from your site. Uploads that never become a draft are deleted from `incoming/` after a day.
-- **Downloads straight from the bucket:** give the bucket a public domain, set `CP_PUBLIC_URL` to it, and allow `GET` from your site in CORS too. Trace pages, downloads and `/dump.jsonl` then read from the bucket, so the server only sends small HTML pages. Drafts stay on random, unlisted keys, and their owner reads them through signed links that last ten minutes.
-- **Full export:** with `CP_PUBLIC_URL` set, the site writes `exports/all.jsonl.gz` once a day, and again a few minutes after a published trace is deleted or hidden. `/dump.jsonl` points to it. To run it from cron instead, set `CP_EXPORT_HOURS=0` and schedule `python export.py`.
+- **Downloads straight from the bucket:** give the bucket a public domain, set `CP_PUBLIC_URL` to it, and allow `GET` from your site in CORS too. Trace pages and downloads then read from the bucket, so the server only sends small HTML pages. Drafts stay on random, unlisted keys, and their owner reads them through signed links that last ten minutes.
+- **The index:** with `CP_PUBLIC_URL` set, the site writes `exports/index.jsonl.gz` once a day, and again a few minutes after a trace is published, deleted or hidden. To run it from cron instead, set `CP_EXPORT_HOURS=0` and schedule `python export.py`.
 - **Moderation:** the first account to sign up is the admin. Its account page lists flagged and hidden traces. An admin can hide a trace at once, put a hidden one back, and delete any trace or feedback.
 - **Bot check (optional):** set `CP_TURNSTILE_SITEKEY` and `CP_TURNSTILE_SECRET` to add Cloudflare Turnstile to sign-up.
+
+The server checks every upload for secrets again and refuses any that still match. It never sees your original file, and it sends what you upload to no model.
 
 See [`server/.env.example`](server/.env.example) for every setting, and [DEPLOY.md](DEPLOY.md) for a full Railway, Supabase and R2 setup.
 
 ## Layout
 
 ```
-cli/      commontraces: find, convert, scrub, check, upload; TUI and MCP server. One file, no dependencies.
+cli/      commontraces: find, convert, clean, check, upload; TUI and MCP server. One file, no dependencies.
 server/   the site: FastAPI, server-rendered pages, Postgres or SQLite, S3 or local files
-eval/     the redaction comparison above
+eval/     the cleaning comparison above, and the page for reviewing what the model flags
 ```
 
 ## Development
@@ -165,8 +207,6 @@ Server tests run against Postgres too if you set `DATABASE_URL`.
 ## Found a leak?
 
 If you see a secret or someone's personal details in a published trace, flag it on the site. Three flags hide a trace, and admins can hide it at once. If the secret is yours, rotate it: once it's public, assume someone has it.
-
-The first account created on a new site is its admin.
 
 ## License
 

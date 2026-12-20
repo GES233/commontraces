@@ -9,7 +9,7 @@
 </div>
 <div id="submit" data-csrf="{{ csrf }}">
 <p>Pick a session file or paste one in. We clean it on your computer first. Nothing is sent until you save a draft, and the draft stays private until you publish it.</p>
-<p class="dim">Claude Code keeps sessions in <code>~/.claude/projects</code>, Codex in <code>~/.codex/sessions</code>, Gemini CLI in <code>~/.gemini/tmp/*/chats</code>, Cline and Roo in VS Code's <code>globalStorage/*/tasks</code>. Cursor, OpenCode and Goose keep sessions in a database, so use the cli for those. The <a href="/#contribute">cli</a> finds sessions of any kind and checks them for company and personal information before it uploads.</p>
+<p class="dim">Claude Code keeps sessions in <code>~/.claude/projects</code>, Codex in <code>~/.codex/sessions</code>, Cline and Roo in VS Code's <code>globalStorage/*/tasks</code>. Antigravity, Cursor, OpenCode and Goose keep sessions in a database, so use the cli for those. The <a href="/#contribute">cli</a> finds sessions of any kind and checks them for company and personal information before it uploads.</p>
 
 <p><input type="file" id="file" accept=".jsonl,.json,.txt,.md,.log,.diff,.patch"></p>
 <p><textarea id="paste" rows="4" placeholder="or paste here"></textarea></p>
@@ -23,7 +23,7 @@
     <p class="dim">These are the original values. They stay in this tab and aren't sent.</p>
     <pre id="replaced-list"></pre>
   </details>
-  <p class="dim">This is exactly what we'll receive. Delete or change anything you don't want out there.</p>
+  <p class="dim">This is what we'll receive, with each picture put back where its note stands. Delete or change anything you don't want out there.</p>
   <textarea id="out" rows="18" spellcheck="false"></textarea>
   <h2>Details</h2>
   <p><input id="title" maxlength="120" placeholder="What was the agent asked to do?" size="60"></p>

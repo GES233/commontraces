@@ -9,7 +9,7 @@
   {% if privacy %}<p>Privacy check: <b class="{{ 'err' if privacy.level == 'high' else '' }}">{{ privacy.level }}</b>{% if from_cli %}. The cli gave it this rating on your machine, where it can see the folder and repo the session ran in. Run <code>commontraces check</code> there for the reasons.{% if privacy.reasons %} Here, look for:{% endif %}{% elif privacy.reasons %}. Look for:{% else %}. Nothing stood out, but read it anyway.{% endif %}</p>
   {% if privacy.reasons %}<ul>{% for r in privacy.reasons %}<li>{{ r.why }}</li>{% endfor %}</ul>{% endif %}{% endif %}
   {% if it.n_images %}<form method="post" action="/item/{{ it.id }}/pictures"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="n" value="all">
-    <p>It has {{ it.n_images }} picture{{ '' if it.n_images == 1 else 's' }}. Nothing has read {{ 'it' if it.n_images == 1 else 'them' }} for you, so look at {{ 'it' if it.n_images == 1 else 'each one' }} below. <button class="link">Leave {{ 'it' if it.n_images == 1 else 'them all' }} out</button></p></form>{% endif %}
+    <p><button class="link">Leave {{ 'the picture' if it.n_images == 1 else 'all ' ~ it.n_images ~ ' pictures' }} out</button></p></form>{% endif %}
   <form method="post" action="/item/{{ it.id }}/publish">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <p><label><input type="checkbox" name="ack" value="yes" required> I've read it, there's nothing private left in it, and it's mine to share. Publish it into the public domain (CC0).</label></p>
