@@ -34,7 +34,7 @@ The user can keep folders out with `commontraces exclude <folder>`. Sessions fro
 
 This converts the session to the shared trace format and cleans it in two passes, both on this machine. Rules replace keys, tokens, emails, phone numbers, public IPs and the user's username with placeholders like `[EMAIL_1]`. Then the privacy model, if it's installed, replaces the names and addresses it's sure of. Nothing is sent anywhere, to the site or to any other service.
 
-The model is slow without a graphics card: a 1 MB session can take 25 minutes. For a long one, run `prep` in the background and wait for it.
+The model is slow without a graphics card: a 1 MB session takes about 8 minutes on a 4-core machine, and longer on a smaller one. For a long one, run `prep` in the background and wait for it.
 
 It prints the paths of what it wrote:
 

@@ -69,7 +69,7 @@ Cleaning has two passes, and both run on your computer.
 
 **Rules.** Patterns replace API keys, tokens, private keys, cookies, passwords in URLs, emails, phone numbers, card numbers, public IPs and your username in file paths. Each value gets a placeholder like `[EMAIL_1]`, the same one every time it appears, so the trace still reads right.
 
-**The privacy model.** [openai/privacy-filter](https://huggingface.co/openai/privacy-filter) reads the session after the rules and replaces the names and addresses it's sure of. It isn't installed by default because it's big: `commontraces model install` downloads about 4 GB, and the cli offers this once before your first upload. It's also slow without a graphics card. A 1 MB session took about 25 minutes on our test machine's CPU. Without the model you get the rules alone, and the cli says so. `commontraces model use <hugging face repo or folder>` swaps in another token-classification model, saved for torch or as ONNX.
+**The privacy model.** [openai/privacy-filter](https://huggingface.co/openai/privacy-filter) reads the session after the rules and replaces the names and addresses it's sure of. It isn't installed by default because it's big: `commontraces model install` downloads about 4 GB, and the cli offers this once before your first upload. It's also slow without a graphics card. A 1 MB session took about 8 minutes on our test machine's 4-core CPU. Without the model you get the rules alone, and the cli says so. `commontraces model use <hugging face repo or folder>` swaps in another token-classification model, saved for torch or as ONNX.
 
 **What it writes.** `commontraces prep 3` leaves these side by side:
 
@@ -176,8 +176,10 @@ We planted fake secrets and personal details into 40 real Claude Code and Codex 
 | Method | Keys and tokens | Emails, phones | Names | Addresses | Speed |
 |---|---|---|---|---|---|
 | Rules | 100% | 100% | 0% | 0% | ~0.3 s/MB |
-| Rules + the privacy model | 100% | 100% | 90-95% | 5-15% | ~25 min/MB on our CPU |
-| gitleaks | 75% | 0% | 0% | 0% | ~7 s/MB |
+| Rules + the privacy model | 100% | 100% | 98% | 85% | ~8 min/MB on a 4-core CPU |
+| gitleaks | 74% | 0% | 0% | 0% | ~9 s/MB |
+
+A name here is a first and last name. An address is a street with its town and postcode. A street with no town after it ("ship it to 606 Wexford Rd") is harder: the model took out 10 of 40.
 
 Rules are precise but don't know what a name is. The model finds names but also flags a lot of harmless text, and it has no label for a company or a project. Neither is perfect, so you read every trace before it goes public. The script is in [`eval/`](eval/).
 
