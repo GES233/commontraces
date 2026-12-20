@@ -227,8 +227,12 @@ def test_install_files():
     assert "name: commontraces" in c.get("/skill.md").text
     import io, zipfile
     w = c.get("/dl/" + A.WHEEL_NAME)
-    names = zipfile.ZipFile(io.BytesIO(w.content)).namelist()
+    z = zipfile.ZipFile(io.BytesIO(w.content))
+    names = z.namelist()
     assert "commontraces.py" in names and any(n.endswith("entry_points.txt") for n in names)
+    # the wheel made here and the one on PyPI describe the cli in the same words
+    said = re.search(r'^description = "(.*)"$', (A.ROOT.parent / "cli" / "pyproject.toml").read_text(), re.M).group(1)
+    assert f"Summary: {said}\n" in z.read(next(n for n in names if n.endswith("METADATA"))).decode()
     assert "Contribute your own traces" in c.get("/").text
 
 

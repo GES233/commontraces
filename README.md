@@ -204,6 +204,8 @@ pytest cli/tests server/tests
 
 Server tests run against Postgres too if you set `DATABASE_URL`.
 
+Releases of the cli go to PyPI as `commontraces`. To make one, set `__version__` in `cli/commontraces.py`, push, and publish a GitHub release tagged `v` plus that version. [The workflow](.github/workflows/publish.yml) tests, builds and uploads it. There is no token to keep, since PyPI trusts that workflow.
+
 ## Found a leak?
 
 If you see a secret or someone's personal details in a published trace, flag it on the site. Three flags hide a trace, and admins can hide it at once. If the secret is yours, rotate it: once it's public, assume someone has it.

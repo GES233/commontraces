@@ -1,24 +1,35 @@
 [build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
 
 [project]
 name = "commontraces"
-version = "0.3.0"
-description = "Find your coding-agent traces, scrub them on your own machine, and share them."
+dynamic = ["version"]  # __version__ in commontraces.py
+description = "Clean your coding-agent sessions on your own machine and share them on commontraces.org."
 readme = "README.md"
 license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.9"
-dependencies = []
+dependencies = []  # the standard library only
+keywords = ["coding agents", "traces", "dataset", "privacy"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 
 [project.urls]
 Homepage = "https://commontraces.org"
-
-[project.optional-dependencies]
-model = ["transformers>=4.50", "torch"]
+Source = "https://github.com/MonliH/commontraces"
 
 [project.scripts]
 commontraces = "commontraces:main"
 
-[tool.setuptools]
-py-modules = ["commontraces"]
+[tool.hatch.version]
+path = "commontraces.py"
+
+# The package is the one file. Tests stay in the repository.
+[tool.hatch.build]
+include = ["commontraces.py"]

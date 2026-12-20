@@ -816,7 +816,7 @@ def build_wheel() -> tuple[str, bytes]:
     files = {
         "commontraces.py": (ROOT.parent / "cli" / "commontraces.py").read_bytes(),
         f"{dist}/METADATA": (f"Metadata-Version: 2.1\nName: commontraces\nVersion: {ver}\n"
-                             "Summary: Find your coding-agent traces, scrub them on your own machine, and share them.\n"
+                             "Summary: Clean your coding-agent sessions on your own machine and share them on commontraces.org.\n"
                              "License: MIT\nRequires-Python: >=3.9\n").encode(),
         f"{dist}/WHEEL": b"Wheel-Version: 1.0\nGenerator: commontraces\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
         f"{dist}/entry_points.txt": b"[console_scripts]\ncommontraces = commontraces:main\n",

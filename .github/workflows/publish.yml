@@ -1,0 +1,61 @@
+# Publishes the cli to PyPI when a GitHub release is published.
+#
+# There is no PyPI token. PyPI trusts this file (publish.yml) running in this
+# repository's "pypi" environment: https://docs.pypi.org/trusted-publishers/
+#
+# To release: set __version__ in cli/commontraces.py, push, and publish a GitHub
+# release tagged v<that version>.
+name: Publish to PyPI
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - name: The release's tag is the cli's version
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version=$(python3 cli/commontraces.py --version | cut -d' ' -f2)
+          if [ "${TAG#v}" != "$version" ]; then
+            echo "::error::The release is tagged $TAG, but cli/commontraces.py says $version. A version can't be reused on PyPI, so fix __version__ and tag again."
+            exit 1
+          fi
+      - name: Test on the oldest Python the cli supports
+        run: uv run --python 3.9 --no-project --with pytest pytest -q cli/tests
+      - name: Test on this machine's Python
+        run: uv run --no-project --with pytest pytest -q cli/tests
+      - name: Build
+        run: uv build cli --out-dir dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/commontraces/
+    permissions:
+      id-token: write  # what PyPI checks in place of a token
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
