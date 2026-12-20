@@ -38,7 +38,7 @@ Nothing is ever published by itself. Nothing is uploaded by itself either, unles
 Paste this into Claude Code, Codex or any other agent:
 
 ```text
-Help me share my coding-agent sessions on https://commontraces.org, using the installed commontraces CLI. Read https://commontraces.org/skill.md first. Pick sessions from the last 6 months that are safe to share, with nothing personal, confidential or otherwise sensitive in them, and wait for my OK on your list before you upload anything.
+Help me share my coding-agent sessions on commontraces.org, using the installed commontraces CLI. Read commontraces.org/skill.md first. Pick sessions from the last 6 months that are safe to share, with nothing personal, confidential or otherwise sensitive in them, and wait for my OK on your list before you upload anything.
 ```
 
 The agent shows you which sessions it would share and waits. For each one you approve, it reads the cleaned file and takes out private details it spots before saving a private draft. It publishes nothing unless you tell it to.
@@ -114,7 +114,7 @@ In the TUI, `f` narrows the list to the folder of the session you're on, and `*`
 
 ## Reminders
 
-`commontraces remind on` adds a note to Claude Code, Codex and Antigravity. When you start a session and some finished ones look safe to share, you see one line saying how many. It shows at most once a day, and less often each time you ignore it. It only tells you: nothing is uploaded. It's off until you turn it on, and `commontraces remind off` takes it out again.
+`commontraces remind on` adds a note to Claude Code and Codex. When you start a session and some finished ones look safe to share, you see one line saying how many. Antigravity's terminal app doesn't show the line yet. It shows at most once a day, and less often each time you ignore it. It only tells you: nothing is uploaded. It's off until you turn it on, and `commontraces remind off` takes it out again.
 
 ## Automatic drafts
 

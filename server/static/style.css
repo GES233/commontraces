@@ -1,4 +1,4 @@
-:root { --fg: #111; --dim: #777; --line: #e4e4e4; --bg: #fff; --soft: #edf4ef; --accent: #2d6a4f; --bad: #b3261e; }
+:root { --fg: #111; --dim: #777; --line: #e4e4e4; --bg: #fff; --soft: #eef3fb; --accent: #2456a6; --bad: #b3261e; }
 * { box-sizing: border-box; }
 body { margin: 0 auto; max-width: 860px; padding: 0 12px; font: 14px/1.45 Verdana, Geneva, sans-serif; color: var(--fg); background: var(--bg); }
 a { color: inherit; }

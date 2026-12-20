@@ -567,9 +567,17 @@ def test_a_copy_is_refused_before_it_is_sent(monkeypatch):
 def test_the_prompt_for_agents():
     c = TestClient(A.app)
     p = c.get("/prompt.txt")
-    assert p.status_code == 200 and "__SITE__" not in p.text and "/skill.md" in p.text and "wait for my OK" in p.text
+    assert p.status_code == 200 and "__SITE__" not in p.text and "__HOST__" not in p.text and "/skill.md" in p.text and "wait for my OK" in p.text
     import html
     assert "Pick sessions from the last 6 months that are safe to share" in p.text
+    # on the public site it names the site the short way, as people say it
+    os.environ["CP_SITE_URL"] = "https://commontraces.org"
+    try:
+        short = c.get("/prompt.txt").text
+    finally:
+        del os.environ["CP_SITE_URL"]
+    assert short.startswith("Help me share my coding-agent sessions on commontraces.org, using the installed commontraces CLI. "
+                            "Read commontraces.org/skill.md first. ") and "https://" not in short
     # the FAQ, the upload page and the steps on the front page all show that one prompt
     faq = c.get("/faq").text
     assert p.text.strip() in html.unescape(faq)
@@ -581,7 +589,7 @@ def test_the_prompt_for_agents():
     assert p.text.strip() in front and "using the installed commontraces CLI" in front and "works over ssh" not in front
     # the README carries the same prompt, with the public address
     readme = open(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "README.md")).read()
-    want = open(os.path.join(os.path.dirname(os.path.dirname(__file__)), "install", "prompt.txt")).read().replace("__SITE__", "https://commontraces.org").strip()
+    want = open(os.path.join(os.path.dirname(os.path.dirname(__file__)), "install", "prompt.txt")).read().replace("__HOST__", "commontraces.org").strip()
     assert want in readme
 
 
@@ -663,7 +671,7 @@ def test_for_search_engines():
     assert f"<loc>http://testserver/item/{iid}</loc>" in anon.get("/sitemap.xml").text
     assert '"@type": "Dataset"' in anon.get("/download-data").text
     assert anon.get("/favicon.ico").headers["content-type"] == "image/png" and "favicon.svg" in front
-    # the logo is a green circle: in the header, and at the top of the README in a light and a dark copy
+    # the logo is a blue circle: in the header, and at the top of the README in a light and a dark copy
     assert "header .name::before" in anon.get("/static/style.css").text
     readme = (A.ROOT.parent / "README.md").read_text()
     for name in ("logo.svg", "logo-dark.svg"):

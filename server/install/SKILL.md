@@ -82,7 +82,7 @@ Publishing makes the trace public and can't be undone. Run `commontraces publish
 
 ## Reminders
 
-`commontraces remind on` shows the user one line when a session starts in Claude Code, Codex or Antigravity, at most once a day, when finished sessions look safe to share. `commontraces remind off` removes it and `commontraces remind status` says where it's on. Turn it on only if the user asks. If the user mentions that line, list the candidates with `commontraces list --privacy low --since 14d --json` and carry on from step 2.
+When the drafts are saved, tell the user once that commontraces can remind them to keep contributing: `commontraces remind on` shows one line when a session starts in Claude Code or Codex, at most once a day, when finished sessions look safe to share. Turn it on only if they say yes. `commontraces remind off` removes it and `commontraces remind status` says where it's on. In Antigravity's terminal app the line doesn't show yet. If the user mentions that line, list the candidates with `commontraces list --privacy low --since 14d --json` and carry on from step 2.
 
 ## Automatic drafts
 

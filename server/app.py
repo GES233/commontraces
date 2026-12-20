@@ -235,8 +235,12 @@ def render(request: Request, name: str, c, **ctx):
 
 
 def agent_prompt(request: Request) -> str:
-    """The prompt people paste into their agent, shown with the steps and served at /prompt.txt."""
-    return (ROOT / "install" / "prompt.txt").read_text().replace("__SITE__", site_url(request)).strip()
+    """The prompt people paste into their agent, shown with the steps and served at /prompt.txt.
+    It names the site the short way, commontraces.org. A site without https keeps its scheme,
+    since an agent would otherwise try https and find nothing."""
+    site = site_url(request)
+    host = site[len("https://"):] if site.startswith("https://") else site
+    return (ROOT / "install" / "prompt.txt").read_text().replace("__HOST__", host).replace("__SITE__", site).strip()
 
 
 # Whether the source link leads anywhere. The page only says the code is open while
