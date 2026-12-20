@@ -973,13 +973,6 @@ def skill_md(request: Request):
 # ---------------------------------------------------------------------------
 # contributing
 # ---------------------------------------------------------------------------
-NEW_ACCOUNT = 7 * 86400
-
-
-def daily_cap(u) -> int:
-    return 3 if time.time() - u["created"] < NEW_ACCOUNT else 30
-
-
 UPLOAD_TYPE = "application/x-ndjson"
 
 
@@ -1225,20 +1218,7 @@ def api_me(request: Request):
         drafts = c.execute("""select id, title, created, anonymous from items
             where user_id=? and published is null order by created desc""", (u["id"],)).fetchall()
         return {"name": u["name"], "drafts": [dict(d, anonymous=bool(d["anonymous"])) for d in drafts],
-                "daily_limit": None if u["is_admin"] else daily_cap(u), **contributions(c, u["id"])}
-
-
-def publishing_room(c, u) -> list[float]:
-    """Refuse when the account has published its share for the day. Returns the times of
-    its anonymous publishes today. Those can't be counted from the table, which doesn't
-    say whose they are, so they're counted in memory, by account."""
-    now = time.time()
-    mine = [t for t in _hits[f"anon:{u['id']}"] if now - t < 86400]
-    today = c.execute("select count(*) from items where user_id=? and published > ?", (u["id"], now - 86400)).fetchone()[0] + len(mine)
-    if today >= daily_cap(u) and not u["is_admin"]:
-        raise HTTPException(429, f"you've published {today} today, which is the limit for now."
-                            + (" Accounts get more room after their first week." if now - u["created"] < NEW_ACCOUNT else ""))
-    return mine
+                **contributions(c, u["id"])}
 
 
 def do_publish(c, u, iid: int, anonymous: bool | None = None) -> bool:
@@ -1247,13 +1227,15 @@ def do_publish(c, u, iid: int, anonymous: bool | None = None) -> bool:
     Published anonymously, the row loses its user_id, so the database no longer says
     whose trace it is. Its owner can't delete it after that, because the site can't
     tell who the owner was; an admin still can. None means the way the draft was
-    marked when it was uploaded."""
+    marked when it was uploaded.
+
+    There's no count of how many an account may publish in a day. What an account can
+    send is bounded in bytes, when it uploads (room_for)."""
     it = c.execute("select * from items where id=? and user_id=?", (iid, u["id"])).fetchone()
     if not it or it["published"]:
         raise HTTPException(404, "no draft with that number")
     anon = bool(it["anonymous"]) if anonymous is None else anonymous
     now = time.time()
-    mine = publishing_room(c, u)
     key = f"traces/{it['sha'][:2]}/{it['sha']}.jsonl.gz"
     if it["blob_key"] != key:
         store.copy(it["blob_key"], key)
@@ -1264,7 +1246,6 @@ def do_publish(c, u, iid: int, anonymous: bool | None = None) -> bool:
         c.execute("""update items set published=?, created=?, blob_key=?, cli_privacy=null, anonymous=1, user_id=null,
             prompts=null, auto=0 where id=?""", (hour, hour, key, iid))
         c.execute("update users set anon_traces=coalesce(anon_traces, 0)+1 where id=?", (u["id"],))
-        _hits[f"anon:{u['id']}"] = mine + [now]
     else:
         c.execute("update items set published=?, blob_key=?, cli_privacy=null, anonymous=0, prompts=null where id=?", (now, key, iid))
     if it["blob_key"] != key:

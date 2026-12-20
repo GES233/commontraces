@@ -4032,15 +4032,6 @@ def upload_batch(site: str, tok: str, rows: list[dict], *, interactive: bool, ye
         if not todo:
             print("Nothing left to upload.")
             return [{"source": r["path"], "uploaded": False, "stopped": skip[r["path"]]} for r in rows]
-        try:
-            cap = call(site, "GET", "/api/me", token=tok).get("daily_limit")
-        except SiteError:
-            cap = None
-        if cap and len(todo) > cap:
-            room = cap * DRAFT_DAYS
-            print(f"Your account can publish {cap} traces a day for now, and a draft lasts {DRAFT_DAYS} days, so "
-                  + (f"only {room} of these can go public before the rest expire." if len(todo) > room
-                     else f"these will take {-(-len(todo) // cap)} days to publish."))
         if not yes:
             what = "this one as a private draft" if len(todo) == 1 else f"these {len(todo)} as private drafts"
             if anonymous:

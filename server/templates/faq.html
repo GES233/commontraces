@@ -3,88 +3,83 @@
 {% block main %}
 <div class="faq">
 <h2>What is this?</h2>
-<p>A place to share agent traces: the full log of a session with Claude Code, Codex or another coding agent, plus notes on where it went right or wrong. Open models need real data to get better, and most of it is sitting on people's laptops.</p>
-<p>Current closed-source AI labs see an enormous number of real sessions through their own products, and can mine them for training data. The open-source community and the open-weight labs have almost none. This is a way to give them some.</p>
+<p>{{ site|capitalize }} is a place to share your agent traces, such as your full log of a session with Claude Code, Codex or another coding agent. Open models need real data to get better, and most of it is sitting on people's laptops.</p>
+<p>Current closed-source AI labs see an enormous number of real sessions through their own products, and can mine them for training data. The open-source community and the open-weight labs have almost none. We think {{ site }} is a small step towards narrowing that gap.</p>
+
+<h2>Can my agent do this for me?</h2>
+<p>Yes. Paste this prompt into any agent. It reads <a href="/skill.md">the instructions</a>, picks sessions that look safe, shows you its list and waits for your OK. <button class="link" type="button" onclick="navigator.clipboard.writeText(document.getElementById('prompt').textContent).then(() => { this.textContent = 'copied' })">copy</button></p>
+<pre class="prompt" id="prompt">{{ agent_prompt }}</pre>
 
 <h2>Who can see what I post?</h2>
-<p>Everyone. Published traces and feedback are public domain (<a href="https://creativecommons.org/publicdomain/zero/1.0/">CC0</a>), and anyone can download all of it: see <a href="/data">data</a>. Treat it as public the moment you press publish.</p>
+<p>Everyone. Published traces and feedback are public domain (<a href="https://creativecommons.org/publicdomain/zero/1.0/">CC0</a>), and anyone can <a href="/data">download all of it</a>. Treat it as public the moment you press publish.</p>
 
 <h2>Is my name attached to my traces?</h2>
-<p>No. A trace never shows a username, here or in the data, and only you can see the list of yours on your page. There's no setting that makes it public. Feedback you leave on other people's traces does show your username.</p>
-<p>Your account still records which traces are yours, so that you can find them and delete them. If you'd rather it didn't, publish anonymously: tick the box on the draft, or mark the draft when you upload it with <code>commontraces upload --anonymous</code>. It's still a private draft until you publish it. When an anonymous trace goes public we remove your account from it. After that we can't tell it's yours, so it isn't in your list and you can't delete it. Your page still counts it as one more trace shared, and that number is all we keep. Its turns and tokens aren't added to your totals, because totals that took it in could be matched against the public traces to work out which one was yours.</p>
+<p>No. A trace never shows the username that uploaded it, on the web viewer or in the data bucket. Only you can see which traces you have uploaded. Feedback you leave on other people's traces does show your username.</p>
+<p>Your account still records which traces are yours, so that you can find them and delete them. If you'd rather it didn't, you can publish anonymously: tick the box on the draft, or mark the draft when you upload it with <code>commontraces upload --anonymous</code>. When an anonymous trace goes public we remove your account from it in our database. After that we can't tell it's yours, so it isn't in your list and you can't delete it.</p>
 
 <h2>Won't this help closed models too?</h2>
-<p>Yes. Anyone can use public data, including big labs, and we're not going to pretend otherwise. But they already have far more private data than this will ever hold. Open models and academic labs mostly don't, so it matters more to them.</p>
+<p>Yes. Anyone can use public data, including closed model labs. However, they already have far more private data than this will ever hold. Open models and academic labs mostly don't, so it matters more to them.</p>
 
 <h2>How do I know you won't sell my data?</h2>
-<p>There'd be nothing to sell. It's public and free the moment you publish it, to us as much as anyone. Your original files never reach us either: cleaning happens on your computer, and we only get the cleaned version. Beyond that we keep a username and a password hash. We don't ask for your email.</p>
+<p>There'd be nothing to sell. It's public and free the moment you publish it, to us as much as anyone.</p>
+
+<h2>How do I remind myself to keep sharing?</h2>
+<p><code>commontraces remind on</code> adds a note to Claude Code, Codex and Antigravity. When you start a session and some finished sessions look safe to share, you see one line saying how many. It uploads nothing, and <code>commontraces remind off</code> takes it out again.</p>
 
 <h2>How does the cleaning work?</h2>
-<p>In two passes, both on your computer. Pattern rules replace API keys, tokens, private keys, passwords in URLs, cookies, emails, phone numbers, card numbers, public IPs and your username in file paths. Then, if you've installed it, a privacy model (<a href="https://huggingface.co/openai/privacy-filter">openai/privacy-filter</a>, for now) reads the session and replaces the names and addresses it's sure of. Each value gets a stable placeholder like <code>[EMAIL_1]</code>, so the trace still reads right. To see what was replaced, run <code>commontraces check 3</code> or press enter on a session in the cli, or open "Show what was replaced" on the upload page.</p>
-<p>The model is a one-time install of about 4 GB (<code>commontraces model install</code>), and it's slow without a graphics card: a 1 MB session took about 8 minutes on our 4-core test machine. Without it you get the rules alone, and the cli tells you so.</p>
-<p>It's not perfect. The rules are good at keys and bad at names. The model is fair at people's names and has no idea what a company or an internal project is. So the cli also writes a short file next to the cleaned session: what it replaced, and what the model tagged but wasn't sure enough to touch. Read the cleaned file yourself, or <a href="/prompt.txt">ask your own agent to</a>. It reads the file on your machine and takes out whatever else it finds with <code>commontraces redact</code>. You see the cleaned text before you save it and again as a draft before it goes public.</p>
+<p>Our upload CLI runs two cleaning passes to preserve your privacy and prevent leaked credentials and personal information. Both passes run locally on your computer.</p>
+<ol>
+<li>Pattern rules replace API keys, tokens, private keys, passwords in URLs, cookies, emails, phone numbers, card numbers, and public IPs.</li>
+<li>A privacy redaction model reads the session and redacts names and addresses not caught by the pattern rules. For now it is <a href="https://huggingface.co/openai/privacy-filter">openai/privacy-filter</a>, which you add with <code>commontraces model install</code>. It takes about 4 GB of disk space and is slow on a CPU: it processes 1 MB of traces in about 8 minutes on 4 cores. Until you install it, only the pattern rules run, and the cli tells you so.</li>
+</ol>
+<p>Each value gets a stable placeholder like <code>[EMAIL_1]</code>, so the trace still reads right. To see what was replaced, run <code>commontraces check 3</code> or press enter on a session in the cli, or open "Show what was replaced" on the upload page.</p>
+<p>It's not perfect. We recommend reading the cleaned file yourself, or <a href="/prompt.txt">asking your own agent to</a>.</p>
 
 <h2>Is my session sent anywhere to be cleaned or checked?</h2>
-<p>No. The rules and the model run on your computer. If you ask an agent to review the cleaned file, it's the one you already use, so the file goes where your sessions with it already go. What reaches the site is the cleaned draft you chose to upload, and it stays private until you publish it.</p>
+<p>No. The rules and the model run on your computer. If you ask your agent to review the cleaned file, the file goes to wherever your sessions with that agent already go. What reaches {{ site }} is the cleaned draft you chose to upload, and it stays private until you publish it.</p>
 
 <h2>What if a secret gets through?</h2>
 <p>We check every upload for key and token patterns and refuse any that still match. If you spot one in a published trace, flag it, and rotate the key. Once something is public, assume someone has it.</p>
 
 <h2>Can I delete a trace?</h2>
-<p>Yes, at any time: from your page, from the trace's own page, or with <code>commontraces delete 12</code>. It leaves the <a href="/data">index</a> and the bucket a few minutes later. But people may already have downloaded it, and we can't get those copies back. You can delete feedback you wrote the same way.</p>
+<p>Yes, at any time: from your page, from the trace's own page, or with <code>commontraces delete 12</code>. However, people may already have downloaded a published trace, and we can't guarantee nobody has any copies.</p>
 <p>The exception is a trace you published anonymously. We don't know it's yours, so only an admin can remove it. Flag it if it has to come down.</p>
 
 <h2>Am I allowed to share my traces?</h2>
-<p>That's on you. Some model providers limit what their outputs can be used for, so read their terms. And don't share work sessions your employer hasn't okayed. Each trace records which agent and model made it, so people can filter by source.</p>
+<p>That's on you. Some model providers limit what their outputs can be used for, so read their terms. And don't share work sessions your employer hasn't okayed. By publishing a trace you're saying you have the right to share it and to put it in the public domain. If something is here that shouldn't be, flag it and we'll take it down.</p>
 
 <h2>Which agents work?</h2>
-<p>Claude Code, Codex, Qwen Code, GitHub Copilot CLI, Cline, Roo Code, Kilo, Continue and Pi: upload the session file as it is. Antigravity, Cursor, OpenCode and Goose keep sessions in a database, so use the cli for those; it pulls out one session at a time. Older Gemini CLI sessions work too. Run <code>commontraces list</code> to find the ones on your machine. Everything is stored in <a href="https://huggingface.co/docs/hub/en/session-traces-format">Hugging Face's trace format</a>, so downloads open in their trace viewer.</p>
+<p>Claude Code, Codex, Antigravity, Pi, Kilo, OpenCode, Qwen Code, GitHub Copilot CLI, Cline, Roo Code, Continue, Cursor, and Goose. Run <code>commontraces list</code> to find the ones on your machine.</p>
 <p>We drop the instructions agents quietly add to your messages, like CLAUDE.md and AGENTS.md, and metadata like your working directory and git branch.</p>
 
 <h2>How do I keep work or personal sessions out?</h2>
 <p><code>commontraces exclude ~/work</code> keeps every session from that folder out of the list. To go the other way and only list sessions under one folder, use <code>commontraces include ~/oss</code>.</p>
-<p>The cli also rates each session low, medium or high on your machine before anything is sent, and says why. It won't upload a high one unless you insist. The strongest signal is a git repo that isn't public, even if the session only touched files there. It also reads what you typed for things like "confidential", customer data, a work email address or talk of money, health or family, and it looks for internal hostnames and links into a company's Jira or Slack. Read the draft even if the rating is low.</p>
+<p>The cli also rates each session low, medium or high on your machine before anything is sent, and says why. It won't upload a high one unless you insist. The strongest signal is a git repo that isn't public, even if the session only touched files there. It also reads what you typed for things like "confidential", customer data, a work email address or talk of money, health or family, and it looks for internal hostnames and links into a company's Jira or Slack.</p>
 <p>To check whether a GitHub or GitLab repo is public, the cli requests its page once without logging in, and remembers the answer for a week. Set <code>COMMONTRACES_OFFLINE=1</code> to skip that request.</p>
 
 <h2>Can I share several sessions at once?</h2>
-<p>Yes. <code>commontraces upload --since 7d</code> takes everything from the last week, <code>--folder ~/oss/tool</code> everything from one project, and <code>commontraces upload 3-8</code> a range from the list. Add <code>--privacy low</code> to take only the sessions rated low. It shows what matched and asks once. Sessions rated high are left out of a batch; upload those one at a time.</p>
-
-<h2>Can my agent do this for me?</h2>
-<p>Yes. Paste <a href="/prompt.txt">this prompt</a> into any agent. It reads <a href="/skill.md">the instructions</a>, picks sessions that look safe, shows you its list and waits for your OK. What it uploads are private drafts for you to read; it publishes nothing unless you tell it to. Or run <code>commontraces setup</code>, which gives Claude Code and Codex the same instructions as a skill, plus an MCP server, so you can just ask them to share a session. Other agents can use <code>commontraces mcp</code> or the cli's <code>--json</code> output.</p>
+<p>Yes. <code>commontraces upload --since 7d</code> takes everything from the last week, <code>--folder ~/oss/tool</code> everything from one project, and <code>commontraces upload 3-8</code> a range from the list. Add <code>--privacy low</code> to take only the sessions rated low. It shows what matched and asks once.</p>
 
 <h2>Does anything get uploaded or published by itself?</h2>
-<p>Nothing is ever published by itself. Nothing is uploaded by itself either, unless you turn on automatic drafts with <code>commontraces auto on</code>. With that on, starting Claude Code, Codex or Antigravity queues finished sessions that the privacy check rates "low", its safest rating. The cli cleans them on your computer in the background and uploads at most five per start as private drafts. It skips sessions with pictures and sessions from folders you've excluded. A session that still matches a secret rule after cleaning isn't uploaded either.</p>
-<p>Only you can see the drafts. Your page lists them with the first requests you typed in each session, so you can tell which is which, and you publish the ones you choose. A draft you don't publish is deleted after 7 days. The site pauses automatic uploads when 20 drafts are waiting, or when you haven't opened your drafts in two weeks. Publish or delete some, or open your drafts, and they start again.</p>
-<p>We thought about publishing automatically after a few days unless you object, and decided against it: we don't have your email, so we couldn't warn you, and a trace can't be recalled once it's public. Having a person read each trace first is how we keep private things out and the data good.</p>
-
-<h2>Will it remind me to share?</h2>
-<p>Only if you ask it to. <code>commontraces remind on</code> adds a note to Claude Code, Codex and Antigravity. When you start a session and some finished ones look safe to share, you see one line saying how many. It shows at most once a day, and less often each time you ignore it. It uploads nothing, and <code>commontraces remind off</code> takes it out again.</p>
+<p>Nothing is ever published by itself. Nothing is uploaded by itself either, unless you turn on automatic drafts with <code>commontraces auto on</code>. With that on, starting Claude Code, Codex or Antigravity queues finished sessions that the privacy check rates "low", its safest rating. The cli cleans them on your computer in the background and uploads at most five per start as private drafts.</p>
+<p>Only you can see the drafts. A draft you don't publish is deleted after 7 days. The site pauses automatic uploads when 20 drafts are waiting, or when you haven't opened your drafts in two weeks. Publish or delete some, or open your drafts, and they start again.</p>
 
 <h2>Are screenshots uploaded?</h2>
-<p>Yes, when a session has them: PNG, JPEG, GIF and WebP, up to 20 in a trace and 5 MB each. PDFs and other attached files are left out for now. Nothing reads a picture for you, so a session with pictures is never rated low, and you should look at each one before you publish. The cli saves them as files beside the cleaned session, and a picture whose file you delete isn't uploaded. On the draft's page each picture has a button to take it out. <code>--no-images</code> leaves them all out.</p>
+<p>Yes, when a session has them: PNG, JPEG, GIF and WebP, up to 20 in a trace and 5 MB each. PDFs and other attached files are left out for now. Use <code>--no-images</code> to leave them all out.</p>
 
 <h2>Does the cli update itself?</h2>
-<p>Yes, unless you turn that off. Once a day it asks this site which version it serves. If there's a newer one, the cli downloads the file and checks it against the hash from the site. It runs the new file once with the same Python before it replaces the old copy, in the background. A copy in a git checkout, or one you can't write to, doesn't update itself. We do this because the rules that find secrets and the readers for each agent keep changing, and an old copy doesn't have the newer ones. <code>commontraces update off</code> stops it, and <code>commontraces update</code> does it when you say.</p>
-
-<h2>How does logging in work on a server?</h2>
-<p><code>commontraces login</code> shows a link and a short code. Open the link on any device, check the code matches, and approve it. You don't need a browser on the machine with your traces, so it works over ssh. Each machine gets its own token, which you can remove from <a href="/account">your page</a>.</p>
+<p>Yes. Once a day it asks this site which version it serves. If there's a newer one, the cli downloads the file and checks it against the hash from the site. Turn this off with <code>commontraces update off</code>.</p>
 
 <h2>Do you review uploads?</h2>
-<p>Not by hand. A trace has to be a real session with at least one model reply, and we reject duplicates and anything that looks like it holds a secret. After that, feedback and flags sort out what's useful. A review queue would be slow, and it would mean us deciding for everyone what good data is.</p>
+<p>Not by hand. A trace has to be a real session with at least one model reply, and we reject duplicates and anything that looks like it holds a secret.</p>
 
 <h2>What makes a good trace?</h2>
-<p>A real task, an honest outcome, and a line on what happened. Failures are as useful as successes, especially if you say where it went wrong. On other people's traces, the most useful thing you can leave is a correction to one step.</p>
-
-<h2>How do you stop spam?</h2>
-<p>New accounts can publish three traces a day in their first week, and thirty a day after that. We reject duplicates and limit how often people can upload or comment. Any account older than a day can flag a trace. Three flags hide it, and an admin can put it back or delete it.</p>
-
-<h2>Can I use this to store files?</h2>
-<p>It wouldn't be much use. A trace is capped at 10 MB of text, or 25 MB with its pictures, and an account at 200 MB of uploads a day. A draft is deleted after 7 days, an account can keep at most 200 MB of drafts waiting, and anything you publish is public. Large uploads also have to read like a session: one that's mostly encoded or packed data is refused.</p>
+<p>A real task you used a model for. Failures are as useful as successes, especially if you add a note saying where it went wrong. On other people's traces, the most useful thing you can leave is a correction to one step.</p>
 
 <h2>Can other people see what I've contributed?</h2>
-<p>Not which traces are yours. A published trace is public, but nothing on it says who shared it. Your page shows your list and your counts to you and nobody else: how many traces you've shared, and the turns and tokens in the ones under your account. There are no points or rankings.</p>
+<p>Not which traces are yours. A published trace is public, but nothing on it says who shared it. Only you can see the traces you've uploaded that you didn't upload anonymously.</p>
 
 <h2>How do I get the data?</h2>
-<p>See <a href="/data">data</a>: one small index file that lists every trace, and one file for each trace, served straight from the bucket. No account needed.</p>
+<p>See <a href="/data">data</a>.</p>
 </div>
 {% endblock %}

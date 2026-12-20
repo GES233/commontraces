@@ -67,11 +67,13 @@ def test_flow():
     assert b.post(f"/item/{iid}/flag", data={"csrf": cb}).status_code == 403
     assert b.get("/faq").status_code == 200 and b.get("/rules.json").json()
 
-def test_daily_cap_and_token():
+def test_no_daily_cap_and_token():
+    # an account made a minute ago publishes as many as it has: what it may send is bounded in bytes, not in traces
     c, cc = client("carol")
-    ids = [c.post("/api/draft", json={"title": f"task {i}", "content": trace(str(i))}, headers={"X-CSRF": cc}).json()["id"] for i in range(4)]
-    codes = [c.post(f"/item/{i}/publish", data={"csrf": cc, "ack": "yes"}, follow_redirects=False).status_code for i in ids]
-    assert codes == [303, 303, 303, 429]
+    ids = [c.post("/api/draft", json={"title": f"task {i}", "content": trace(str(i))}, headers={"X-CSRF": cc}).json()["id"] for i in range(5)]
+    codes = [c.post(f"/item/{i}/publish", data={"csrf": cc, "ack": "yes", **({"anonymous": "yes"} if i == ids[-1] else {})},
+                    follow_redirects=False).status_code for i in ids]
+    assert codes == [303] * 5 and "daily_limit" not in c.get("/api/me").json()
     tok = re.search(r'<code class="code">(ct_[^<]+)</code>', c.post("/user/token", data={"csrf": cc}).text).group(1)
     assert tok not in c.get("/account").text  # shown once
     anon = TestClient(A.app)
@@ -418,7 +420,7 @@ def test_publish_anonymously():
     page = a.get(f"/item/{iid}").text
     assert 'name="anonymous" value="yes" checked' in page and b.get(f"/item/{iid}").status_code == 404
     me = a.get("/api/me").json()
-    assert me["drafts"][0]["anonymous"] is True and me["daily_limit"] == 3
+    assert me["drafts"][0]["anonymous"] is True
     assert a.post(f"/item/{iid}/publish", data={"csrf": ca, "ack": "yes", "anonymous": "yes"}, follow_redirects=False).status_code == 303
     with A.db() as c:
         row = c.execute("select user_id, anonymous, published, created from items where id=?", (iid,)).fetchone()
@@ -450,12 +452,12 @@ def test_publish_anonymously():
     i2 = a.post("/api/draft", json={"title": "named after all", "content": trace("anon 2"), "anonymous": True}, headers=h).json()["id"]
     a.post(f"/item/{i2}/publish", data={"csrf": ca, "ack": "yes"}, follow_redirects=False)
     assert "named after all" in a.get("/user/anna").text
-    # anonymous ones count toward the day's limit too: 1 anonymous + 1 named, so one more and then no
+    # there's no count of how many she may publish in a day, anonymously or not
     ids = [a.post("/api/draft", json={"title": f"more {i}", "content": trace(f"anon more {i}")}, headers=h).json()["id"] for i in range(2)]
     codes = [a.post(f"/item/{i}/publish", data={"csrf": ca, "ack": "yes", "anonymous": "yes"}, follow_redirects=False).status_code for i in ids]
-    assert codes == [303, 429]
+    assert codes == [303, 303]
     with A.db() as c:
-        assert c.execute("select user_id from items where id=?", (ids[1],)).fetchone()["user_id"] is not None   # still her draft
+        assert c.execute("select user_id from items where id=?", (ids[1],)).fetchone()["user_id"] is None   # no account on it
         admin = c.execute("select name from users where is_admin=1").fetchone()["name"]
         c.execute("update users set is_admin=1 where name='ben'")
     assert b.post(f"/item/{iid}/delete", data={"csrf": cb}, follow_redirects=False).status_code == 303
