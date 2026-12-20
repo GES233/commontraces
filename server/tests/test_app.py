@@ -634,7 +634,8 @@ def test_for_search_engines():
     # each of those is a block with a copy button in its corner: three ways to install, logging in, the prompt and the TUI
     assert front.count('<button type="button" class="copy"') == 6 and '<script src="/static/copy.js?v=' in front
     assert 'closest("button.copy")' in anon.get("/static/copy.js").text
-    assert "<p>Or upload manually by running our TUI</p>" in front and "<pre>commontraces</pre>" in front
+    assert "<p>You can ask your agent by pasting this into Claude Code, Codex, Pi, or any other:</p>" in front
+    assert "<p>Or upload manually by running the TUI</p>" in front and "<pre>commontraces</pre>" in front
     assert "then saved on our servers as a private draft. After you review and publish, the trace will be in the public domain." in front
     was, A.PYPI_OK = A.PYPI_OK, True
     try:
