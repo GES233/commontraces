@@ -144,9 +144,9 @@ def test_prepare_reports_privacy_before_redaction(tmp_path):
 
 
 def test_upload_rules(tmp_path, monkeypatch):
-    sent = []
-    monkeypatch.setattr(ct, "upload_draft", lambda site, tok, content, title, notes="", outcome="unsure":
-                        sent.append(title) or {"id": len(sent), "review_url": f"{site}/item/{len(sent)}"})
+    sent, rated = [], []
+    monkeypatch.setattr(ct, "upload_draft", lambda site, tok, content, title, notes="", outcome="unsure", privacy=None:
+                        (rated.append(privacy), sent.append(title))[0] or {"id": len(sent), "review_url": f"{site}/item/{len(sent)}"})
     up = lambda target, **kw: ct.upload_one("http://site", "tok", str(target), interactive=False, out=lambda *_: None, **kw)
     plain = tmp_path / "plain.jsonl"
     plain.write_text(raw("refactor the parser"))
@@ -161,6 +161,7 @@ def test_upload_rules(tmp_path, monkeypatch):
     r2 = up(r["path"], yes=True)
     assert "privacy check says high" in r2["stopped"] and r2["folder"] == work_dir and len(sent) == 1
     assert up(r["path"], yes=True, force=True, title="Refactor a parser")["uploaded"] and sent[-1] == "Refactor a parser"
+    assert rated == ["low", "high"]                               # the draft's page gets the rating, one word
     # an excluded folder stops it too
     ct.save_config({"exclude": ["/home/jane/oss"]})
     assert "excluded" in up(plain, yes=True)["stopped"]

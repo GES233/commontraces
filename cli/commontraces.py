@@ -28,7 +28,7 @@ import sys
 import urllib.error
 import urllib.request
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 # ---------------------------------------------------------------------------
 # Redaction rules. The server serves these as /rules.json and the browser
@@ -1916,10 +1916,14 @@ def need_token(site: str, arg: str | None) -> str:
     return login(site)["token"]
 
 
-def upload_draft(site: str, token: str, content: str, title: str, notes: str = "", outcome: str = "unsure") -> dict:
+def upload_draft(site: str, token: str, content: str, title: str, notes: str = "", outcome: str = "unsure",
+                 privacy: str | None = None) -> dict:
     """Save a private draft. With a bucket, the file goes straight to it and only the
-    metadata goes to the site."""
+    metadata goes to the site. privacy is the check's rating, one word, so the draft's
+    page shows the same one; the reasons name folders and repos and aren't sent."""
     meta = {"title": title, "notes": notes, "outcome": outcome, "kind": "trace"}
+    if privacy:
+        meta["privacy"] = privacy
     data = content.encode("utf-8")
     try:
         up = call(site, "POST", "/api/upload", {"bytes": len(data)}, token)
@@ -2284,7 +2288,7 @@ def upload_one(site: str, tok: str, target: str, *, title: str | None = None, no
     title = title or (_ask(f"Title [{r['suggested_title']}]: ", r["suggested_title"]) if interactive else r["suggested_title"])
     if len((title or "").strip()) < 4:
         return stop("give it a title of a few words with --title")
-    d = upload_draft(site, tok, r["text"], title.strip()[:120], notes, outcome)
+    d = upload_draft(site, tok, r["text"], title.strip()[:120], notes, outcome, privacy=pv["level"])
     res.update(uploaded=True, id=d["id"], review_url=d["review_url"], title=title.strip()[:120])
     out(f"Saved as private draft {d['id']}: {d['review_url']}")
     return res

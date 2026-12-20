@@ -367,3 +367,24 @@ def test_change_password():
     fresh = TestClient(A.app)
     assert "wrong" in fresh.post("/login", data={"name": "pwuser", "pw": "password123"}, follow_redirects=False).headers["location"]
     assert fresh.post("/login", data={"name": "pwuser", "pw": "new-password-1"}, follow_redirects=False).headers["location"] == "/"
+
+
+def test_static_files_are_versioned():
+    a, _ = client("staticv")
+    page = a.get("/submit").text
+    v = re.search(r'/static/submit\.js\?v=([0-9a-f]{10})"', page).group(1)
+    assert v == A.STATIC_V and f"/static/style.css?v={v}" in page
+    assert a.get(f"/static/submit.js?v={v}").status_code == 200
+    assert f"style.css?v={v}" in a.get("/item/999999").text          # the error page too
+
+
+def test_draft_page_keeps_the_clis_rating():
+    a, ca = client("rated")
+    post = lambda extra, **kw: a.post("/api/draft", json={"title": "rated draft", "content": trace(extra), **kw}, headers={"X-CSRF": ca}).json()["id"]
+    plain, high, junk = post("r1"), post("r2", privacy="high"), post("r3", privacy={"level": "<b>"})
+    assert "Nothing stood out" in a.get(f"/item/{plain}").text and "Nothing stood out" in a.get(f"/item/{junk}").text
+    page = a.get(f"/item/{high}").text
+    assert '<b class="err">high</b>' in page and "commontraces check" in page and "Nothing stood out" not in page
+    a.post(f"/item/{high}/publish", data={"csrf": ca, "ack": "yes"})
+    with A.db() as c:                                           # the rating was for the draft page only
+        assert c.execute("select cli_privacy from items where id=?", (high,)).fetchone()["cli_privacy"] is None

@@ -190,10 +190,23 @@ def ago(t: float) -> str:
     return "just now"
 
 
+def _static_version() -> str:
+    h = hashlib.sha256()
+    for p in sorted((ROOT / "static").iterdir()):
+        if p.is_file():
+            h.update(p.read_bytes())
+    return h.hexdigest()[:10]
+
+
+# Pages link to /static/x?v=<this>. Browsers and the CDN keep static files for hours,
+# so without it a fix to the scripts wouldn't reach people who had the old copy.
+STATIC_V = _static_version()
+
+
 def render(request: Request, name: str, c, **ctx):
     u = current_user(request, c)
     ctx.setdefault("steps", None)
-    ctx.update(request=request, me=u, site=SITE_NAME, ago=ago, source_url=SOURCE_URL, site_url=site_url(request),
+    ctx.update(request=request, me=u, site=SITE_NAME, ago=ago, source_url=SOURCE_URL, site_url=site_url(request), v=STATIC_V,
                csrf=csrf_for(request.cookies.get("s", "")) if u else "", turnstile=TURNSTILE_SITEKEY)
     return tpl.TemplateResponse(request, name, ctx)
 
@@ -283,7 +296,7 @@ def search(request: Request, q: str = "", p: int = 1):
 
 
 def load_item(c, iid: int, request: Request):
-    it = c.execute(item_row_sql("i.id=?").replace("i.dead, i.user_id", "i.dead, i.user_id, i.notes, i.blob_key"), (iid,)).fetchone()
+    it = c.execute(item_row_sql("i.id=?").replace("i.dead, i.user_id", "i.dead, i.user_id, i.notes, i.blob_key, i.cli_privacy"), (iid,)).fetchone()
     if not it:
         raise HTTPException(404)
     me = current_user(request, c)
@@ -303,10 +316,16 @@ def item(request: Request, iid: int):
         comments = c.execute("""select c.*, u.name as by from comments c join users u on u.id=c.user_id
             where c.item_id=? and c.dead=0 order by c.created""", (iid,)).fetchall()
         draft = it["published"] is None
-        # On a draft, show its owner the same privacy check the cli runs.
+        # On a draft, show its owner the same privacy check the cli runs. The site only has
+        # the cleaned text. The cli also knew the folder and the repo behind it, so when it
+        # rated the session higher, its rating is the one to show.
         privacy = ct.privacy_check(content_of(it)) if draft and owner else None
+        levels = ("low", "medium", "high")
+        from_cli = bool(privacy) and it["cli_privacy"] in levels and levels.index(it["cli_privacy"]) > levels.index(privacy["level"])
+        if from_cli:
+            privacy = dict(privacy, level=it["cli_privacy"])
         return render(request, "item.html", c, it=it, src=trace_src(it), comments=comments, owner=owner,
-                      draft=draft, privacy=privacy)
+                      draft=draft, privacy=privacy, from_cli=from_cli)
 
 
 @app.get("/item/{iid:int}.jsonl")
@@ -889,10 +908,12 @@ async def api_draft(request: Request):
         # Drafts get an unguessable key; the file moves to traces/ when it's published.
         key = f"drafts/{secrets.token_urlsafe(24)}.jsonl.gz"
         storage.put_text(store, key, content)
+        # The cli's own rating of the session, one word. Its reasons name folders and repos, so they stay on that machine.
+        cli_privacy = d.get("privacy") if d.get("privacy") in ("low", "medium", "high") else None
         iid = c.execute("""insert into items(user_id, kind, title, notes, outcome, harness, model, blob_key, bytes, search_text,
-            n_msgs, n_tools, sha, created) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?) returning id""",
-            (u["id"], kind, title, (d.get("notes") or "")[:4000], outcome, harness, model, key, len(content.encode()),
-             search_text.replace("\x00", ""), n_msgs, n_tools, sha, time.time())).fetchone()["id"]
+            n_msgs, n_tools, sha, created, cli_privacy) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) returning id""",
+            (u["id"], kind, title, str(d.get("notes") or "")[:4000], outcome, harness, model, key, len(content.encode()),
+             search_text.replace("\x00", ""), n_msgs, n_tools, sha, time.time(), cli_privacy)).fetchone()["id"]
         return {"id": iid, "review_url": f"/item/{iid}"}
 
 
@@ -940,7 +961,7 @@ def do_publish(c, u, iid: int):
     key = f"traces/{it['sha'][:2]}/{it['sha']}.jsonl.gz"
     if it["blob_key"] != key:
         store.copy(it["blob_key"], key)
-    c.execute("update items set published=?, blob_key=? where id=?", (time.time(), key, iid))
+    c.execute("update items set published=?, blob_key=?, cli_privacy=null where id=?", (time.time(), key, iid))
     if it["blob_key"] != key:
         store.delete(it["blob_key"])
 
@@ -1048,7 +1069,7 @@ async def http_error(request: Request, exc: HTTPException):
     if request.url.path.startswith("/api/") or "application/json" in request.headers.get("accept", ""):
         return JSONResponse({"error": exc.detail}, status_code=exc.status_code)
     msg = exc.detail if isinstance(exc.detail, str) and exc.detail not in ("Not Found",) else "Not found."
-    return HTMLResponse(f'<!doctype html><meta name=viewport content="width=device-width"><link rel=stylesheet href="/static/style.css">'
+    return HTMLResponse(f'<!doctype html><meta name=viewport content="width=device-width"><link rel=stylesheet href="/static/style.css?v={STATIC_V}">'
                         f'<main><p><a href="/">{SITE_NAME}</a></p><p>{_esc(msg)}</p><p><a href="javascript:history.back()">back</a></p></main>',
                         status_code=exc.status_code)
 

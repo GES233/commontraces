@@ -13,7 +13,7 @@ commontraces           # pick sessions with the keyboard and upload them as priv
 
 Or ask your agent to do it: `commontraces setup` gives Claude Code and Codex a skill and an MCP server, and they find, clean, review and upload sessions for you to check. You can also skip the cli and upload a file in the browser.
 
-The installer uses [uv](https://docs.astral.sh/uv/) if you have it, and plain Python 3.9+ otherwise. With uv you can also run it without installing: `uvx --from https://commontraces.org/dl/commontraces-0.2.1-py3-none-any.whl commontraces`.
+The installer uses [uv](https://docs.astral.sh/uv/) if you have it, and plain Python 3.9+ otherwise. With uv you can also run it without installing: `uvx --from https://commontraces.org/dl/commontraces-0.2.2-py3-none-any.whl commontraces`.
 
 ## Commands
 

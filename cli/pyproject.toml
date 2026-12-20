@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "commontraces"
-version = "0.2.1"
+version = "0.2.2"
 description = "Find your coding-agent traces, scrub them on your own machine, and share them."
 readme = "README.md"
 license = "MIT"

@@ -134,14 +134,15 @@ class DB:
             else:
                 c.raw.executescript(sql)
             # Databases made by older versions: add columns that came later.
-            for col in MIGRATE_USERS:
+            for table, col, kind in MIGRATE:
                 if self.pg:
-                    c.raw.execute(f"alter table users add column if not exists {col} integer default 0")
-                elif col not in {r[1] for r in c.raw.execute("pragma table_info(users)")}:
-                    c.raw.execute(f"alter table users add column {col} integer default 0")
+                    c.raw.execute(f"alter table {table} add column if not exists {col} {kind}")
+                elif col not in {r[1] for r in c.raw.execute(f"pragma table_info({table})")}:
+                    c.raw.execute(f"alter table {table} add column {col} {kind}")
 
 
-MIGRATE_USERS = ("show_stats", "show_traces")
+MIGRATE = (("users", "show_stats", "integer default 0"), ("users", "show_traces", "integer default 0"),
+           ("items", "cli_privacy", "text"))
 
 
 class Tx:

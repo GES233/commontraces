@@ -12,7 +12,7 @@ create table if not exists items(
   kind text not null, title text not null, notes text default '', outcome text default 'unsure',
   harness text, model text, blob_key text not null, bytes integer default 0, search_text text default '',
   n_msgs integer default 0, n_tools integer default 0, sha text unique, created double precision not null,
-  published double precision, flags integer default 0, dead integer default 0,
+  published double precision, flags integer default 0, dead integer default 0, cli_privacy text,
   tsv tsvector generated always as (
     setweight(to_tsvector('english', coalesce(title, '')), 'A') ||
     setweight(to_tsvector('english', coalesce(notes, '') || ' ' || coalesce(harness, '') || ' ' || coalesce(model, '')), 'B') ||
