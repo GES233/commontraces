@@ -10,6 +10,7 @@
   commontraces publish 12     make draft 12 public (--anonymous: with no account on it)
   commontraces exclude ~/work never show or share sessions from a folder
   commontraces setup          let Claude Code or Codex do all of this for you
+  commontraces remind on      one line when you start an agent, if finished sessions look safe to share
 
 Nothing leaves your machine until `upload`, and that only saves a private
 draft you review on the site. Stdlib only. A privacy model also reads each
@@ -2387,6 +2388,7 @@ def touched_repos(text: str, skip: str | None = None, limit: int = 400) -> list[
 
 
 _MEMO: dict = {}
+_UNASKED: set | None = None  # a set while the reminder rates a session: repos it would have had to ask about
 
 
 def repo_public(host: str, path: str, cache: dict | None = None) -> bool | None:
@@ -2398,6 +2400,10 @@ def repo_public(host: str, path: str, cache: dict | None = None) -> bool | None:
     repos = (cache if cache is not None else _MEMO).setdefault("repos", {})
     if key in repos and time.time() - repos[key][1] < 7 * 86400:
         return repos[key][0]
+    if _UNASKED is not None:  # the reminder runs in an agent's hook: an old answer will do, and it never asks
+        if key not in repos:
+            _UNASKED.add(key)
+        return repos[key][0] if key in repos else None
 
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *a, **k):
@@ -2597,6 +2603,7 @@ def session_info(path: str, check: bool = True, cache: dict | None = None) -> di
             text, first, n, pics = _summary_text(path)
             info.update(first=first, messages=n, cleaned_bytes=len(text), images=pics,
                         privacy=privacy_check(text, info["folder"], cache, local=True))
+            info["turns"] = _turns(text)  # for the reminder
         except (ValueError, OSError, sqlite3.Error, KeyError, TypeError) as e:
             info.update(first="", messages=0, privacy={"level": "unknown", "score": 0,
                                                         "reasons": [{"kind": "error", "why": f"couldn't read it: {e}"}]})
@@ -3186,6 +3193,7 @@ def setup_agents(site: str, yes: bool = False) -> None:
     print("\nFor other agents, add this MCP server (stdio):", " ".join(mcp_cmd))
     if did:
         print("Then ask your agent: \"share my last session on commontraces\".")
+    remind_offer(yes)
 
 
 # ---------------------------------------------------------------------------
@@ -3448,6 +3456,7 @@ def upload_one(site: str, tok: str, target: str, *, title: str | None = None, no
     if len((title or "").strip()) < 4:
         return stop("give it a title of a few words with --title")
     d = upload_draft(site, tok, r["text"], title.strip()[:120], notes, outcome, privacy=pv["level"], anonymous=anonymous)
+    remind_uploaded(r["source"])
     res.update(uploaded=True, id=d["id"], review_url=d["review_url"], title=title.strip()[:120], anonymous=anonymous,
                turns=r["turns"], tokens=r["tokens"])
     record_upload(res)
@@ -3803,6 +3812,557 @@ def tui_plain(site: str, include_sub: bool = False) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Reminder: `commontraces remind` is run by an agent's session-start hook and
+# prints one line when finished sessions look safe to share. It is off until
+# `remind on` adds the hook to the agents on this machine (`setup` asks too),
+# and `remind off` takes it out. It only tells you: it uploads nothing.
+#
+# It is built to stay out of the way. At most one line a day, and less often
+# each time a line is ignored. A session is mentioned once. It rates sessions
+# with the privacy check's rules alone: no model is loaded and the network is
+# never asked. It answers in a fraction of a second, and if anything goes wrong
+# it prints nothing. Sessions it has no time to rate are rated after it has
+# answered, for the next line to count.
+# ---------------------------------------------------------------------------
+REMIND_QUIET = 3600            # a session that changed more recently than this may still be going
+REMIND_WINDOW = 14 * 86400     # older sessions aren't news
+REMIND_TURNS = 3               # things you asked for in the session: fewer isn't worth a line
+REMIND_WAIT = (1, 3, 7, 30)    # days until the next line: one step further each time a line is ignored
+REMIND_NOW = (0.3, 1 << 20)    # in the hook: seconds for the whole look, and the biggest file to start rating
+REMIND_LATER = (20, 32 << 20)  # after the hook has answered: seconds for rating, and the biggest file
+REMIND_AGENTS = {"claude-code": "Claude Code", "codex": "Codex", "antigravity": "Antigravity"}
+
+
+def _remind_file() -> pathlib.Path:
+    return cache_dir() / "remind.json"
+
+
+def _remind_load() -> dict:
+    """What the reminder remembers: when the next line may show (next), when the last one
+    did (said), how many went unanswered (ignored), the sessions it has mentioned (told)
+    and seen uploaded (uploaded), and its own ratings (seen)."""
+    try:
+        st = json.loads(_remind_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        st = {}
+    st = st if isinstance(st, dict) else {}
+    for k in ("told", "uploaded", "seen"):
+        if not isinstance(st.get(k), dict):
+            st[k] = {}
+    for k in ("next", "said", "ignored"):
+        if not isinstance(st.get(k), (int, float)):
+            st[k] = 0
+    return st
+
+
+def _remind_lock(wait: bool, name: str = "remind.lock"):
+    """So that two agents starting at the same moment don't both speak. Returns something
+    to close, or None when another run holds the lock and wait is False. Windows has no
+    such lock, and goes without."""
+    try:
+        import fcntl
+    except ImportError:
+        return open(os.devnull)
+    f = open(cache_dir() / name, "a")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    return f
+
+
+def _put_json(path: str, doc, indent=None) -> None:
+    """Write a JSON file in one step, so nothing ever reads half of it. A file that was
+    there keeps its permissions, and a link to a file elsewhere stays a link."""
+    path = os.path.realpath(path)
+    try:
+        mode = os.stat(path).st_mode & 0o777
+    except OSError:
+        mode = 0o600
+    tmp = f"{path}.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(doc, f, indent=indent, ensure_ascii=False)
+            if indent:
+                f.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def remind_uploaded(source: str) -> None:
+    """Called after an upload: that session isn't brought up again, and the lines go
+    back to at most one a day."""
+    import time
+    try:
+        lock = _remind_lock(True)
+        try:
+            st = _remind_load()
+            key = source if "#" in source and not os.path.exists(source) else os.path.abspath(source)  # as discover names it
+            st["uploaded"][key] = time.time()
+            st["ignored"] = 0
+            if st["said"]:
+                st["next"] = min(st["next"], st["said"] + REMIND_WAIT[0] * 86400)
+            _put_json(str(_remind_file()), st)
+        finally:
+            lock.close()
+    except Exception:  # the upload went through: the reminder's notes mustn't turn that into an error
+        pass
+
+
+def _remind_rate(path: str, memo: dict, cfg: dict, read: bool = True) -> dict:
+    """What the reminder keeps about one session: its stamp and folder and, when the
+    folder is one you share from, ok. ok is True when the session is worth a line, False
+    when it isn't, and None when the reminder can't tell: the session is too big to read
+    unasked (read is False), or the rating hangs on a repo nobody has asked about yet
+    (need names them). Whether a repo is public is asked of the network, and only a
+    normal run does that. This never raises."""
+    global _UNASKED
+    out = {"stamp": "", "folder": None, "ok": False}
+    try:
+        base = session_info(path, check=False)
+        out.update(stamp=base["stamp"], folder=base["folder"])
+        if not folder_allowed(out["folder"], cfg):
+            del out["ok"]  # not read any further. Rated if you share from that folder later
+            return out
+        if not read:
+            out.update(ok=None, need=["?"])
+            return out
+        _UNASKED = set()
+        info = session_info(path, check=True, cache=memo)
+        memo.pop(path, None)  # memo is only for what's known about repos
+        fits = _remind_fits(info)
+        out["ok"] = fits and (info.get("privacy") or {}).get("level") == "low"
+        if fits and _UNASKED:
+            out.update(ok=None, need=sorted(_UNASKED))
+    except Exception:  # a session this can't read isn't worth a line, or a second look
+        out["ok"] = False
+    finally:
+        _UNASKED = None
+    return out
+
+
+def _turns(text: str) -> int:
+    """How many things the person asked for in a converted trace. session_info keeps it
+    beside the rating."""
+    n = 0
+    for row in text.splitlines():
+        if '"role": "user"' in row:  # few lines have it, so few are parsed
+            try:
+                n += json.loads(row)["message"]["role"] == "user"
+            except (ValueError, KeyError, TypeError):
+                pass
+    return n
+
+
+def _remind_fits(info: dict) -> bool:
+    """Long enough to be worth a line, and small enough for the site to take."""
+    return (info.get("turns") or 0) >= REMIND_TURNS and 0 < (info.get("cleaned_bytes") or 0) <= MAX_UPLOAD
+
+
+def _remind_stamp(path: str, size: int, mtime: float) -> str:
+    """What session_info stamps a session with: a file's own size and time, or its database's."""
+    if "#" in path and not os.path.exists(path):
+        try:
+            st = os.stat(path.partition("#")[0])
+        except OSError:
+            return ""
+        size, mtime = st.st_size, st.st_mtime
+    return f"{CHECK_VERSION}:{size}:{int(mtime)}"
+
+
+def remind_words(n: int) -> str:
+    what, them = ("1 finished session looks", "it") if n == 1 else (f"{n} finished sessions look", "them")
+    return (f"commontraces: {what} safe to share. Run `commontraces` to see {them}, "
+            "or `commontraces remind off` to stop these notes.")
+
+
+def remind_line(now: float | None = None) -> tuple[str, list]:
+    """(the line to show or "", the sessions there was no time to rate as [path, size])."""
+    import time
+    lock = _remind_lock(False)
+    if lock is None:
+        return "", []  # another session is starting right now, and one line is enough
+    try:
+        return _remind_line(time.time() if now is None else now)
+    finally:
+        lock.close()
+
+
+def _remind_line(now: float) -> tuple[str, list]:
+    import time
+    stop = time.monotonic() + REMIND_NOW[0]
+    st = _remind_load()
+    if now < st["next"]:
+        return "", []
+    cfg, cache = load_config(), load_cache()
+    cfg, cache = cfg if isinstance(cfg, dict) else {}, cache if isinstance(cache, dict) else {}
+    told, uploaded, seen = st["told"], st["uploaded"], st["seen"]
+    memo = {"repos": dict(cache["repos"]) if isinstance(cache.get("repos"), dict) else {}}
+    worth, cold, live = [], [], set()
+    for _h, p, size, mtime in discover(with_time=True):
+        if mtime < now - REMIND_WINDOW:
+            break  # newest first
+        live.add(p)
+        if mtime > now - REMIND_QUIET or p in told or p in uploaded:
+            continue
+        stamp = _remind_stamp(p, size, mtime)
+        full = cache.get(p) if isinstance(cache.get(p), dict) else {}
+        if stamp and full.get("stamp") == stamp and isinstance(full.get("privacy"), dict) and "turns" in full:
+            # A normal run rated it, and that run could ask about its repo.
+            folder = full.get("folder")
+            ok = full["privacy"].get("level") == "low" and _remind_fits(full)
+        else:
+            mine = seen.get(p) if isinstance(seen.get(p), dict) else {}
+            again = mine.get("stamp") != stamp  # new, or it has changed
+            if "ok" not in mine:  # it was in a folder you don't share from. Is it still?
+                again = again or folder_allowed(mine.get("folder"), cfg)
+            elif mine["ok"] is None:  # it waited on a repo. Has a normal run asked about it since?
+                again = again or all(k in memo["repos"] for k in mine.get("need") or ["?"])
+            if again:
+                if size > REMIND_NOW[1] or time.monotonic() > stop:
+                    cold.append([p, size])
+                    continue
+                # Noted as "can't tell" first. If rating it never finishes and the agent stops
+                # this hook, the note stays, and the session isn't tried at every start.
+                seen[p] = _remind_rate(p, memo, cfg, read=False)
+                _put_json(str(_remind_file()), st)
+                mine = seen[p] = _remind_rate(p, memo, cfg)
+            folder, ok = mine.get("folder"), mine.get("ok")
+        if ok and folder_allowed(folder, cfg):
+            worth.append(p)
+    for p in [p for p in seen if p not in live]:
+        del seen[p]
+    for d in (told, uploaded):  # long enough that a session isn't brought up twice, and the file stays small
+        for p in [p for p, t in d.items() if not isinstance(t, (int, float)) or now - t > 90 * 86400]:
+            del d[p]
+    line = ""
+    if worth and cold and hasattr(os, "fork"):
+        pass  # more are about to be rated: wait for them, and say it all in one line
+    elif worth:
+        for p in worth:
+            told[p] = now
+        n = int(st["ignored"])
+        st.update(said=now, ignored=n + 1, next=now + REMIND_WAIT[max(0, min(n, len(REMIND_WAIT) - 1))] * 86400)
+        line = remind_words(len(worth))
+    elif not cold:
+        st["next"] = now + 15 * 60  # nothing to say and nothing left to rate: no need to look again for a while
+    _put_json(str(_remind_file()), st)
+    return line, cold
+
+
+def remind_catch_up(cold: list) -> None:
+    """Rate the sessions the hook had no time for, so the next line can count them."""
+    import time
+    busy = _remind_lock(False, "remind.busy")
+    if busy is None:
+        return  # an earlier run is still at it
+    try:
+        cfg, cache = load_config(), load_cache()
+        cfg, cache = cfg if isinstance(cfg, dict) else {}, cache if isinstance(cache, dict) else {}
+        memo = {"repos": dict(cache["repos"]) if isinstance(cache.get("repos"), dict) else {}}
+        stop = time.monotonic() + REMIND_LATER[0]
+
+        def note(path, rating):
+            lock = _remind_lock(True)
+            try:
+                st = _remind_load()  # as it is now: a hook may have run in the meantime
+                st["seen"][path] = rating
+                _put_json(str(_remind_file()), st)
+            finally:
+                lock.close()
+        for p, size in cold:
+            if time.monotonic() > stop:
+                break
+            note(p, _remind_rate(p, memo, cfg, read=False))  # "can't tell", in case rating it never finishes
+            if size <= REMIND_LATER[1]:
+                note(p, _remind_rate(p, memo, cfg))
+    finally:
+        busy.close()
+
+
+def _later(fn) -> bool:
+    """Run fn after this command has answered, in a process of its own that holds none of
+    this one's output open, so whoever reads it isn't kept waiting. False where that
+    can't be done (Windows), and then fn doesn't run."""
+    if not hasattr(os, "fork"):
+        return False
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        if os.fork():
+            return True
+    except (OSError, ValueError):
+        return False
+    try:
+        import signal
+        os.setsid()
+        null = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(null, fd)
+        os.nice(10)
+        signal.alarm(int(REMIND_LATER[0] * 3))  # whatever happens, it doesn't stay around
+        fn()
+    finally:
+        os._exit(0)
+
+
+def remind_shape(line: str, shape: str | None) -> str:
+    """The line as an agent's hook wants it: shown to the person, and kept out of what
+    the model reads. Antigravity takes JSON and nothing else, even to say nothing."""
+    if shape == "antigravity":
+        return json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": "", "metadata": {"user_markdown": line}}}]}
+                          if line else {})
+    if shape in ("claude-code", "codex"):
+        return json.dumps({"systemMessage": line}) if line else ""
+    return line
+
+
+def remind_hook(shape: str | None = None) -> int:
+    line, cold = "", []
+    try:
+        line, cold = remind_line()
+    except BaseException:  # this runs inside someone's agent: say nothing, never an error, even on Ctrl-C
+        line, cold = "", []
+    try:
+        out = remind_shape(line, shape)
+        if out:
+            print(out, flush=True)
+        if cold:
+            _later(lambda: remind_catch_up(cold))
+    except BaseException:
+        try:  # nobody is reading any more: don't let Python complain about that on its way out
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except (OSError, ValueError, AttributeError):
+            pass
+    return 0
+
+
+def _remind_command(agent: str) -> str:
+    """The hook's command. The full path, since a hook doesn't always get a login shell's
+    PATH. If commontraces is removed later, the command does nothing instead of failing."""
+    import shlex
+    import shutil
+    exe = shutil.which("commontraces")
+    if exe and not exe.lower().endswith((".cmd", ".bat")):
+        guard, run = os.path.abspath(exe), [os.path.abspath(exe)]
+    else:
+        guard, run = os.path.abspath(__file__), [sys.executable, os.path.abspath(__file__)]
+    run += ["remind", "--for", agent]
+    if os.name == "nt":
+        import subprocess
+        return subprocess.list2cmdline(run)
+    return f"[ ! -e {shlex.quote(guard)} ] || {' '.join(shlex.quote(x) for x in run)}"
+
+
+def _remind_ours(h) -> bool:
+    cmd = h.get("command") if isinstance(h, dict) else None
+    return isinstance(cmd, str) and "commontraces" in cmd and " remind --for " in cmd
+
+
+def _remind_where(agent: str) -> tuple[str, bool]:
+    """(the file an agent keeps its hooks in, whether that agent is on this machine)."""
+    if agent == "claude-code":
+        d = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude")
+        return os.path.join(d, "settings.json"), os.path.isdir(d)
+    if agent == "codex":
+        d = os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex")
+        return os.path.join(d, "hooks.json"), os.path.isdir(d)
+    g = os.path.join(HOME, ".gemini")  # Antigravity kept Gemini's folder
+    return (os.path.join(g, "config", "hooks.json"),
+            any(os.path.isdir(os.path.join(g, x)) for x in ("config", "antigravity", "antigravity-cli")))
+
+
+def _remind_groups(doc: dict, make: bool = False) -> list | None:
+    """Claude Code and Codex keep the same thing: {"hooks": {"SessionStart": [group, ...]}},
+    each group {"matcher", "hooks": [{"type", "command", "timeout"}]}."""
+    if make:
+        doc.setdefault("hooks", {})
+        if isinstance(doc["hooks"], dict):
+            doc["hooks"].setdefault("SessionStart", [])
+    hooks = doc.get("hooks")
+    groups = hooks.get("SessionStart") if isinstance(hooks, dict) else None
+    if (hooks is not None and not isinstance(hooks, dict)) or (groups is not None and not isinstance(groups, list)):
+        raise ValueError("its hooks aren't laid out the way commontraces knows")
+    return groups
+
+
+def remind_edit(agent: str, doc: dict, cmd: str | None) -> tuple[bool, bool]:
+    """Put our hook into an agent's settings (cmd), or take it out (None), and touch
+    nothing else. Returns (whether anything changed, whether hooks that came after
+    ours have moved up a place, which matters to Codex)."""
+    if agent == "antigravity":  # {"<a name>": {"SessionStart": [{"type", "command", "timeout"}]}}
+        if cmd is None:
+            return doc.pop("commontraces", None) is not None, False
+        ours = {"SessionStart": [{"type": "command", "command": cmd, "timeout": 5}]}
+        if doc.get("commontraces") == ours:
+            return False, False
+        doc["commontraces"] = ours
+        return True, False
+    groups = _remind_groups(doc, make=cmd is not None)
+    if cmd is not None:
+        for g in groups:
+            for h in (g.get("hooks") if isinstance(g, dict) else None) or []:
+                if _remind_ours(h):  # there already: keep its place, and point it at this install
+                    changed = h["command"] != cmd
+                    h["command"] = cmd
+                    return changed, False
+        # At the end. Codex remembers which hooks you've trusted by their position, so a
+        # new one mustn't move the others.
+        groups.append({"matcher": "startup", "hooks": [{"type": "command", "command": cmd, "timeout": 5}]})
+        return True, False
+    changed = moved = False
+    for i, g in reversed(list(enumerate(groups or []))):
+        if not isinstance(g, dict) or not any(_remind_ours(h) for h in g.get("hooks") or []):
+            continue
+        changed = True
+        g["hooks"] = [h for h in g["hooks"] if not _remind_ours(h)]
+        if not g["hooks"]:
+            moved = moved or i < len(groups) - 1
+            del groups[i]
+    if changed and not groups:  # leave no empty shells behind
+        del doc["hooks"]["SessionStart"]
+        if not doc["hooks"]:
+            del doc["hooks"]
+    return changed, moved
+
+
+def _remind_on(agent: str, doc: dict) -> bool:
+    if agent == "antigravity":
+        return isinstance(doc.get("commontraces"), dict)
+    try:
+        return any(_remind_ours(h) for g in _remind_groups(doc) or [] if isinstance(g, dict) for h in g.get("hooks") or [])
+    except ValueError:
+        return False
+
+
+def _codex_toml_hooks(hooks_json: str) -> tuple[bool, bool]:
+    """Codex also takes hooks in config.toml, and complains when it finds them in both
+    files. (whether config.toml has any, whether ours is among them). It's only read:
+    commontraces never edits it."""
+    try:
+        with open(os.path.join(os.path.dirname(hooks_json), "config.toml"), encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return False, False
+    return bool(re.search(r"^[ \t]*\[\[?[ \t]*hooks[ \t]*[.\]]", text, re.M)), " remind --for codex" in text
+
+
+def remind_setup(action: str, names: list[str]) -> int:
+    """`remind on`, `remind off` and `remind status`."""
+    import time
+    want = []
+    for n in names:
+        hit = [a for a in REMIND_AGENTS if agent_matches(a, n) or (a == "antigravity" and n.strip().lower() == "agy")]
+        if not hit:
+            sys.exit(f"There's no reminder for {n}. It works in: {', '.join(REMIND_AGENTS)}.")
+        want += [a for a in hit if a not in want]
+    did = 0
+    for agent in want or list(REMIND_AGENTS):
+        name = REMIND_AGENTS[agent]
+        path, here = _remind_where(agent)
+        if not here:
+            if want or action == "status":
+                print(f"{name}: not on this machine")
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                doc = json.load(f)
+            if not isinstance(doc, dict):
+                raise ValueError("it isn't a JSON object")
+        except FileNotFoundError:
+            doc = None
+        except (OSError, ValueError) as e:
+            print(f"{name}: left alone, because {short_dir(path)} couldn't be read ({e})")
+            continue
+        in_toml, ours_in_toml = _codex_toml_hooks(path) if agent == "codex" else (False, False)
+        on = _remind_on(agent, doc or {})
+        if action == "status":
+            print(f"{name}: {'on' if on else 'on (in config.toml)' if ours_in_toml else 'off'}")
+            did += 1
+            continue
+        if ours_in_toml and not on:
+            print(f"{name}: {'already on' if action == 'on' else 'left alone'}. The hook is in config.toml, which "
+                  "commontraces doesn't edit" + ("." if action == "on" else ": take the lines with `commontraces remind` out there."))
+            did += 1
+            continue
+        cmd = _remind_command(agent) if action == "on" else None
+        if action == "on" and doc is None and in_toml:
+            # A hooks.json next to hooks in config.toml makes Codex warn at every start.
+            print(f"{name}: your hooks are in config.toml, which commontraces doesn't edit. Add this there to turn it on:\n\n"
+                  f"[[hooks.SessionStart]]\nmatcher = \"startup\"\n\n[[hooks.SessionStart.hooks]]\ntype = \"command\"\n"
+                  f"command = {json.dumps(cmd)}\ntimeout = 5\n")
+            continue
+        made, doc = doc is None, doc or {}
+        try:
+            changed, moved = remind_edit(agent, doc, cmd)
+            if changed and action == "off" and not doc and agent != "claude-code":
+                os.unlink(path)  # the file held nothing but our hook
+            elif changed:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                _put_json(path, doc, indent=2)
+        except (OSError, ValueError) as e:
+            print(f"{name}: left alone, because {short_dir(path)} couldn't be changed ({e})")
+            continue
+        did += 1
+        if action == "on":
+            print(f"{name}: {'on' if changed else 'already on'} ({short_dir(path)}{', a new file' if made else ''})"
+                  + (". Codex will ask you once to trust the new hook, the next time it starts." if agent == "codex" and changed else ""))
+        else:
+            print(f"{name}: {'off' if changed else 'already off'}"
+                  + (". Codex may ask you again to trust the hooks that came after it." if moved and agent == "codex" else ""))
+    if action == "status":
+        st = _remind_load()
+        if st["said"]:
+            ago, wait = _age(st["said"]), st["next"] - time.time()
+            print(f"The last line was {'just now' if ago == 'now' else ago + ' ago'}. The next one can come "
+                  + (f"in {_age(time.time() - wait)}" if wait > 60 else "at any time") + ", if there's something new to share.")
+        print("There's no reminder for opencode or pi yet.")
+        return 0
+    if not did:
+        print("Nothing was changed.")
+        return 1
+    if action == "on":
+        print("\nFrom now on, when you start a session you may see one line saying that finished sessions look safe "
+              "to share. It shows at most once a day, and less often when you don't act on it. Nothing is uploaded "
+              "until you do that yourself. `commontraces remind off` takes it out again.")
+    return 0
+
+
+def remind_offer(yes: bool) -> None:
+    """`commontraces setup` asks about the reminder as well. It stays off unless you say
+    yes at the keyboard: -y answers for the skill and the MCP server, not for this."""
+    off = []
+    for agent in REMIND_AGENTS:
+        path, here = _remind_where(agent)
+        if not here:
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                doc = json.load(f)
+        except FileNotFoundError:
+            doc = {}
+        except (OSError, ValueError):
+            continue
+        if isinstance(doc, dict) and not _remind_on(agent, doc) and not (agent == "codex" and _codex_toml_hooks(path)[1]):
+            off.append(agent)
+    if not off:
+        return
+    if yes:
+        print("\n`commontraces remind on` adds one line when you start a session, at most once a day, when finished "
+              "sessions look safe to share.")
+    elif _ask("\nWhen you start a session, show one line, at most once a day, when finished sessions look safe to "
+              "share? Nothing is uploaded. [y/N] ", "n").lower() in ("y", "yes"):
+        remind_setup("on", off)
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         try:  # Windows consoles can't print every character in a path. Line by line, so an
@@ -3895,10 +4455,18 @@ def main(argv=None):
     lg2 = sub.add_parser("log", help="what this machine has uploaded, oldest first")
     lg2.add_argument("-n", type=int, default=20, help="how many of the newest to show (default 20)")
     lg2.add_argument("--json", **J)
+    rm = sub.add_parser("remind", help="one line when you start an agent, at most once a day, if finished sessions "
+                                       "look safe to share. Off until `remind on`; `remind off` takes it out")
+    rm.add_argument("action", nargs="?", choices=["on", "off", "status"])
+    rm.add_argument("agents", nargs="*", metavar="AGENT", help=f"{', '.join(REMIND_AGENTS)} (default: the ones on this "
+                                                                "machine). There's no reminder for opencode or pi yet")
+    rm.add_argument("--for", dest="shape", choices=list(REMIND_AGENTS), help="print the line the way this agent's hook reads it")
     sub.add_parser("mcp", help="run the MCP server over stdio, for agents")
     if (sys.argv[1:] if argv is None else argv)[:1] == ["_spans"]:
         return _spans_worker((sys.argv[1:] if argv is None else argv)[1:])
     a = ap.parse_args(argv)
+    if a.cmd == "remind" and not a.action:  # in an agent's hook: answer before anything else can go wrong
+        return remind_hook(a.shape)
     if a.cmd is None:
         if sys.stdin.isatty() and sys.stdout.isatty():
             a.cmd = "tui"
@@ -3960,6 +4528,8 @@ def run(a, site: str) -> int:
         return serve_mcp()
     if a.cmd == "tui":
         return tui(site)
+    if a.cmd == "remind":
+        return remind_setup(a.action, a.agents)
     if a.cmd == "login":
         if as_json:  # for agents: start, hand back the link, and let a later command pick the login up
             d = device_start(site)
