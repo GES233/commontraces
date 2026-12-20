@@ -789,3 +789,207 @@ def test_drafts_uploaded_by_themselves_stop_when_nobody_reads_them(monkeypatch):
     monkeypatch.setattr(A, "DAILY_BYTES", waiting + 100)   # room for today's upload by itself, but not on top of what waits
     r = a.post("/api/draft", json={"title": "one too many", "content": long_trace("one too many")}, headers=h)
     assert r.status_code == 429 and "of drafts waiting" in r.json()["error"]
+
+
+def test_email_is_optional(monkeypatch):
+    """An account needs no email. With one, confirmed, a forgotten password can be reset,
+    and a ticked box brings a reminder about once a month. Without a mail service, the
+    site doesn't ask at all."""
+    import html
+    A._hits.clear()
+    sent = []
+    monkeypatch.setattr(A, "mail_out", lambda to, subject, text, headers=None: sent.append((to, subject, text, headers)))
+    link = lambda text, path: re.search(r"http://testserver(/%s\?t=\S+)" % path, text).group(1)
+    def row(name):
+        with A.db() as c:
+            return c.execute("select * from users where name=?", (name,)).fetchone()
+
+    # no mail service: no field, no reset page, and an address sent anyway isn't kept
+    monkeypatch.setattr(A.mail, "KEY", ""); monkeypatch.setattr(A.mail, "FROM", "")
+    anon = TestClient(A.app)
+    page = anon.get("/login").text
+    assert 'name="email"' not in page and "Forgot your password" not in page and "We don't collect email addresses" in page
+    assert "never on traces you share" in page and "turn that on in your profile" not in page
+    assert anon.get("/forgot").status_code == 404 and "Do I need to give an email" not in anon.get("/faq").text
+    off = TestClient(A.app)
+    off.post("/signup", data={"name": "nomail", "pw": "password123", "email": "kept@example.org", "news": "yes"})
+    assert row("nomail")["email"] is None and not sent and 'id="email"' not in off.get("/account").text
+
+    # with one: the form offers it, with the box unticked
+    monkeypatch.setattr(A.mail, "KEY", "re_test"); monkeypatch.setattr(A.mail, "FROM", "commontraces <noreply@example.org>")
+    page = anon.get("/login").text
+    assert '<input name="email" type="email" placeholder="email (optional)"' in page and "Forgot your password" in page
+    assert '<input type="checkbox" name="news" value="yes"> Email me a reminder if I haven\'t uploaded in a month' in html.unescape(page) and "You don't need an email" in html.unescape(page)
+    assert '<h2 id="email"><a href="#email">Do I need to give an email?</a></h2>' in anon.get("/faq").text
+    # an account without one works as before
+    plain = TestClient(A.app)
+    assert plain.post("/signup", data={"name": "plain", "pw": "password123"}, follow_redirects=False).status_code == 303
+    assert row("plain")["email"] is None and not sent
+    r = plain.post("/signup", data={"name": "typo", "pw": "password123", "email": "not an address"}, follow_redirects=False)
+    assert "doesn%27t+look+like+an+email" in r.headers["location"] and row("typo") is None
+
+    # signing up with an address sends a link, and nothing counts until the button on its page is pressed
+    e = TestClient(A.app)
+    e.post("/signup", data={"name": "wren", "pw": "password123", "email": "Wren@Example.org", "news": "yes"})
+    u = row("wren")
+    assert (u["email"], u["email_ok"], u["email_news"]) == ("Wren@Example.org", 0, 1)
+    to, subject, text, headers = sent.pop()
+    assert to == "Wren@Example.org" and subject == "Confirm your email for commontraces" and '"wren"' in text and not sent
+    assert "Because you ticked the box" in text and "three days" in text and "password resets" in text
+    acct = e.get("/account").text
+    assert "Not confirmed yet" in acct and 'name="news" value="yes" checked' in acct and "Send the link again" in acct
+    path = link(text, "confirm")
+    page = anon.get(path)   # opened by anyone, even a mail scanner: a page with a button
+    assert "Confirm Wren@Example.org for the account wren?" in page.text and row("wren")["email_ok"] == 0
+    assert page.headers["referrer-policy"] == "no-referrer" and page.headers["cache-control"] == "no-store" and "noindex" in page.text
+    # a reset link isn't sent to an address nobody has confirmed
+    anon.post("/forgot", data={"who": "wren"}); anon.post("/forgot", data={"who": "wren@example.org"})
+    assert not sent
+    tok = path.split("t=")[1]
+    assert "is confirmed for the account wren" in anon.post("/confirm", data={"t": tok}).text and row("wren")["email_ok"] == 1
+    assert "This link is too old" in anon.get("/confirm?t=" + tok[:-1] + ("0" if tok[-1] != "0" else "1")).text   # a changed link
+    assert "Confirmed. We use it for password resets, and for the reminder and news you asked for." in e.get("/account").text
+
+    # forgotten password: by name or by address, and the answer never says whether there was an account
+    A._hits.clear()
+    for who in ("WREN", "wren@example.ORG", "nobody", "nobody@example.org", "plain"):
+        r = anon.post("/forgot", data={"who": who}, follow_redirects=False)
+        assert r.status_code == 303 and r.headers["location"] == "/forgot?sent=1"
+    assert "If that account has a confirmed email" in anon.get("/forgot?sent=1").text
+    assert "too+many+tries" in anon.post("/forgot", data={"who": "wren"}, follow_redirects=False).headers["location"]   # five an hour from one place
+    A._hits.clear()
+    assert [m[0] for m in sent] == ["Wren@Example.org"] * 2 and sent[0][1] == "Reset your commontraces password"
+    path = link(sent[0][2], "reset"); sent.clear()
+    assert "A new password for the account wren" in anon.get(path).text
+    tok = path.split("t=")[1]
+    assert "use at least 8 characters" in anon.post("/reset", data={"t": tok, "new": "short"}).text
+    other = TestClient(A.app)   # she was logged in somewhere else too
+    other.post("/login", data={"name": "wren", "pw": "password123"})
+    assert other.get("/account", follow_redirects=False).status_code == 200
+    fresh = TestClient(A.app)
+    r = fresh.post("/reset", data={"t": tok, "new": "a new password"}, follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/account?changed=password"
+    assert "Password changed." in fresh.get("/account?changed=password").text
+    assert other.get("/account", follow_redirects=False).status_code == 303       # the other browser is logged out
+    assert "wrong+name+or+password" in anon.post("/login", data={"name": "wren", "pw": "password123"}, follow_redirects=False).headers["location"]
+    assert anon.post("/login", data={"name": "wren", "pw": "a new password"}, follow_redirects=False).headers["location"] == "/"
+    assert "too old, or it has been used" in anon.get(path).text                   # the link worked once
+    assert "too old, or it has been used" in anon.post("/reset", data={"t": tok, "new": "yet another one"}).text
+    # a link past its hour
+    real = A.time.time
+    monkeypatch.setattr(A.time, "time", lambda: real() - 3700)
+    old = A.mail_token("reset", row("wren"))
+    monkeypatch.setattr(A.time, "time", real)
+    assert "too old, or it has been used" in anon.get("/reset?t=" + old).text
+
+    # the account page: a new address takes the password; the box alone doesn't
+    csrf = re.search(r'name="csrf" value="([0-9a-f]+)"', fresh.get("/account").text).group(1)
+    assert fresh.post("/user/email", data={"csrf": csrf, "email": "new@example.org", "pw": "wrong"}).status_code == 400
+    assert fresh.post("/user/email", data={"csrf": csrf, "email": "nope", "pw": "a new password"}).status_code == 400
+    assert row("wren")["email"] == "Wren@Example.org" and not sent
+    r = fresh.post("/user/email", data={"csrf": csrf, "email": "wren@example.org"}, follow_redirects=False)   # same address, box unticked
+    assert r.headers["location"] == "/account?email=saved#email" and row("wren")["email_news"] == 0 and row("wren")["email_ok"] == 1
+    fresh.post("/user/email", data={"csrf": csrf, "email": "wren@example.org", "news": "yes"})
+    assert row("wren")["email_news"] == 1
+    old_confirm = A.mail_token("confirm", row("wren"))
+    r = fresh.post("/user/email", data={"csrf": csrf, "email": "new@example.org", "pw": "a new password", "news": "yes"}, follow_redirects=False)
+    assert r.headers["location"] == "/account?email=sent#email"
+    u = row("wren")
+    assert (u["email"], u["email_ok"]) == ("new@example.org", 0) and sent.pop()[0] == "new@example.org"
+    assert "We sent a confirmation link to new@example.org" in fresh.get("/account?email=sent").text
+    assert "This link is too old" in anon.get("/confirm?t=" + old_confirm).text    # the link for the old address is dead
+    for other_visitor in (TestClient(A.app), plain):   # nobody else sees it: not a visitor, not another account
+        page = other_visitor.get("/user/wren").text
+        assert "example.org" not in page and 'id="email"' not in page and "<td>wren</td>" in page
+    fresh.post("/user/email/again", data={"csrf": csrf})
+    # a handful of links an hour to one address, however often the button is pressed
+    codes = [fresh.post("/user/email/again", data={"csrf": csrf}, follow_redirects=False).status_code for _ in range(5)]
+    assert codes[-1] == 429 and len(sent) < 6
+    A._hits.clear()
+    anon.post("/confirm", data={"t": link(sent.pop()[2], "confirm").split("t=")[1]})
+    assert row("wren")["email_ok"] == 1
+
+    # the reminder: a month after the last upload, three times at most, and an upload starts the count again
+    monkeypatch.setenv("CP_SITE_URL", "http://testserver")
+    posted = []
+    monkeypatch.setattr(A.mail, "send", lambda to, subject, text, headers=None: posted.append((to, subject, text, headers)) or True)
+    assert A.send_reminders() == 0
+    def ago(days):
+        with A.db() as c:
+            c.execute("update users set news_at=? where name='wren'", (real() - days * 86400,))
+    ago(29); assert A.send_reminders() == 0
+    ago(31); assert A.send_reminders() == 1 and A.send_reminders() == 0
+    to, subject, text, headers = posted.pop()
+    assert to == "new@example.org" and subject == "A reminder from commontraces" and "run `commontraces` and pick some" in text and "in a month" in text
+    stop = link(text, "unsubscribe")
+    assert headers == {"List-Unsubscribe": f"<http://testserver{stop}>", "List-Unsubscribe-Post": "List-Unsubscribe=One-Click"}
+    ago(31); assert A.send_reminders() == 1
+    ago(31); assert A.send_reminders() == 1
+    ago(31); assert A.send_reminders() == 0 and row("wren")["news_n"] == 3          # three in a row, then quiet
+    h = {"X-CSRF": re.search(r'data-csrf="([0-9a-f]+)"', fresh.get("/submit").text).group(1)}
+    assert fresh.post("/api/draft", json={"title": "after a reminder", "content": trace("reminded")}, headers=h).status_code == 200
+    assert row("wren")["news_n"] == 0 and real() - row("wren")["news_at"] < 60 and A.send_reminders() == 0
+    ago(31); posted.clear(); assert A.send_reminders() == 1
+    # the link in it: opening it changes nothing, the button stops the mails, and so does a mail program's own button
+    assert "Stop reminders and news to new@example.org?" in anon.get(stop).text and row("wren")["email_news"] == 1
+    assert "We won't send reminders or news" in anon.post("/unsubscribe", data={"t": stop.split("t=")[1]}).text
+    assert row("wren")["email_news"] == 0 and row("wren")["email"] == "new@example.org"
+    ago(31); assert A.send_reminders() == 0
+    fresh.post("/user/email", data={"csrf": csrf, "email": "new@example.org", "news": "yes"})
+    assert anon.post(stop, data={"List-Unsubscribe": "One-Click"}).status_code == 200 and row("wren")["email_news"] == 0
+    assert "nothing to stop" in anon.get("/unsubscribe?t=stop.1.0.abc").text
+
+    # news goes to the people who ticked the box, and only when it's told to send
+    import news
+    fresh.post("/user/email", data={"csrf": csrf, "email": "new@example.org", "news": "yes"})
+    body = os.path.join(tempfile.mkdtemp(), "news.txt")
+    open(body, "w").write("The data is on Hugging Face now.\n")
+    posted.clear()
+    assert news.main(["An update", body]) == 0 and not posted
+    assert news.main(["An update", body, "--to", "me@example.org"]) == 0 and posted.pop()[0] == "me@example.org"
+    monkeypatch.setattr(news.time, "sleep", lambda s: None)
+    assert news.main(["An update", body, "--send"]) == 0
+    assert [m[0] for m in posted] == ["new@example.org"] and "The data is on Hugging Face now." in posted[0][2]
+    assert "/unsubscribe?t=stop." in posted[0][2] and "List-Unsubscribe" in posted[0][3]
+
+    # taking the address off the account
+    r = fresh.post("/user/email", data={"csrf": csrf, "email": ""}, follow_redirects=False)
+    u = row("wren")
+    assert r.headers["location"] == "/account?email=removed#email" and (u["email"], u["email_ok"], u["email_news"]) == (None, 0, 0)
+    assert "nothing to stop" in anon.get(stop).text
+    # nothing about an address is in what the site hands to the cli or shows other people
+    assert "email" not in json.dumps(fresh.get("/api/me").json())
+
+
+def test_mail_goes_to_the_service(monkeypatch):
+    import io, urllib.error
+    import mail as M
+    seen = {}
+    class Answer:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    def urlopen(req, timeout=None):
+        seen.update(url=req.full_url, headers={k.lower(): v for k, v in req.header_items()}, body=json.loads(req.data), timeout=timeout)
+        return Answer()
+    monkeypatch.setattr(M.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(M, "KEY", ""); monkeypatch.setattr(M, "FROM", "")
+    assert not M.on() and M.send("a@example.org", "s", "t") is False and not seen    # off: nothing leaves
+    monkeypatch.setattr(M, "KEY", "re_test"); monkeypatch.setattr(M, "FROM", "commontraces <noreply@example.org>")
+    assert M.on() and M.send("a@example.org", "Subject", "Text", {"List-Unsubscribe": "<https://x/y>"}) is True
+    assert seen["url"] == "https://api.resend.com/emails" and seen["headers"]["authorization"] == "Bearer re_test"
+    assert seen["headers"]["user-agent"] == "commontraces-site/1" and seen["timeout"] == 15
+    assert seen["body"] == {"from": "commontraces <noreply@example.org>", "to": ["a@example.org"], "subject": "Subject", "text": "Text",
+                            "headers": {"List-Unsubscribe": "<https://x/y>"}}
+    # a refusal is logged by its name, without the address, and nothing is raised
+    def refuse(req, timeout=None):
+        raise urllib.error.HTTPError(req.full_url, 422, "no", {}, io.BytesIO(b'{"name": "validation_error", "message": "bad a@example.org"}'))
+    monkeypatch.setattr(M.urllib.request, "urlopen", refuse)
+    err = io.StringIO()
+    monkeypatch.setattr(M.sys, "stderr", err)
+    assert M.send("a@example.org", "s", "t") is False
+    assert err.getvalue() == "mail: the service answered 422 validation_error\n"
+    def down(req, timeout=None):
+        raise OSError("unreachable")
+    monkeypatch.setattr(M.urllib.request, "urlopen", down)
+    assert M.send("a@example.org", "s", "t") is False and "example.org" not in err.getvalue()

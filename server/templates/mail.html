@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}{{ title }} | {{ site }}{% endblock %}
+{% block robots %}<meta name="robots" content="noindex"><meta name="referrer" content="no-referrer">{% endblock %}
+{% block main %}
+<h2>{{ title }}</h2>
+{% if err %}<p class="err">{{ err }}</p>{% endif %}
+{% if kind == "forgot" %}
+  {% if sent %}<p>If that account has a confirmed email, a link is on its way. It works for one hour.</p>
+  <p class="dim">Nothing after a few minutes? Check your spam folder. Without a confirmed email, an account can't be reset.</p>
+  {% else %}<form method="post" action="/forgot">
+  <p>Username or email:</p>
+  <p><input name="who" autocomplete="username" size="28" required> <button>send me a link</button></p></form>
+  <p class="dim">This only works if your account has a confirmed email.</p>{% endif %}
+{% elif kind == "reset" %}
+  {% if u %}<form method="post" action="/reset"><input type="hidden" name="t" value="{{ t }}">
+  <p>A new password for the account {{ u.name }}:</p>
+  <p><input name="new" type="password" placeholder="8+ characters" autocomplete="new-password" size="28" required> <button>set password</button></p></form>
+  <p class="dim">This logs you out of your other browsers. Machines you logged in with <code>commontraces login</code> stay logged in; your page lists them.</p>
+  {% else %}<p>This link is too old, or it has been used. <a href="/forgot">Ask for a new one</a>.</p>{% endif %}
+{% elif kind == "confirm" %}
+  {% if done %}<p>{{ u.email }} is confirmed for the account {{ u.name }}.</p>
+  <p><a href="/account">Your page</a></p>
+  {% elif u %}<form method="post" action="/confirm"><input type="hidden" name="t" value="{{ t }}">
+  <p>Confirm {{ u.email }} for the account {{ u.name }}?</p>
+  <p><button>confirm</button></p></form>
+  {% else %}<p>This link is too old, or the address on the account has changed since it was sent. You can send a new one from <a href="/account">your page</a>.</p>{% endif %}
+{% elif kind == "stop" %}
+  {% if done %}<p>Done. We won't send reminders or news to {{ u.email }} any more.</p>
+  <p class="dim">The address stays on your account for resetting your password. You can take it off from <a href="/account">your page</a>.</p>
+  {% elif u %}<form method="post" action="/unsubscribe"><input type="hidden" name="t" value="{{ t }}">
+  <p>Stop reminders and news to {{ u.email }}?</p>
+  <p><button>stop these emails</button></p></form>
+  {% else %}<p>This link doesn't match an address on an account any more, so there's nothing to stop.</p>{% endif %}
+{% endif %}
+{% endblock %}

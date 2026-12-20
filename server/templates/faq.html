@@ -18,14 +18,17 @@
 <p>No. A trace never shows the username that uploaded it, on the web viewer or in the data bucket. Only you can see which traces you have uploaded. Feedback you leave on other people's traces does show your username.</p>
 <p>Your account still records which traces are yours, so that you can find them and delete them. If you'd rather it didn't, you can publish anonymously: tick the box on the draft, or mark the draft when you upload it with <code>commontraces upload --anonymous</code>. When an anonymous trace goes public we remove your account from it in our database. After that we can't tell it's yours, so it isn't in your list and you can't delete it.</p>
 
-<h2 id="closed-models"><a href="#closed-models">Won't this help closed models too?</a></h2>
+{% if mail_on %}<h2 id="email"><a href="#email">Do I need to give an email?</a></h2>
+<p>No. An account is a username and password. If you add and confirm an email, we only use it for password resets. If you also tick the box, we send a reminder when you haven't uploaded for a month (at most three in a row) and occasional project news. Your email is never shown on the site or in the dataset, and you can take it off your account from <a href="/account#email">your page</a>.</p>
+
+{% endif %}<h2 id="closed-models"><a href="#closed-models">Won't this help closed models too?</a></h2>
 <p>Yes. Anyone can use public data, including closed model labs. However, they already have far more private data than this will ever hold. Open models and academic labs mostly don't, so it matters more to them.</p>
 
 <h2 id="sell"><a href="#sell">How do I know you won't sell my data?</a></h2>
 <p>There'd be nothing to sell. It's public and free the moment you publish it, to us as much as anyone.</p>
 
 <h2 id="remind"><a href="#remind">How do I remind myself to keep sharing?</a></h2>
-<p><code>commontraces remind on</code> adds a note to Claude Code, Codex and Antigravity. When you start a session and some finished sessions look safe to share, you see one line saying how many. It uploads nothing, and <code>commontraces remind off</code> takes it out again.</p>
+<p><code>commontraces remind on</code> adds a note to Claude Code, Codex and Antigravity. When you start a session and some finished sessions look safe to share, you see one line saying how many. It uploads nothing, and <code>commontraces remind off</code> takes it out again.{% if mail_on %} If you'd rather get an email when you haven't uploaded for a month, tick the box on <a href="/account#email">your page</a>.{% endif %}</p>
 
 <h2 id="cleaning"><a href="#cleaning">How does the cleaning work?</a></h2>
 <p>Our upload CLI runs two cleaning passes to preserve your privacy and prevent leaked credentials and personal information. Both passes run locally on your computer.</p>

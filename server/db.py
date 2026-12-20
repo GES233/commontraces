@@ -158,7 +158,9 @@ MIGRATE = (("users", "show_stats", "integer default 0"), ("users", "show_traces"
            ("items", "cli_privacy", "text"), ("items", "anonymous", "integer default 0"),
            ("items", "n_images", "integer default 0"), ("items", "prompts", "text"), ("items", "auto", "integer default 0"),
            ("items", "n_turns", "integer"), ("items", "n_tokens", "integer"),
-           ("users", "auto_from", "double precision"), ("users", "anon_traces", "integer default 0"))
+           ("users", "auto_from", "double precision"), ("users", "anon_traces", "integer default 0"),
+           ("users", "email", "text"), ("users", "email_ok", "integer default 0"), ("users", "email_news", "integer default 0"),
+           ("users", "news_at", "double precision"), ("users", "news_n", "integer default 0"))
 
 
 class Tx:

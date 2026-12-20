@@ -5,13 +5,16 @@
 <form method="post" action="/login"><h2>Log in</h2><input type="hidden" name="next" value="{{ next }}">
   <p><input name="name" placeholder="username" autocomplete="username" required></p>
   <p><input name="pw" type="password" placeholder="password" autocomplete="current-password" required></p>
-  <button>log in</button></form>
+  <button>log in</button>{% if mail_on %}
+  <p class="dim"><a href="/forgot">Forgot your password?</a></p>{% endif %}</form>
 <form method="post" action="/signup" id="signup"><h2>Create account</h2><input type="hidden" name="next" value="{{ next }}">
   <p><input name="name" placeholder="username" autocomplete="username" required></p>
   <p><input name="pw" type="password" placeholder="password, 8+ characters" autocomplete="new-password" required></p>
+  {% if mail_on %}<p><input name="email" type="email" placeholder="email (optional)" autocomplete="email"></p>
+  <p><label><input type="checkbox" name="news" value="yes"> Email me a reminder if I haven't uploaded in a month, and occasional project news.</label></p>{% endif %}
   {% if turnstile %}<div class="cf-turnstile" data-sitekey="{{ turnstile }}"></div>
   <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>{% endif %}
   <button>create account</button>
-  <p class="dim">We don't collect email addresses, so we can't reset a forgotten password. Your username shows on feedback you leave. It shows on traces you share only if you turn that on in your profile.</p></form>
+  <p class="dim">{% if mail_on %}You don't need an email. If you add one, we only use it for password resets unless you tick the box.{% else %}We don't collect email addresses, so we can't reset a forgotten password.{% endif %} Your username shows on feedback you leave, never on traces you share.</p></form>
 </div>
 {% endblock %}

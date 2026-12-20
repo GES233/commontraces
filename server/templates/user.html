@@ -18,10 +18,16 @@
     <form class="inline" method="post" action="/user/token/{{ t.id }}/revoke"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">remove</button></form></div>
   {% else %}<span class="dim">None yet. Run <code>commontraces login</code> on the machine with your traces.</span>{% endfor %}
   <div class="dim">Machines that can upload drafts as you and publish them. <form class="inline" method="post" action="/user/token"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">Make a token by hand</button></form> for CI or other places where login won't work.</div></td></tr>
-<tr><td>password</td><td><form method="post" action="/user/password"><input type="hidden" name="csrf" value="{{ csrf }}">
+{% if mail_on %}<tr id="email"><td>email</td><td><form method="post" action="/user/email"><input type="hidden" name="csrf" value="{{ csrf }}">
+  <input name="email" type="email" value="{{ u.email or '' }}" placeholder="email (optional)" autocomplete="email" size="26">
+  <input name="pw" type="password" placeholder="current password (for a new email)" autocomplete="current-password" size="31"> <button>save</button>
+  <div><label><input type="checkbox" name="news" value="yes"{% if u.email_news %} checked{% endif %}> Email me a reminder if I haven't uploaded in a month, and occasional project news.</label></div></form>
+  <div class="dim">{% if email_note == 'removed' %}<b>The address is off your account.</b> {% elif email_note == 'saved' %}<b>Saved.</b> {% endif %}{% if not u.email %}You don't need one. With a confirmed email you can reset your password if you forget it. It's never shown on the site or in the dataset.{% elif not u.email_ok %}{% if email_note == 'sent' %}<b>We sent a confirmation link to {{ u.email }}.</b>{% else %}Not confirmed yet. Open the link we sent to {{ u.email }}.{% endif %} We send nothing else there until you open it.
+    <form class="inline" method="post" action="/user/email/again"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">Send the link again</button></form>{% else %}Confirmed. We use it for password resets{% if u.email_news %}, and for the reminder and news you asked for{% endif %}. To remove it, clear the field and save.{% endif %}</div></td></tr>
+{% endif %}<tr><td>password</td><td><form method="post" action="/user/password"><input type="hidden" name="csrf" value="{{ csrf }}">
   <input name="old" type="password" placeholder="current password" autocomplete="current-password" required>
   <input name="new" type="password" placeholder="new password, 8+ characters" autocomplete="new-password" required> <button>change</button></form>
-  <div class="dim">{% if changed %}<b>Password changed.</b> {% endif %}Changing it logs you out of your other browsers. We don't collect email addresses, so we can't reset a forgotten password.</div></td></tr>{% endif %}
+  <div class="dim">{% if changed %}<b>Password changed.</b> {% endif %}Changing it logs you out of your other browsers. {% if mail_on %}If you forget it, a confirmed email on your account is the only way to reset it.{% else %}We don't collect email addresses, so we can't reset a forgotten password.{% endif %}</div></td></tr>{% endif %}
 </table>
 {% if flagged is not none %}
 <h2>Flagged and hidden</h2>

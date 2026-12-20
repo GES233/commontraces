@@ -48,6 +48,10 @@ input, select, textarea { font: inherit; background: var(--bg); color: var(--fg)
 .err { color: var(--bad); }
 .kv td { padding: 3px 12px 3px 0; vertical-align: top; }
 .kv td:first-child { color: var(--dim); }
+/* On a narrow screen the table keeps to the page, and the fields in it shrink to fit. */
+.kv { table-layout: fixed; width: 100%; max-width: 760px; } .kv td:first-child { width: 130px; }
+@media (max-width: 500px) { .kv td:first-child { width: 78px; } }
+.kv td { overflow-wrap: anywhere; } .kv input:not([type=checkbox]), .kv textarea { max-width: 100%; box-sizing: border-box; }
 .cols { display: flex; gap: 48px; flex-wrap: wrap; }
 .board td { padding: 2px 10px 2px 0; } .num { text-align: right; }
 .faq h2 { margin-top: 20px; scroll-margin-top: 10px; } .faq p { margin: 4px 0 10px; max-width: 680px; }

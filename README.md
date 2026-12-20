@@ -210,6 +210,7 @@ That uses SQLite and a local folder. For production:
 - **The index:** with `CP_PUBLIC_URL` set, the site writes `exports/index.jsonl.gz` once a day, and again a few minutes after a trace is published, deleted or hidden. To run it from cron instead, set `CP_EXPORT_HOURS=0` and schedule `python export.py`.
 - **Moderation:** the first account to sign up is the admin. Its account page lists flagged and hidden traces. An admin can hide a trace at once, put a hidden one back, and delete any trace or feedback.
 - **Bot check (optional):** set `CP_TURNSTILE_SITEKEY` and `CP_TURNSTILE_SECRET` to add Cloudflare Turnstile to sign-up.
+- **Email (optional):** set `CP_RESEND_KEY` to a [Resend](https://resend.com) API key and `CP_MAIL_FROM` to an address on a domain Resend has verified, such as `commontraces <noreply@example.org>`. Sign-up then offers an optional email field. A confirmed email can reset a forgotten password. People who tick the box get a reminder after a month without an upload, three in a row at most, and `python server/news.py "Subject" body.txt` mails them project news. Without both settings the site never asks for an email.
 
 The server checks every upload for secrets again and refuses any that still match. It never sees your original file, and it sends what you upload to no model.
 

@@ -29,6 +29,7 @@ ROOT = Path(__file__).parent
 sys.path.insert(0, str(ROOT.parent / "cli"))
 import commontraces as ct  # noqa: E402  (the cli's redaction rules and importers)
 import db as dblib  # noqa: E402
+import mail  # noqa: E402
 import storage  # noqa: E402
 
 DATA = Path(os.environ.get("CP_DATA_DIR", ROOT / "data"))
@@ -227,6 +228,7 @@ def render(request: Request, name: str, c, **ctx):
                site_url=site_url(request), v=STATIC_V, csrf=csrf_for(request.cookies.get("s", "")) if u else "",
                turnstile=TURNSTILE_SITEKEY, agent_prompt=agent_prompt(request),
                uv_install="uv tool install " + ("commontraces" if PYPI_OK else f"{site_url(request)}/dl/{WHEEL_NAME}"),
+               mail_on=mail.on(),
                path=request.url.path)
     return tpl.TemplateResponse(request, name, ctx)
 
@@ -519,7 +521,7 @@ def _housekeeping():
     index is rewritten daily, and a few minutes after a trace is published, deleted or
     hidden, so a takedown reaches it too."""
     global SOURCE_OK, PYPI_OK
-    exported = 0.0
+    exported = reminded = 0.0
     try:  # the one big file from before there was an index; it would keep deleted traces around
         store.delete("exports/all.jsonl.gz")
     except Exception:
@@ -545,6 +547,14 @@ def _housekeeping():
                     print(f"removed {gone} abandoned uploads", file=sys.stderr, flush=True)
         except Exception as e:  # the next round tries again
             print(f"cleanup failed: {e!r}", file=sys.stderr, flush=True)
+        if time.time() - reminded >= 3300:  # this loop also wakes after a takedown; reminders keep to once an hour
+            reminded = time.time()
+            try:
+                sent = send_reminders()
+                if sent:
+                    print(f"sent {sent} reminder{'' if sent == 1 else 's'}", file=sys.stderr, flush=True)
+            except Exception as e:
+                print(f"reminders failed: {type(e).__name__}", file=sys.stderr, flush=True)
         if PUBLIC_URL and EXPORT_HOURS > 0 and (_export_due.is_set() or time.time() - exported >= EXPORT_HOURS * 3600):
             _export_due.clear()
             try:
@@ -582,7 +592,8 @@ def user(request: Request, name: str):
             stats["tokens_about"] = ct.how_big(stats["tokens"])
         return render(request, "user.html", c, u=u, items=items, drafts=drafts, stats=stats, own=own, tokens=tokens, flagged=flagged,
                       steps=start_steps(c, u) if own else None,
-                      changed=own and request.query_params.get("changed") == "password")
+                      changed=own and request.query_params.get("changed") == "password",
+                      email_note=request.query_params.get("email") if own else None)
 
 
 def asked_of(it) -> list:
@@ -793,13 +804,17 @@ def human(token: str, ip: str) -> bool:
 
 @app.post("/signup")
 def signup(request: Request, name: str = Form(...), pw: str = Form(...), next: str = Form("/"),
+           email: str = Form(""), news: str = Form(""),
            cf_turnstile_response: str = Form("", alias="cf-turnstile-response")):
     ip = client_ip(request)
     name = name.strip()
+    email = email.strip() if mail.on() else ""  # with no way to send mail, the form doesn't ask and nothing is kept
     if not NAME_RX.match(name):
         return login_error("names are 2-20 letters, digits, - or _", next)
     if len(pw) < 8:
         return login_error("use at least 8 characters for the password", next)
+    if email and not good_email(email):
+        return login_error("that doesn't look like an email address. Leave it empty if you'd rather not give one", next)
     if limited("signup:" + ip, 5, 86400):
         return login_error("too many new accounts from here today", next)
     if not human(cf_turnstile_response, ip):
@@ -808,8 +823,10 @@ def signup(request: Request, name: str = Form(...), pw: str = Form(...), next: s
         if c.execute("select 1 from users where lower(name)=lower(?)", (name,)).fetchone():
             return login_error("that name is taken", next)
         first = c.execute("select count(*) from users").fetchone()[0] == 0
-        uid = c.execute("insert into users(name, pw, created, is_admin) values(?,?,?,?) returning id",
-                        (name, hash_pw(pw), time.time(), int(first))).fetchone()["id"]
+        uid = c.execute("insert into users(name, pw, created, is_admin, email, email_news) values(?,?,?,?,?,?) returning id",
+                        (name, hash_pw(pw), time.time(), int(first), email or None, int(bool(email and news)))).fetchone()["id"]
+        if email and mail_room(request, uid, email):  # past the limit, the account page can send the link later
+            send_confirm(request, c.execute("select * from users where id=?", (uid,)).fetchone())
         # New accounts land on their own page, which walks them through the first upload.
         return start_session(c, uid, next if next.startswith("/device") else "/account")
 
@@ -821,6 +838,255 @@ def logout(request: Request):
     r = RedirectResponse("/", 303)
     r.delete_cookie("s")
     return r
+
+# ---------------------------------------------------------------------------
+# email, which nobody has to give
+#
+# An account can have an address on it. Once its owner has confirmed it, the site
+# sends a link there when they forget their password, and, only if they ticked the
+# box, a reminder after a month without an upload, and news about the project. It is never shown.
+#
+# The links in these mails are signed with the site's secret and kept nowhere. Each
+# is tied to the thing it changes, so it stops working once it has done its job.
+# ---------------------------------------------------------------------------
+EMAIL_RX = re.compile(r"^[^@\s<>\"',;]+@[^@\s<>\"',;]+\.[^@\s<>\"',;.]{2,}$")
+MAIL_LIFE = {"confirm": 3 * 86400, "reset": 3600, "stop": 0}  # how long a mailed link works; 0 is for good
+REMIND_EVERY = 30 * 86400  # a reminder goes out this long after the last upload, or the last reminder
+REMIND_TIMES = 3           # and after this many in a row with no upload in between, they stop
+REMIND_BATCH = 2           # reminders per hourly round, which leaves half of a 100-a-day mail plan for links people wait on
+
+
+def good_email(email: str) -> bool:
+    return len(email) <= 254 and bool(EMAIL_RX.match(email))
+
+
+def _mail_mac(kind: str, u, exp: int) -> str:
+    # A reset link dies when the password changes. The others die when the address does.
+    bound = u["pw"] if kind == "reset" else (u["email"] or "").lower()
+    return hmac.new(SECRET.encode(), f"{kind}.{u['id']}.{exp}.{bound}".encode(), "sha256").hexdigest()[:40]
+
+
+def mail_token(kind: str, u) -> str:
+    exp = int(time.time()) + MAIL_LIFE[kind] if MAIL_LIFE[kind] else 0
+    return f"{kind}.{u['id']}.{exp}.{_mail_mac(kind, u, exp)}"
+
+
+def mail_user(c, kind: str, tok: str):
+    """The account a mailed link is for. None when the link is wrong, too old, or has
+    already done what it was for."""
+    parts = tok.split(".")
+    if len(parts) != 4 or parts[0] != kind or not (parts[1].isdigit() and parts[2].isdigit()) or len(parts[1]) > 12 or len(parts[2]) > 12:
+        return None
+    exp = int(parts[2])
+    if bool(exp) != bool(MAIL_LIFE[kind]) or (exp and exp < time.time()):
+        return None
+    u = c.execute("select * from users where id=?", (int(parts[1]),)).fetchone()
+    if not u or not u["email"] or (kind == "reset" and not u["email_ok"]):
+        return None
+    return u if hmac.compare_digest(parts[3], _mail_mac(kind, u, exp)) else None
+
+
+def mail_out(to: str, subject: str, text: str, headers: dict | None = None):
+    """Hand a message to the mail service without making the visitor wait for it."""
+    threading.Thread(target=mail.send, args=(to, subject, text, headers), daemon=True).start()
+
+
+def confirm_mail(base: str, u) -> tuple[str, str]:
+    also = (" Because you ticked the box, we'll also send a reminder if you haven't uploaded in a month, and occasional project news."
+            if u["email_news"] else "")
+    return (f"Confirm your email for {SITE_NAME}",
+            f"Someone, probably you, added this address to the {SITE_NAME} account \"{u['name']}\".\n\n"
+            f"To confirm it, open this link:\n{base}/confirm?t={mail_token('confirm', u)}\n\n"
+            f"We'll use this address for password resets.{also}\n\n"
+            "The link works for three days. If this wasn't you, do nothing, and we won't use the address.\n")
+
+
+def reset_mail(base: str, u) -> tuple[str, str]:
+    return (f"Reset your {SITE_NAME} password",
+            f"Someone, probably you, asked to reset the password for the {SITE_NAME} account \"{u['name']}\".\n\n"
+            f"To choose a new password, open this link:\n{base}/reset?t={mail_token('reset', u)}\n\n"
+            "The link works once, for one hour. If this wasn't you, do nothing, and your password stays as it is.\n")
+
+
+def stop_link(base: str, u) -> tuple[str, dict]:
+    """The link that ends the reminders and news for one address, and the headers that
+    put a mail program's own unsubscribe button on it."""
+    link = f"{base}/unsubscribe?t={mail_token('stop', u)}"
+    return link, {"List-Unsubscribe": f"<{link}>", "List-Unsubscribe-Post": "List-Unsubscribe=One-Click"}
+
+
+def reminder_mail(base: str, u) -> tuple[str, str, dict]:
+    link, headers = stop_link(base, u)
+    return (f"A reminder from {SITE_NAME}",
+            f"You haven't uploaded to {SITE_NAME} in a month, and you asked for a reminder.\n\n"
+            "If you have coding-agent sessions to share, run `commontraces` and pick some. "
+            "They upload as private drafts, and nothing is public until you publish it.\n\n"
+            f"To stop these emails, open this link:\n{link}\n", headers)
+
+
+def mail_room(request: Request, uid: int, email: str) -> bool:
+    """Whether one more link may be mailed now. There's a limit for each account, for each
+    address and for each visitor, so the site can't be used to fill someone's inbox."""
+    to = hashlib.sha256(email.lower().encode()).hexdigest()[:16]
+    return not (limited(f"mail:{uid}", 5, 3600) or limited("mailto:" + to, 5, 3600)
+                or limited("mailfrom:" + client_ip(request), 10, 3600))
+
+
+def send_confirm(request: Request, u):
+    mail_out(u["email"], *confirm_mail(site_url(request), u))
+
+
+def reminders_due(c) -> list:
+    """Take the accounts whose reminder is due, marking each one reminded as it's taken,
+    so a second round, or a second copy of the server, doesn't take it again."""
+    now = time.time()
+    rows = c.execute("""select * from users where email_ok=1 and email_news=1 and email is not null and news_at is not null
+        and news_at < ? and coalesce(news_n, 0) < ? order by news_at limit ?""",
+                     (now - REMIND_EVERY, REMIND_TIMES, REMIND_BATCH)).fetchall()
+    return [u for u in rows if c.execute("update users set news_at=?, news_n=coalesce(news_n, 0)+1 where id=? and news_at < ?",
+                                         (now, u["id"], now - REMIND_EVERY)).rowcount]
+
+
+def send_reminders() -> int:
+    base = os.environ.get("CP_SITE_URL", "").rstrip("/")  # there's no request here to read the address from
+    if not (mail.on() and base):
+        return 0
+    with db() as c:
+        due = reminders_due(c)
+    return sum(mail.send(u["email"], *reminder_mail(base, u)) for u in due)
+
+
+def mail_page(request: Request, c, kind: str, title: str, **ctx):
+    r = render(request, "mail.html", c, kind=kind, title=title, **ctx)
+    r.headers["Referrer-Policy"] = "no-referrer"  # these addresses hold a link from a mail
+    r.headers["Cache-Control"] = "no-store"
+    return r
+
+
+@app.post("/user/email")
+def set_email(request: Request, email: str = Form(""), news: str = Form(""), pw: str = Form(""), csrf: str = Form("")):
+    """Put an address on your account, change it, or take it off. A new address needs
+    your password, since whoever holds the address can reset it."""
+    if not mail.on():
+        raise HTTPException(404)
+    with db() as c:
+        u = require_user(request, c, csrf)
+        email = email.strip()
+        if not email:
+            c.execute("update users set email=null, email_ok=0, email_news=0, news_at=null, news_n=0 where id=?", (u["id"],))
+            return RedirectResponse("/account?email=removed#email", 303)
+        if email.lower() == (u["email"] or "").lower():  # the same address: only the box changed
+            c.execute("update users set email_news=?, news_at=?, news_n=0 where id=?", (int(bool(news)), time.time(), u["id"]))
+            return RedirectResponse("/account?email=saved#email", 303)
+        if not good_email(email):
+            raise HTTPException(400, "that doesn't look like an email address")
+        if limited("pw:" + client_ip(request), 10, 3600):
+            raise HTTPException(429, "too many tries, wait an hour")
+        if not check_pw(pw, u["pw"]):
+            raise HTTPException(400, "changing the address takes your current password, and that isn't it")
+        if not mail_room(request, u["id"], email):
+            raise HTTPException(429, "we've sent a few emails already; try again in an hour")
+        c.execute("update users set email=?, email_ok=0, email_news=?, news_at=?, news_n=0 where id=?",
+                  (email, int(bool(news)), time.time(), u["id"]))
+        send_confirm(request, c.execute("select * from users where id=?", (u["id"],)).fetchone())
+        return RedirectResponse("/account?email=sent#email", 303)
+
+
+@app.post("/user/email/again")
+def email_again(request: Request, csrf: str = Form("")):
+    with db() as c:
+        u = require_user(request, c, csrf)
+        if mail.on() and u["email"] and not u["email_ok"]:
+            if not mail_room(request, u["id"], u["email"]):
+                raise HTTPException(429, "we've sent a few emails already; try again in an hour")
+            send_confirm(request, u)
+        return RedirectResponse("/account?email=sent#email", 303)
+
+
+# Opening a link from a mail only shows a page with a button. Mail programs and
+# scanners open links by themselves, and that mustn't confirm or stop anything.
+@app.get("/confirm", response_class=HTMLResponse)
+def confirm_page(request: Request, t: str = ""):
+    with db() as c:
+        u = mail_user(c, "confirm", t)
+        return mail_page(request, c, "confirm", "Confirm your email", t=t, u=u, done=bool(u and u["email_ok"]))
+
+
+@app.post("/confirm", response_class=HTMLResponse)
+def confirm(request: Request, t: str = Form("")):
+    with db() as c:
+        u = mail_user(c, "confirm", t)
+        if u and not u["email_ok"]:
+            c.execute("update users set email_ok=1, news_at=?, news_n=0 where id=?", (time.time(), u["id"]))
+        return mail_page(request, c, "confirm", "Confirm your email", t=t, u=u, done=bool(u))
+
+
+@app.get("/unsubscribe", response_class=HTMLResponse)
+def unsubscribe_page(request: Request, t: str = ""):
+    with db() as c:
+        return mail_page(request, c, "stop", "Stop these emails", t=t, u=mail_user(c, "stop", t), done=False)
+
+
+@app.post("/unsubscribe", response_class=HTMLResponse)
+def unsubscribe(request: Request, t: str = "", form_t: str = Form("", alias="t")):
+    """The button on that page, and the unsubscribe button of a mail program, which posts
+    to the address in the mail's List-Unsubscribe header with the link's own query."""
+    with db() as c:
+        u = mail_user(c, "stop", form_t or t)
+        if u:
+            c.execute("update users set email_news=0 where id=?", (u["id"],))
+        return mail_page(request, c, "stop", "Stop these emails", t="", u=u, done=bool(u))
+
+
+@app.get("/forgot", response_class=HTMLResponse)
+def forgot_page(request: Request, sent: str = "", err: str = ""):
+    if not mail.on():
+        raise HTTPException(404)
+    with db() as c:
+        return mail_page(request, c, "forgot", "Reset your password", sent=bool(sent), err=err)
+
+
+@app.post("/forgot")
+def forgot(request: Request, who: str = Form("")):
+    """Send a reset link to the confirmed address of the account named, or of the accounts
+    with that address. The answer is the same whether or not there is one, so this
+    can't be used to find out who has an account."""
+    if not mail.on():
+        raise HTTPException(404)
+    if limited("forgot:" + client_ip(request), 5, 3600):
+        return RedirectResponse("/forgot?" + urllib.parse.urlencode({"err": "too many tries from here, wait an hour"}), 303)
+    who = who.strip()[:254]
+    with db() as c:
+        col = "email" if "@" in who else "name"
+        rows = c.execute(f"select * from users where lower({col})=lower(?) and email_ok=1 and email is not null limit 3", (who,)).fetchall() if who else []
+        for u in rows:
+            if mail_room(request, u["id"], u["email"]):
+                mail_out(u["email"], *reset_mail(site_url(request), u))
+    return RedirectResponse("/forgot?sent=1", 303)
+
+
+@app.get("/reset", response_class=HTMLResponse)
+def reset_page(request: Request, t: str = ""):
+    with db() as c:
+        return mail_page(request, c, "reset", "Choose a new password", t=t, u=mail_user(c, "reset", t))
+
+
+@app.post("/reset")
+def reset(request: Request, t: str = Form(""), new: str = Form("")):
+    """Set a new password from a mailed link. Every browser is logged out but this one.
+    Machines logged in with `commontraces login` keep their tokens, as when a password
+    is changed from the account page."""
+    if limited("pw:" + client_ip(request), 10, 3600):
+        raise HTTPException(429, "too many tries, wait an hour")
+    with db() as c:
+        u = mail_user(c, "reset", t)
+        if not u:
+            return mail_page(request, c, "reset", "Choose a new password", t="", u=None)
+        if len(new) < 8:
+            return mail_page(request, c, "reset", "Choose a new password", t=t, u=u, err="use at least 8 characters for the password")
+        c.execute("update users set pw=? where id=?", (hash_pw(new), u["id"]))
+        c.execute("delete from sessions where user_id=?", (u["id"],))
+        return start_session(c, u["id"], "/account?changed=password")
 
 
 # ---------------------------------------------------------------------------
@@ -1184,6 +1450,8 @@ async def api_draft(request: Request):
              int(d.get("anonymous") is True), n_images, prompts, int(auto), n_turns, n_tokens)).fetchone()["id"]
         if auto and not u["auto_from"]:
             c.execute("update users set auto_from=? where id=?", (time.time(), u["id"]))
+        if u["email_news"]:  # someone who just uploaded doesn't need reminding for a month
+            c.execute("update users set news_at=?, news_n=0 where id=?", (time.time(), u["id"]))
         return {"id": iid, "review_url": f"/item/{iid}"}
 
 
