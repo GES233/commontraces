@@ -563,7 +563,12 @@ def test_the_prompt_for_agents():
     assert p.status_code == 200 and "__SITE__" not in p.text and "/skill.md" in p.text and "wait for my OK" in p.text
     import html
     # the FAQ and the upload page show it; the steps on the front page have the one for an installed cli
-    assert p.text.strip() in html.unescape(c.get("/faq").text)
+    faq = c.get("/faq").text
+    assert p.text.strip() in html.unescape(faq)
+    # every question in the FAQ has an address of its own, and links to it
+    heads = re.findall(r'<h2 id="([a-z-]+)"><a href="#([a-z-]+)">', faq)
+    assert len(heads) == faq.count("<h2") >= 22 and all(a == b for a, b in heads) and len(set(heads)) == len(heads)
+    assert '<h2 id="delete"><a href="#delete">Can I delete a trace?</a></h2>' in faq
     front = html.unescape(c.get("/").text)
     assert p.text.strip() not in front and "using the installed commontraces CLI" in front and "works over ssh" not in front
     # the README carries the same prompt, with the public address

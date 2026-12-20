@@ -50,7 +50,9 @@ input, select, textarea { font: inherit; background: var(--bg); color: var(--fg)
 .kv td:first-child { color: var(--dim); }
 .cols { display: flex; gap: 48px; flex-wrap: wrap; }
 .board td { padding: 2px 10px 2px 0; } .num { text-align: right; }
-.faq h2 { margin-top: 20px; } .faq p { margin: 4px 0 10px; max-width: 680px; }
+.faq h2 { margin-top: 20px; scroll-margin-top: 10px; } .faq p { margin: 4px 0 10px; max-width: 680px; }
+.faq h2 a { color: inherit; text-decoration: none; } .faq h2 a:hover::after { content: " #"; color: var(--dim); }
+.faq h2:target a::after { content: " #"; color: var(--accent); }
 .faq ol { margin: 4px 0 10px; padding-left: 22px; max-width: 658px; } .faq li { margin: 4px 0; }
 .faq .code { margin: 6px 0 10px; } .faq .code pre { background: var(--soft); border-color: var(--soft); }
 form.search { margin: 4px 0 14px; }
