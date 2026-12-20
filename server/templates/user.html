@@ -19,8 +19,23 @@
 <tr><td>devices</td><td>{% for t in tokens %}<div>{{ t.label }} <span class="dim">added {{ ago(t.created) }}{% if t.last_used %}, last used {{ ago(t.last_used) }}{% endif %} |</span>
     <form class="inline" method="post" action="/user/token/{{ t.id }}/revoke"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">remove</button></form></div>
   {% else %}<span class="dim">None yet. Run <code>commontraces login</code> on the machine with your traces.</span>{% endfor %}
-  <div class="dim">Machines that can upload drafts as you and publish them. <form class="inline" method="post" action="/user/token"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">Make a token by hand</button></form> for CI or other places where login won't work.</div></td></tr>{% endif %}
+  <div class="dim">Machines that can upload drafts as you and publish them. <form class="inline" method="post" action="/user/token"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">Make a token by hand</button></form> for CI or other places where login won't work.</div></td></tr>
+<tr><td>password</td><td><form method="post" action="/user/password"><input type="hidden" name="csrf" value="{{ csrf }}">
+  <input name="old" type="password" placeholder="current password" autocomplete="current-password" required>
+  <input name="new" type="password" placeholder="new password, 8+ characters" autocomplete="new-password" required> <button>change</button></form>
+  <div class="dim">{% if changed %}<b>Password changed.</b> {% endif %}Changing it logs you out of your other browsers. We don't collect email addresses, so we can't reset a forgotten password.</div></td></tr>{% endif %}
 </table>
+{% if flagged is not none %}
+<h2>Flagged and hidden</h2>
+<p class="dim">You're an admin. Open one to put it back or delete it. Three flags hide a trace; "hide" on a trace's page hides it at once.</p>
+<ol class="items">
+{% for it in flagged %}
+<li><a href="/item/{{ it.id }}">{{ it.title }}</a> <b>{{ 'hidden' if it.dead else '' }}</b>
+  <div class="meta">{{ it.flags }} flag{{ '' if it.flags == 1 else 's' }}</div></li>
+{% else %}<p class="dim">Nothing has been flagged.</p>
+{% endfor %}
+</ol>
+{% endif %}
 {% if own or u.show_traces %}
 <h2>{{ 'Your traces' if own else 'Traces' }}</h2>
 {% if own and not u.show_traces %}<p class="dim">Only you see this list.</p>{% endif %}

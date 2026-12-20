@@ -48,7 +48,8 @@ if (-not $Py) {
     New-Item -ItemType Directory -Force -Path $Bin | Out-Null
     $Script = Join-Path $Bin 'commontraces.py'
     Invoke-WebRequest -UseBasicParsing -Uri "$Site/commontraces.py" -OutFile $Script
-    Set-Content -Encoding ASCII -Path (Join-Path $Bin 'commontraces.cmd') -Value "@`"$Py`" `"$Script`" %*"
+    # OEM is the code page cmd.exe reads .cmd files in, so a user folder with an accented name still works.
+    Set-Content -Encoding OEM -Path (Join-Path $Bin 'commontraces.cmd') -Value "@`"$Py`" `"$Script`" %*"
 }
 
 $UserPath = [Environment]::GetEnvironmentVariable('Path', 'User')

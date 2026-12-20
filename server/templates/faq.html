@@ -25,7 +25,7 @@
 <p>We check every upload for key and token patterns and refuse any that still match. If you spot one in a published trace, flag it, and rotate the key. Once something is public, assume someone has it.</p>
 
 <h2>Can I delete a trace?</h2>
-<p>Yes, from the site, at any time. But people may already have downloaded it, and we can't get those copies back.</p>
+<p>Yes, from the site, at any time. It leaves the full download a few minutes later. But people may already have downloaded it, and we can't get those copies back. You can delete feedback you wrote the same way.</p>
 
 <h2>Am I allowed to share my traces?</h2>
 <p>That's on you. Some model providers limit what their outputs can be used for, so read their terms. And don't share work sessions your employer hasn't okayed. Each trace records which agent and model made it, so people can filter by source.</p>
@@ -36,7 +36,7 @@
 
 <h2>How do I keep work or personal sessions out?</h2>
 <p><code>commontraces exclude ~/work</code> keeps every session from that folder out of the list. To go the other way and only list sessions under one folder, use <code>commontraces include ~/oss</code>.</p>
-<p>The cli also rates each session low, medium or high on your machine before anything is sent, and says why. It won't upload a high one unless you insist. The strongest signal is a git repo that visitors can't see. It also reads what you typed for things like "confidential", customer data, a work email address or talk of money, health or family, and it looks for internal hostnames and links into a company's Jira or Slack. Read the draft even if the rating is low.</p>
+<p>The cli also rates each session low, medium or high on your machine before anything is sent, and says why. It won't upload a high one unless you insist. The strongest signal is a git repo that isn't public, even if the session only touched files there. It also reads what you typed for things like "confidential", customer data, a work email address or talk of money, health or family, and it looks for internal hostnames and links into a company's Jira or Slack. Read the draft even if the rating is low.</p>
 <p>To check whether a GitHub or GitLab repo is public, the cli requests its page once without logging in, and remembers the answer for a week. Set <code>COMMONTRACES_OFFLINE=1</code> to skip that request.</p>
 
 <h2>Can my agent do this for me?</h2>
@@ -46,13 +46,13 @@
 <p><code>commontraces login</code> shows a link and a short code. Open the link on any device, check the code matches, and approve it. You don't need a browser on the machine with your traces, so it works over ssh. Each machine gets its own token, which you can remove from <a href="/account">your page</a>.</p>
 
 <h2>Do you review uploads?</h2>
-<p>Not by hand. Every upload has to be a real trace with at least one model reply, can't be a duplicate, and can't look like it holds a secret. After that, feedback and flags sort out what's useful. A review queue would be slow, and it would mean us deciding for everyone what good data is.</p>
+<p>Not by hand. A trace has to be a real session with at least one model reply, and we reject duplicates and anything that looks like it holds a secret. After that, feedback and flags sort out what's useful. A review queue would be slow, and it would mean us deciding for everyone what good data is.</p>
 
 <h2>What makes a good trace?</h2>
 <p>A real task, an honest outcome, and a line on what happened. Failures are as useful as successes, especially if you say where it went wrong. On other people's traces, the most useful thing you can leave is a correction to one step.</p>
 
 <h2>How do you stop spam?</h2>
-<p>Accounts can publish three traces a day in their first week. Any account older than a day can flag a trace, and three flags hide it. Duplicates are refused, and uploads and comments are rate limited.</p>
+<p>New accounts can publish three traces a day in their first week. We reject duplicates and limit how often people can upload or comment. Any account older than a day can flag a trace. Three flags hide it, and an admin can put it back or delete it.</p>
 
 <h2>Can I show what I've contributed?</h2>
 <p>Yes. There are no points or rankings, but your profile can show how many traces you've shared and how much feedback you've left. You can also list your traces there. Both are off until you turn them on. Counts go up when you publish, so someone watching closely could guess which new traces are yours.</p>

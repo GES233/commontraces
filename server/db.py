@@ -2,10 +2,16 @@
 
 Queries are written once with `?` placeholders. Set DATABASE_URL to a
 postgres:// URL to use Postgres; anything else is a SQLite file path.
+
+Postgres connections come from a small pool (CP_DB_POOL, default 8), however
+many requests are being served at once: a hosted pooler only allows so many.
+A connection the server closed while it sat idle is replaced without the
+request noticing.
 """
 from __future__ import annotations
 
 import os
+import queue
 import sqlite3
 import threading
 from pathlib import Path
@@ -40,26 +46,82 @@ class DB:
     def __init__(self, url: str):
         self.url = url
         self.pg = url.startswith(("postgres://", "postgresql://"))
-        self._local = threading.local()
+        self._local = threading.local()  # the connection this thread holds, and how deep it's nested
+        self.dropped: tuple = ()
         if self.pg:
-            import psycopg  # noqa: F401  (optional dependency)
+            import psycopg  # optional dependency
+            self.dropped = (psycopg.OperationalError, psycopg.InterfaceError)
+            size = max(1, int(os.environ.get("CP_DB_POOL", "8") or 8))
+            self._idle: queue.LifoQueue = queue.LifoQueue()
+            self._slots = threading.BoundedSemaphore(size)
 
-    def _conn(self):
-        c = getattr(self._local, "conn", None)
-        if c is not None and self.pg and c.closed:
-            c = None
-        if c is None:
-            if self.pg:
-                import psycopg
-                from psycopg.rows import dict_row
-                c = psycopg.connect(self.url, row_factory=dict_row, prepare_threshold=None)
-            else:
-                Path(self.url).parent.mkdir(parents=True, exist_ok=True)
-                c = sqlite3.connect(self.url, check_same_thread=False)
-                c.row_factory = lambda cur, row: Row(zip([d[0] for d in cur.description], row))
-                c.execute("pragma journal_mode=wal")
-            self._local.conn = c
+    def _open(self):
+        if self.pg:
+            import psycopg
+            from psycopg.rows import dict_row
+            return psycopg.connect(self.url, row_factory=dict_row, prepare_threshold=None, connect_timeout=15)
+        Path(self.url).parent.mkdir(parents=True, exist_ok=True)
+        c = sqlite3.connect(self.url, check_same_thread=False)
+        c.row_factory = lambda cur, row: Row(zip([d[0] for d in cur.description], row))
+        c.execute("pragma journal_mode=wal")
         return c
+
+    def _take(self):
+        """The connection for this thread's transaction. A `with db()` inside another
+        one on the same thread shares it, so a request never holds two."""
+        st = self._local
+        if getattr(st, "depth", 0):
+            st.depth += 1
+            return st.conn
+        if not self.pg:
+            if getattr(st, "conn", None) is None:
+                st.conn = self._open()  # SQLite: one per thread, kept
+        else:
+            if not self._slots.acquire(timeout=30):
+                raise RuntimeError("the database is busy; try again in a moment")
+            try:
+                try:
+                    st.conn = self._idle.get_nowait()
+                except queue.Empty:
+                    st.conn = self._open()
+            except BaseException:
+                self._slots.release()
+                raise
+        st.depth, st.fresh = 1, True  # fresh: nothing has run in this transaction yet
+        return st.conn
+
+    def _reopen(self):
+        """Swap a connection the server dropped for a new one, mid-`with`."""
+        st = self._local
+        try:
+            st.conn.close()
+        except Exception:
+            pass
+        st.conn = self._open()
+        return st.conn
+
+    def _give(self, ok: bool):
+        st = self._local
+        st.depth -= 1
+        if st.depth:
+            return  # the outer `with` commits
+        c = st.conn
+        if not self.pg:
+            c.commit() if ok else c.rollback()
+            return
+        st.conn = None
+        try:
+            c.commit() if ok else c.rollback()
+            self._idle.put(c)
+        except BaseException:
+            try:
+                c.close()
+            except Exception:
+                pass
+            if ok:
+                raise  # a commit that failed is an error; a rollback on a dead connection isn't
+        finally:
+            self._slots.release()
 
     def __call__(self):
         return Tx(self)
@@ -89,23 +151,31 @@ class Tx:
         self.db = db
 
     def __enter__(self):
-        self.raw = self.db._conn()
+        self.raw = self.db._take()
         return self
 
     def __exit__(self, et, ev, tb):
-        if et is None:
-            self.raw.commit()
-        else:
-            self.raw.rollback()
+        self.db._give(et is None)
         return False
 
     def execute(self, sql: str, params=()) -> Cursor:
+        st = self.db._local
         if self.db.pg:
-            cur = self.raw.execute(sql.replace("?", "%s"), params)
+            sql = sql.replace("?", "%s")
+            try:
+                cur = self.raw.execute(sql, params)
+            except self.db.dropped:
+                if not st.fresh:
+                    raise
+                # The server closed this connection while it was idle. Nothing has run on
+                # it in this transaction, so ask again on a new one.
+                self.raw = self.db._reopen()
+                cur = self.raw.execute(sql, params)
             rows = [Row(r) for r in cur.fetchall()] if cur.description else []
         else:
             cur = self.raw.execute(sql, params)
             rows = cur.fetchall() if cur.description else []
+        st.fresh = False
         return Cursor(rows, cur.rowcount)
 
 

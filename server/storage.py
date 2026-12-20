@@ -4,7 +4,9 @@
 The database only holds metadata and a search index; trace bodies are objects,
 gzipped. Drafts live under drafts/ with a random key; published traces move to
 traces/ keyed by content hash. With CP_PUBLIC_URL set, browsers read published
-traces straight from the bucket, so they never pass through the server.
+traces straight from the bucket, and with any bucket they read drafts from it
+through short-lived signed links, so trace files never pass through the server
+on their way out.
 """
 from __future__ import annotations
 
@@ -28,6 +30,16 @@ class LocalStore:
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_suffix(p.suffix + ".tmp")
         tmp.write_bytes(data)
+        tmp.replace(p)
+
+    def put_file(self, key: str, f, content_type: str | None = None):
+        """Like put, from an open file, so a big export never sits in memory."""
+        import shutil
+        p = self._path(key)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(p.suffix + ".tmp")
+        with open(tmp, "wb") as out:
+            shutil.copyfileobj(f, out)
         tmp.replace(p)
 
     def get(self, key: str) -> bytes:
@@ -61,6 +73,10 @@ class S3Store:
             extra["ContentEncoding"] = content_encoding
         self.s3.put_object(Bucket=self.bucket, Key=self._k(key), Body=data, **extra)
 
+    def put_file(self, key: str, f, content_type: str | None = None):
+        """Like put, from an open file, in parts, so a big export never sits in memory."""
+        self.s3.upload_fileobj(f, self.bucket, self._k(key), ExtraArgs={"ContentType": content_type} if content_type else None)
+
     def get(self, key: str) -> bytes:
         return self.s3.get_object(Bucket=self.bucket, Key=self._k(key))["Body"].read()
 
@@ -72,6 +88,13 @@ class S3Store:
         return self.s3.generate_presigned_url(
             "put_object", ExpiresIn=expires,
             Params={"Bucket": self.bucket, "Key": self._k(key), "ContentLength": length, "ContentType": content_type})
+
+    def presign_get(self, key: str, filename: str | None = None, expires: int = 600) -> str:
+        """A short-lived URL to read one private file (a draft) straight from the bucket."""
+        params = {"Bucket": self.bucket, "Key": self._k(key)}
+        if filename:
+            params["ResponseContentDisposition"] = f'attachment; filename="{filename}"'
+        return self.s3.generate_presigned_url("get_object", ExpiresIn=expires, Params=params)
 
     def size(self, key: str) -> int:
         return self.s3.head_object(Bucket=self.bucket, Key=self._k(key))["ContentLength"]

@@ -244,3 +244,61 @@ def test_login_can_finish_in_a_later_command(monkeypatch, capsys):
     ct.main(["--site", site, "login", "--json"])
     state["status"] = 403
     assert ct.token_of(site) is None and "pending" not in ct.load_config()
+
+
+def test_line_separators_inside_strings():
+    # JSON allows U+2028 inside a string, and str.splitlines would cut the line there.
+    text = raw("split on \u2028 and \u2029 and \x85 please")
+    harness, _model, msgs = ct.detect_and_convert(text)
+    assert harness == "claude-code" and "\u2028" in msgs[0]["content"]
+    sts = ct.to_sts(harness, "m", msgs)
+    assert len(ct._lines(sts)) == 3 and ct.scan_secrets(sts) == []
+    assert ct.Redactor().apply_structured(sts).count("\n") == 3
+
+
+def test_half_written_last_line():
+    cut = raw("the agent is still running") + '{"type": "assistant", "mess'
+    assert ct._lines(cut) is None                      # the secret scan never skips a line
+    assert len(ct.detect_and_convert(cut)[2]) == 2     # reading a session does
+
+
+def test_folder_patterns(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    here = ct.short_dir(str(tmp_path))
+    assert ct.folder_arg("work") == here + "/work"
+    assert ct.folder_arg("src/acme-*") == here + "/src/acme-*"      # a relative pattern is under this folder
+    assert ct.folder_arg("*/secret-*") == "*/secret-*"               # a leading * matches anywhere
+    assert ct.folder_matches(str(tmp_path / "src" / "acme-api" / "x"), ct.folder_arg("src/acme-*"))
+    assert not ct.folder_matches(str(tmp_path / "src" / "other"), ct.folder_arg("src/acme-*"))
+    monkeypatch.setattr(ct, "HOME", "/home/jane")
+    assert ct.short_dir("/home/jane/x") == "~/x" and ct.short_dir("/home/janet/x") == "/home/janet/x"
+
+
+def test_repos_a_session_touched(tmp_path, monkeypatch):
+    # It ran in ~, but its commands and output are full of paths into a company repo.
+    import re
+    home = str(tmp_path)
+    monkeypatch.setattr(ct, "HOME", home)
+    monkeypatch.setattr(ct, "_HOME_PATH", re.compile(re.escape(home) + r"[/\\]+[^\s\"'`<>|*?()\[\]{},;:=]+"))
+    company = repo(tmp_path, "git@git.acme-corp.io:pay/billing.git", name="billing")
+    public = repo(tmp_path, "https://github.com/jane/tool.git", license=True, name="tool")
+    said = f"cat {company}/src/export.py and compare it with {public}/README.md and {home}/.cache/x and {home}/notes.txt"
+    assert [r["root"] for r in ct.touched_repos(said)] == [company, public]
+    pv = ct.privacy_check(trace("tidy up", tool=said), folder=home, local=True)
+    assert pv["level"] == "high" and "touches files in ~/billing (a repo on git.acme-corp.io)" in why(pv)
+    assert ct.privacy_check(trace("tidy up", tool=said))["level"] == "low"       # the site never looks at its own disk
+    assert ct.privacy_check(trace("tidy up", tool=said), folder=company, local=True)["reasons"][0]["why"].startswith("it ran in")
+    assert len(ct.privacy_check(trace("tidy up", tool=said), folder=company, local=True)["reasons"]) == 1
+    # A cleaned file has the home path redacted, so prep records the repos and upload rates them again.
+    p = tmp_path / "s.jsonl"
+    p.write_text(raw(said, cwd=home))
+    r = ct.prepare(str(p))
+    assert r["privacy"]["level"] == "high"
+    assert ct.prepare(r["path"])["privacy"]["level"] == "high"
+
+
+def test_login_started_elsewhere_names_the_site(tmp_path, monkeypatch):
+    monkeypatch.delenv("COMMONTRACES_SITE", raising=False)
+    assert ct.site_of() == ct.DEFAULT_SITE
+    ct.save_config({"pending": {"site": "http://localhost:8000", "device_code": "x", "expires": 0}})
+    assert ct.site_of() == "http://localhost:8000" and ct.site_of("http://other") == "http://other"

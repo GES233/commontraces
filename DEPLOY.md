@@ -64,9 +64,9 @@ In Cloudflare, **Turnstile → Add widget** for `commontraces.org`. Note the sit
 4. In Cloudflare, **Rules → Transform Rules → Modify Request Header:** for `commontraces.org`, set the header `X-Origin-Auth` to your `CP_ORIGIN_SECRET`. With that, the app answers only requests that came through Cloudflare, including its own `*.up.railway.app` address, so visitors can't fake the address the rate limits use.
 5. Deploy. **Sign up straight away: the first account becomes the admin.**
 
-## 5. Nightly export
+## 5. The full export
 
-`/dump.jsonl` points at `exports/all.jsonl.gz` in the bucket, which `export.py` writes. In the same Railway project, add a second service from the same repo with the same variables, `RAILWAY_DOCKERFILE_PATH=server/Dockerfile`, start command `python export.py`, and cron schedule `0 6 * * *`.
+Nothing to set up. `/dump.jsonl` points at `exports/all.jsonl.gz` in the bucket. The site writes that file when it starts, once a day after that, and a few minutes after a published trace is deleted or hidden. Look for `export: wrote N items` in the service's logs.
 
 ## Costs, roughly
 

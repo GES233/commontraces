@@ -111,6 +111,7 @@ async function modelValues(text, status) {
 }
 
 let fileText = "";
+const status = (s) => ($("status").textContent = s);
 $("file").addEventListener("change", async (e) => {
   const f = e.target.files[0]; if (!f) return;
   if (f.size > 10 * 1024 * 1024) { $("status").textContent = "That file is over 10 MB."; return; }
@@ -119,7 +120,6 @@ $("file").addEventListener("change", async (e) => {
 
 $("redact").addEventListener("click", async () => {
   const text = fileText || $("paste").value;
-  const status = (s) => ($("status").textContent = s);
   if (!text.trim()) return status("Pick a file or paste something first.");
   $("redact").disabled = true;
   try {

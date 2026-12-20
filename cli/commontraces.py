@@ -28,7 +28,7 @@ import sys
 import urllib.error
 import urllib.request
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 # ---------------------------------------------------------------------------
 # Redaction rules. The server serves these as /rules.json and the browser
@@ -363,15 +363,19 @@ def _msg(role, content="", **kw):
     return m
 
 
-def _lines(raw: str):
+def _lines(raw: str, lenient: bool = False):
+    """JSONL rows, or None if a line isn't JSON. Lines end at "\n" only:
+    str.splitlines also breaks at U+2028 and friends, which JSON allows inside
+    a string. lenient drops a last line that was cut off mid-write."""
+    lines = [ln for ln in raw.split("\n") if ln.strip()]
     out = []
-    for ln in raw.splitlines():
-        ln = ln.strip()
-        if ln:
-            try:
-                out.append(json.loads(ln))
-            except json.JSONDecodeError:
-                return None
+    for i, ln in enumerate(lines):
+        try:
+            out.append(json.loads(ln))
+        except json.JSONDecodeError:
+            if lenient and out and i == len(lines) - 1:
+                break
+            return None
     return out
 
 
@@ -651,7 +655,7 @@ def _swap(t):
 
 def detect_and_convert(raw: str):
     """Return (harness, model, messages). Raises ValueError if unrecognised."""
-    rows = _lines(raw)
+    rows = _lines(raw, lenient=True)  # a session that's still running can end mid-line
     if rows and all(isinstance(r, dict) for r in rows):
         types = {r.get("type") for r in rows}
         if types & {"session_meta", "response_item", "turn_context"}:
@@ -1322,7 +1326,7 @@ def prep(path: str, use_model: bool) -> tuple[str, Redactor, str]:
 # it asks the network is whether the project's repo page is public, and
 # COMMONTRACES_OFFLINE=1 turns that off.
 # ---------------------------------------------------------------------------
-CHECK_VERSION = 3  # bump when the check changes, so cached results are redone
+CHECK_VERSION = 4  # bump when the check changes, so cached results are redone
 FREE_MAIL = {"gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "yahoo.com", "icloud.com",
              "me.com", "proton.me", "protonmail.com", "fastmail.com", "aol.com", "gmx.com", "hey.com", "qq.com",
              "163.com", "users.noreply.github.com", "noreply.github.com", "github.com", "anthropic.com", "openai.com",
@@ -1458,6 +1462,32 @@ def parse_remote(url: str) -> tuple[str, str] | None:
     return (host if "." in host else _ssh_host(host)), path
 
 
+# Paths under your home folder, as they show up in commands, tool arguments and output.
+_HOME_PATH = re.compile(re.escape(HOME) + r"[/\\]+[^\s\"'`<>|*?()\[\]{},;:=]+") if len(HOME) > 1 else None
+
+
+def touched_repos(text: str, skip: str | None = None, limit: int = 400) -> list[dict]:
+    """Git repos under your home folder that a session read or wrote files in,
+    other than the one it ran in. A session started in ~ or in a scratch folder
+    can still be all about a private repo."""
+    if _HOME_PATH is None:
+        return []
+    seen, repos = set(), {}
+    for m in _HOME_PATH.finditer(text):
+        parts = [x for x in re.split(r"[/\\]+", m.group(0)[len(HOME):]) if x][:5]
+        if not parts or parts[0].startswith("."):  # ~/.claude, ~/.cache and the like
+            continue
+        if tuple(parts) in seen:
+            continue
+        if len(seen) >= limit:
+            break
+        seen.add(tuple(parts))
+        r = git_repo(os.path.join(HOME, *parts))
+        if r and r["root"] not in (skip, HOME) and r["root"].startswith(HOME):
+            repos[r["root"]] = r
+    return sorted(repos.values(), key=lambda r: r["root"])
+
+
 _MEMO: dict = {}
 
 
@@ -1488,9 +1518,13 @@ def repo_public(host: str, path: str, cache: dict | None = None) -> bool | None:
     return ans
 
 
-def privacy_check(text: str, folder: str | None = None, cache: dict | None = None) -> dict:
+def privacy_check(text: str, folder: str | None = None, cache: dict | None = None, local: bool = False,
+                  repos: list | None = None) -> dict:
     """Rate a session (its converted text, before redaction) for company and personal
-    information. Returns {"level": low|medium|high, "score", "reasons": [{"kind", "why"}]}."""
+    information. Returns {"level": low|medium|high, "score", "reasons": [{"kind", "why"}]}.
+    local says the text's paths are this machine's, so the repos they point into are
+    rated too; repos names those repos instead, for a cleaned file whose paths are
+    already redacted. The site passes none of these: it never looks at its own disk."""
     reasons, score = [], 0
 
     def add(kind, weight, why):
@@ -1501,26 +1535,35 @@ def privacy_check(text: str, folder: str | None = None, cache: dict | None = Non
     def some(found):  # two examples, shortest first, so the reason says what to look for
         found = sorted(set(found), key=lambda s: (len(s), s))
         return ", ".join(found[:2]) + (f" and {len(found) - 2} more" if len(found) > 2 else "")
-    repo = git_repo(folder)
-    where = parse_remote(repo["remote"]) if repo and repo["remote"] else None
-    if where:
+    def rate_repo(repo, touched=None):  # touched: the folder of a repo it didn't run in but has paths in
+        where = parse_remote(repo["remote"]) if repo and repo["remote"] else None
+        if not where:
+            return
         host, path = where
         name = f"{host}/{path}"
         if host not in PUBLIC_GIT:
             if "." in host:
-                add("company", 5, f"it ran in a repo on {host}, which isn't a public git host")
-        else:
-            public = repo_public(host, path, cache)
-            if public is False:
-                add("company", 5, f"it ran in {name}, which isn't a public repo")
-            elif public is None and not repo["licensed"]:
-                add("company", 2, f"it ran in {name}, which has no license file: check that the repo is public")
+                add("company", 5, (f"it touches files in {touched} (a repo on {host})" if touched else f"it ran in a repo on {host}")
+                    + ", which isn't a public git host")
+            return
+        did = f"it touches files in {touched} ({name})" if touched else f"it ran in {name}"
+        public = repo_public(host, path, cache)
+        if public is False:
+            add("company", 5, f"{did}, which isn't a public repo")
+        elif public is None and not repo["licensed"]:
+            add("company", 2, f"{did}, which has no license file: check that the repo is public")
+    repo = git_repo(folder)
+    rate_repo(repo)
     names = [n for n in re.split(r"[\\/]+", (folder or "").lower()) if n]
     words = (set(names) & WORK_FOLDERS) | ({w for n in names for w in re.split(r"[^a-z]+", n)} & WORK_FOLDER_PARTS)
     if words:
         add("company", 2, f"the folder name says {sorted(words)[0]} ({short_dir(folder)})")
     typed, everything = _trace_texts(text)
     everything = everything[:8_000_000]
+    if repos is None and local:  # on the machine the session ran on: other repos it read or changed files in
+        repos = [r["root"] for r in touched_repos(everything, skip=repo["root"] if repo else None)]
+    for root in (repos or [])[:6]:
+        rate_repo(git_repo(root), short_dir(root))
     for sid, kind, weight, wh, desc, rx in _PRIVACY_RX:
         found = [m.group(0) for m in rx.finditer(typed if wh == "typed" else everything)]
         if sid == "internal_host":
@@ -1594,6 +1637,16 @@ def folder_matches(folder: str, pattern: str) -> bool:
     return f == pat or f.startswith(pat.rstrip("/") + "/")
 
 
+def folder_arg(f: str) -> str:
+    """How a folder the user named is stored: absolute, with ~ for home. A pattern
+    that starts with * matches anywhere and is kept as it is; any other relative
+    name, pattern or not, is under the current folder."""
+    f = f.strip()
+    if f.startswith("*"):
+        return f
+    return short_dir(os.path.abspath(os.path.expanduser(f)))
+
+
 def folder_allowed(folder: str | None, cfg: dict | None = None) -> bool:
     cfg = load_config() if cfg is None else cfg
     inc, exc = cfg.get("include") or [], cfg.get("exclude") or []
@@ -1607,7 +1660,7 @@ def folder_allowed(folder: str | None, cfg: dict | None = None) -> bool:
 def short_dir(folder: str | None) -> str:
     if not folder:
         return "?"
-    return "~" + folder[len(HOME):] if folder.startswith(HOME) else folder
+    return "~" + folder[len(HOME):] if folder == HOME or folder.startswith((HOME + "/", HOME + os.sep)) else folder
 
 
 def _summary_text(path: str) -> tuple[str, str, int]:
@@ -1637,7 +1690,7 @@ def session_info(path: str, check: bool = True, cache: dict | None = None) -> di
         try:
             text, first, n = _summary_text(path)
             info.update(first=first, messages=n, cleaned_bytes=len(text),
-                        privacy=privacy_check(text, info["folder"], cache))
+                        privacy=privacy_check(text, info["folder"], cache, local=True))
         except (ValueError, OSError, sqlite3.Error, KeyError, TypeError) as e:
             info.update(first="", messages=0, privacy={"level": "unknown", "score": 0,
                                                         "reasons": [{"kind": "error", "why": f"couldn't read it: {e}"}]})
@@ -1735,7 +1788,11 @@ def save_config(cfg: dict) -> None:
 
 
 def site_of(arg: str | None = None) -> str:
-    return (arg or os.environ.get("COMMONTRACES_SITE") or load_config().get("site") or DEFAULT_SITE).rstrip("/")
+    cfg = load_config()
+    # A login that was started and not approved yet names the site, so the command
+    # after `login --json --site ...` finishes that login without --site again.
+    pending = (cfg.get("pending") or {}).get("site")
+    return (arg or os.environ.get("COMMONTRACES_SITE") or pending or cfg.get("site") or DEFAULT_SITE).rstrip("/")
 
 
 def token_of(site: str, arg: str | None = None) -> str | None:
@@ -1929,11 +1986,14 @@ def prepare(target: str, use_model: bool = False, include_sub: bool = False, out
         with open(path, encoding="utf-8") as f:
             text = f.read()
         dest, by, harness, original = path, {}, "cleaned file", text
-        # The folder still counts after you've edited the file: a private repo stays private.
-        source, folder = (made.get(os.path.abspath(path)) or [path, None])[:2]
+        # The folder and the repos it touched still count after you've edited the file:
+        # a private repo stays private.
+        source, folder, repos = ((made.get(os.path.abspath(path)) or [path, None]) + [[]])[:3]
     else:
         text, red, harness = prep(path, use_model)
         original, source, folder = red.original, path, session_folder(path)
+        own = git_repo(folder)
+        repos = [r["root"] for r in touched_repos(_trace_texts(original)[1][:8_000_000], skip=own["root"] if own else None)]
         by = {}
         for x in red.findings:
             by[x["label"].lower()] = by.get(x["label"].lower(), 0) + 1
@@ -1941,7 +2001,7 @@ def prepare(target: str, use_model: bool = False, include_sub: bool = False, out
         fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
-        made[os.path.abspath(dest)] = [path, folder]
+        made[os.path.abspath(dest)] = [path, folder, repos]
     left = sorted({h["line"] for h in scan_secrets(text)})
     msgs = [r["message"] for r in _lines(text) or [] if isinstance(r, dict) and isinstance(r.get("message"), dict)]
     first = next((m.get("content") for m in msgs if m.get("role") == "user" and isinstance(m.get("content"), str)
@@ -1949,7 +2009,7 @@ def prepare(target: str, use_model: bool = False, include_sub: bool = False, out
     title = re.sub(r"\s+", " ", first).strip()
     if len(title) > 80:  # cut at a word, not through one
         title = title[:80].rsplit(" ", 1)[0].rstrip(" ,;:.-")
-    privacy = privacy_check(original, folder, cache)
+    privacy = privacy_check(original, folder, cache, repos=repos)
     save_cache(cache)
     return {"path": dest, "source": source, "harness": harness, "replaced": by, "secret_lines": left,
             "messages": len(msgs), "bytes": len(text.encode()), "suggested_title": title, "folder": folder,
@@ -1964,18 +2024,6 @@ def _ask(q: str, default: str = "") -> str:
     return a or default
 
 
-def _pick(include_sub: bool) -> str:
-    found = discover(include_sub)
-    if not found:
-        raise SystemExit("No sessions found on this machine. Pass a file: commontraces upload path/to/session.jsonl")
-    for i, (h, p, sz) in enumerate(found[:15], 1):
-        print(f"{i:4d}  {h:14s} {sz / 1024:8.0f} KB  {p}")
-    a = _ask("Which session? [1] ", "1")
-    if not a.isdigit():
-        raise SystemExit("Pick a number from the list.")
-    return a
-
-
 def setup_agents(site: str, yes: bool = False) -> None:
     """Give Claude Code and Codex the commontraces skill and MCP server."""
     import shutil
@@ -1988,14 +2036,17 @@ def setup_agents(site: str, yes: bool = False) -> None:
         raise SystemExit(f"couldn't download the skill from {site}/skill.md: {e}")
     # The full path, since an agent started from a dock or an IDE may not have ~/.local/bin on its PATH.
     exe = shutil.which("commontraces")
+    if exe and exe.lower().endswith((".cmd", ".bat")):
+        exe = None  # agents on Windows can't start a .cmd as a server; Python and this file work everywhere
     mcp_cmd = [exe, "mcp"] if exe else [sys.executable, os.path.abspath(__file__), "mcp"]
     if site != DEFAULT_SITE:
         mcp_cmd[-1:-1] = ["--site", site]
     agents = [("Claude Code", os.environ.get("CLAUDE_CONFIG_DIR", os.path.join(HOME, ".claude")), "claude",
-               ["mcp", "add", "--scope", "user", "commontraces", "--"]),
-              ("Codex", os.environ.get("CODEX_HOME", os.path.join(HOME, ".codex")), "codex", ["mcp", "add", "commontraces", "--"])]
+               ["mcp", "add", "--scope", "user", "commontraces", "--"], ["mcp", "remove", "--scope", "user", "commontraces"]),
+              ("Codex", os.environ.get("CODEX_HOME", os.path.join(HOME, ".codex")), "codex", ["mcp", "add", "commontraces", "--"],
+               ["mcp", "remove", "commontraces"])]
     did = False
-    for name, home, cli, add in agents:
+    for name, home, cli, add, remove in agents:
         if not os.path.isdir(home) and not shutil.which(cli):
             continue
         if not yes and _ask(f"Add the commontraces skill and MCP server to {name}? [Y/n] ", "y").lower() not in ("y", "yes"):
@@ -2006,7 +2057,11 @@ def setup_agents(site: str, yes: bool = False) -> None:
         print(f"{name}: skill saved to {d / 'SKILL.md'}")
         if shutil.which(cli):
             try:
-                r = subprocess.run([shutil.which(cli)] + add + mcp_cmd, capture_output=True, text=True, timeout=60)
+                run = lambda args: subprocess.run([shutil.which(cli)] + args, capture_output=True, text=True, timeout=60)
+                r = run(add + mcp_cmd)
+                if r.returncode and "already exists" in (r.stderr + r.stdout):  # set up before: point it at this install
+                    run(remove)
+                    r = run(add + mcp_cmd)
                 why = ((r.stderr or r.stdout).strip().splitlines() or [""])[-1][:120]
                 print(f"{name}: MCP server added" if r.returncode == 0 else f"{name}: MCP server not added ({why})")
             except (OSError, subprocess.SubprocessError) as e:
@@ -2079,12 +2134,13 @@ def mcp_call(name: str, args: dict) -> str:
         return json.dumps(rows, indent=1) if rows else "No sessions found (check the folders tool for include/exclude)."
     if name == "folders":
         cfg = load_config()
+        gone = {folder_arg(str(f)) for f in args.get("remove") or []}
         for key in ("include", "exclude"):
             have = list(cfg.get(key) or [])
             for f in args.get(key) or []:
-                if f not in have:
-                    have.append(f)
-            cfg[key] = [x for x in have if x not in (args.get("remove") or [])]
+                if folder_arg(str(f)) not in have:
+                    have.append(folder_arg(str(f)))
+            cfg[key] = [x for x in have if x not in gone]
         if any(args.get(k) for k in ("include", "exclude", "remove")):
             save_config(cfg)
         return json.dumps({"include": cfg.get("include") or [], "exclude": cfg.get("exclude") or []})
@@ -2122,7 +2178,7 @@ def mcp_call(name: str, args: dict) -> str:
         if not res["uploaded"]:
             return "Not uploaded: " + res["stopped"].replace("run again with --force", "call again with force")
         return (f"Saved as private draft {res['id']}. The user can read it and publish it at {res['review_url']}, "
-                f"or tell you to publish it.")
+                f"or tell you to publish it. A draft that isn't published is deleted after 24 hours.")
     if name == "publish_draft":
         return "Published: " + publish_draft(site, tok, int(args["id"]))
     raise KeyError(name)
@@ -2209,7 +2265,9 @@ def upload_one(site: str, tok: str, target: str, *, title: str | None = None, no
     if r["bytes"] > MAX_UPLOAD:
         return stop(f"it's {r['bytes'] / 1e6:.0f} MB after cleaning, and the site takes traces up to {MAX_UPLOAD // 2 ** 20} MB")
     if folder and not folder_allowed(folder) and not force:
-        return stop(f"{short_dir(folder)} is excluded by your folder settings (use --force to upload anyway)")
+        excluded = any(folder_matches(folder, x) for x in load_config().get("exclude") or [])
+        return stop(f"{short_dir(folder)} " + ("is excluded by" if excluded else "isn't one of the folders you included in")
+                    + " your folder settings (use --force to upload anyway)")
     if not interactive:
         if pv["level"] == "high" and not force:
             return stop("the privacy check says high. Read the file and take out what's private; "
@@ -2522,7 +2580,7 @@ def run(a, site: str) -> int:
         cfg = load_config()
         have = list(cfg.get(a.cmd) or [])
         for f in a.folders:
-            f = f if any(ch in f for ch in "*?[") else short_dir(os.path.abspath(os.path.expanduser(f)))
+            f = folder_arg(f)
             if a.remove:
                 have = [x for x in have if x != f]
             elif f not in have:
@@ -2593,6 +2651,10 @@ def run(a, site: str) -> int:
     if a.cmd == "publish":
         if os.path.exists(a.id):  # `publish file --title` from 0.1
             sys.exit("To upload a file, use `commontraces upload <file>`. `publish` takes a draft's number.")
+        m = re.fullmatch(r"(?:.*/item/)?(\d+)/?", a.id.strip())
+        if not m:
+            sys.exit(f"`publish` takes a draft's number or its link, like 12 or {site}/item/12.")
+        a.id = m.group(1)
         tok = need_token(site, a.token) if not as_json else (token_of(site, a.token) or sys.exit("not logged in; run `commontraces login`"))
         if not a.yes:
             if as_json:
@@ -2634,7 +2696,8 @@ def run(a, site: str) -> int:
         if as_json:
             print(json.dumps(results if len(results) > 1 else results[0], indent=1))
         elif any(r.get("uploaded") for r in results):
-            print("Drafts stay private until you publish them from their links (or `commontraces publish <id>`).")
+            print("Drafts stay private until you publish them from their links (or `commontraces publish <id>`). "
+                  "A draft that isn't published is deleted after 24 hours.")
         return 0 if all(r.get("uploaded") for r in results) else 1
     return 1
 

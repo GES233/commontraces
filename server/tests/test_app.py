@@ -225,3 +225,145 @@ def test_install_files():
     names = zipfile.ZipFile(io.BytesIO(w.content)).namelist()
     assert "commontraces.py" in names and any(n.endswith("entry_points.txt") for n in names)
     assert "Contribute your own traces" in c.get("/").text
+
+
+def old(name, days=2):
+    with A.db() as c:
+        c.execute("update users set created=? where name=?", (A.time.time() - days * 86400, name))
+
+
+def test_login_keeps_where_you_were_going():
+    A._hits.clear()
+    c, _ = client("Nextuser")
+    anon = TestClient(A.app)
+    nxt = "/device?code=ABCD-EFGH"
+    r = anon.post("/login", data={"name": "nextuser", "pw": "wrong-password", "next": nxt}, follow_redirects=False)
+    assert "next=%2Fdevice%3Fcode%3DABCD-EFGH" in r.headers["location"] and "err=" in r.headers["location"]
+    assert 'name="next" value="/device?code=ABCD-EFGH"' in anon.get(r.headers["location"]).text
+    r = anon.post("/signup", data={"name": "nextuser", "pw": "password123", "next": nxt}, follow_redirects=False)
+    assert "taken" in r.headers["location"] and "next=%2Fdevice" in r.headers["location"]
+    # names log in whatever their case, and next never leaves the site
+    r = anon.post("/login", data={"name": "nextUSER", "pw": "password123", "next": nxt}, follow_redirects=False)
+    assert r.headers["location"] == nxt
+    for bad in ("//evil.example", "https://evil.example", "/\\evil.example"):
+        r = anon.post("/login", data={"name": "nextuser", "pw": "password123", "next": bad}, follow_redirects=False)
+        assert r.headers["location"] == "/"
+
+
+def test_same_trace_new_title_is_a_duplicate():
+    a, ca = client("dupa")
+    b, cb = client("dupb")
+    r = a.post("/api/draft", json={"title": "first title", "content": trace("dup")}, headers={"X-CSRF": ca})
+    iid = r.json()["id"]
+    r = a.post("/api/draft", json={"title": "another title", "content": trace("dup")}, headers={"X-CSRF": ca})
+    assert r.status_code == 409 and f"/item/{iid}" in r.json()["error"]       # yours: here it is
+    r = b.post("/api/draft", json={"title": "third title", "content": trace("dup")}, headers={"X-CSRF": cb})
+    assert r.status_code == 409 and "/item/" not in r.json()["error"]         # someone else's: no link
+    for body in ([1, 2], "text", {"title": "no content"}, {"title": "empty one", "content": "  "}):
+        assert a.post("/api/draft", json=body, headers={"X-CSRF": ca}).status_code == 400
+
+
+def test_flags_hide_and_an_admin_restores():
+    A._hits.clear()
+    with A.db() as c:
+        c.execute("update users set is_admin=0")
+    o, co = client("owner1")
+    iid = o.post("/api/draft", json={"title": "to be flagged", "content": trace("flagme")}, headers={"X-CSRF": co}).json()["id"]
+    f1, c1 = client("flag1"); old("flag1"); old("owner1")
+    assert f1.post(f"/item/{iid}/flag", data={"csrf": c1}).status_code == 404          # a draft can't be flagged
+    assert f1.post("/item/99999/flag", data={"csrf": c1}).status_code == 404
+    o.post(f"/item/{iid}/publish", data={"csrf": co, "ack": "yes"})
+    assert o.post(f"/item/{iid}/flag", data={"csrf": co}).status_code == 404           # nor your own
+    f1.post(f"/item/{iid}/comment", data={"csrf": c1, "text": "spam spam spam"})
+    cid = int(re.search(r"/comment/(\d+)/delete", f1.get(f"/item/{iid}").text).group(1))
+    assert o.post(f"/comment/{cid}/delete", data={"csrf": co}).status_code == 404      # only its author or an admin
+    assert "/comment/" not in o.get(f"/item/{iid}").text
+    flaggers = [(f1, c1)]
+    for n in ("flag2", "flag3"):
+        A._hits.clear()
+        flaggers.append(client(n)); old(n)
+    for f, cf in flaggers:
+        f.post(f"/item/{iid}/flag", data={"csrf": cf})
+        f.post(f"/item/{iid}/flag", data={"csrf": cf})      # twice counts once
+    anon = TestClient(A.app)
+    assert anon.get(f"/item/{iid}").status_code == 404 and "to be flagged" not in anon.get("/").text
+    assert "This trace is hidden" in o.get(f"/item/{iid}").text and "Put it back" not in o.get(f"/item/{iid}").text
+    assert A._export_due.is_set()
+    A._hits.clear()
+    adm, cadm = client("boss")
+    with A.db() as c:
+        c.execute("update users set is_admin=1 where name='boss'")
+    assert "to be flagged" in adm.get("/account").text and "Flagged and hidden" in adm.get("/account").text
+    assert "Flagged and hidden" not in o.get("/account").text
+    assert o.post(f"/item/{iid}/restore", data={"csrf": co}).status_code == 404
+    assert adm.post(f"/item/{iid}/restore", data={"csrf": cadm}, follow_redirects=False).status_code == 303
+    assert anon.get(f"/item/{iid}").status_code == 200 and anon.get(f"/item/{iid}.jsonl").status_code == 200
+    for f, cf in flaggers:                                   # the same three can't hide it again
+        f.post(f"/item/{iid}/flag", data={"csrf": cf})
+    assert anon.get(f"/item/{iid}").status_code == 200
+    assert adm.post(f"/comment/{cid}/delete", data={"csrf": cadm}, follow_redirects=False).status_code == 303
+    assert "spam spam spam" not in anon.get(f"/item/{iid}").text
+    # admins aren't held to the new-account publishing limit
+    ids = [adm.post("/api/draft", json={"title": f"seed {i}", "content": trace(f"seed{i}")}, headers={"X-CSRF": cadm}).json()["id"] for i in range(5)]
+    assert [adm.post(f"/item/{i}/publish", data={"csrf": cadm, "ack": "yes"}, follow_redirects=False).status_code for i in ids] == [303] * 5
+
+
+def test_head_and_headers():
+    c = TestClient(A.app)
+    r = c.head("/faq")
+    assert r.status_code == 200 and r.content == b"" and r.headers["x-frame-options"] == "DENY"
+    assert c.head("/install.sh").status_code == 200 and c.head("/static/style.css").status_code == 200
+    assert c.head("/nope").status_code == 404
+    assert c.get("/faq").headers["x-content-type-options"] == "nosniff"
+
+
+def test_export_file():
+    import gzip
+    a, ca = client("exporter")
+    iid = a.post("/api/draft", json={"title": "goes in the export", "content": trace("export")}, headers={"X-CSRF": ca}).json()["id"]
+    a.post(f"/item/{iid}/publish", data={"csrf": ca, "ack": "yes"})
+    n = A.write_export()
+    rows = [json.loads(l) for l in gzip.decompress(A.store.get(A.EXPORT_KEY)).decode().splitlines()]
+    assert n == len(rows) and any(r["title"] == "goes in the export" and r["license"] == "CC0-1.0" for r in rows)
+    A._export_due.clear()
+    a.post(f"/item/{iid}/delete", data={"csrf": ca})
+    assert A._export_due.is_set()                          # deleting a published trace asks for a fresh export
+    A.write_export()
+    assert "goes in the export" not in gzip.decompress(A.store.get(A.EXPORT_KEY)).decode()
+
+
+def test_drafts_come_straight_from_the_bucket(monkeypatch):
+    import pytest, boto3, storage
+    moto = pytest.importorskip("moto")
+    os.environ.update(AWS_ACCESS_KEY_ID="x", AWS_SECRET_ACCESS_KEY="x", AWS_DEFAULT_REGION="us-east-1")
+    with moto.mock_aws():
+        boto3.client("s3").create_bucket(Bucket="cp-drafts")
+        monkeypatch.setattr(A, "store", storage.S3Store("cp-drafts"))
+        monkeypatch.setattr(A, "PUBLIC_URL", "https://files.example.org")
+        d, cd = client("drafty")
+        iid = d.post("/api/draft", json={"title": "a private draft", "content": trace("presign")}, headers={"X-CSRF": cd}).json()["id"]
+        src = re.search(r'data-src="([^"]+)"', d.get(f"/item/{iid}").text).group(1).replace("&amp;", "&")
+        assert "/drafts/" in src and "X-Amz-Signature=" in src and "X-Amz-Expires=600" in src
+        r = d.get(f"/item/{iid}.jsonl", follow_redirects=False)
+        assert r.status_code == 302 and "response-content-disposition=attachment" in r.headers["location"]
+        assert TestClient(A.app).get(f"/item/{iid}.jsonl", follow_redirects=False).status_code == 404   # still private
+        d.post(f"/item/{iid}/publish", data={"csrf": cd, "ack": "yes"})
+        assert 'data-src="https://files.example.org/traces/' in d.get(f"/item/{iid}").text
+        assert A.write_export() >= 1 and boto3.client("s3").head_object(Bucket="cp-drafts", Key=A.EXPORT_KEY)["ContentLength"] > 0
+
+
+def test_change_password():
+    A._hits.clear()
+    a, ca = client("pwuser")
+    other = TestClient(A.app)                                   # the same person in a second browser
+    other.post("/login", data={"name": "pwuser", "pw": "password123"})
+    assert "pwuser" in other.get("/account").text
+    assert a.post("/user/password", data={"old": "password123", "new": "new-password-1"}).status_code == 403   # no csrf
+    assert a.post("/user/password", data={"csrf": ca, "old": "wrong-one", "new": "new-password-1"}).status_code == 400
+    assert a.post("/user/password", data={"csrf": ca, "old": "password123", "new": "short"}).status_code == 400
+    r = a.post("/user/password", data={"csrf": ca, "old": "password123", "new": "new-password-1"}, follow_redirects=False)
+    assert r.status_code == 303 and "Password changed" in a.get(r.headers["location"]).text
+    assert other.get("/account", follow_redirects=False).status_code == 303      # the other browser is logged out
+    fresh = TestClient(A.app)
+    assert "wrong" in fresh.post("/login", data={"name": "pwuser", "pw": "password123"}, follow_redirects=False).headers["location"]
+    assert fresh.post("/login", data={"name": "pwuser", "pw": "new-password-1"}, follow_redirects=False).headers["location"] == "/"

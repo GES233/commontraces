@@ -13,7 +13,7 @@ commontraces           # pick sessions with the keyboard and upload them as priv
 
 Or ask your agent to do it: `commontraces setup` gives Claude Code and Codex a skill and an MCP server, and they find, clean, review and upload sessions for you to check. You can also skip the cli and upload a file in the browser.
 
-The installer uses [uv](https://docs.astral.sh/uv/) if you have it, and plain Python 3.9+ otherwise. With uv you can also run it without installing: `uvx --from https://commontraces.org/dl/commontraces-0.2.0-py3-none-any.whl commontraces`.
+The installer uses [uv](https://docs.astral.sh/uv/) if you have it, and plain Python 3.9+ otherwise. With uv you can also run it without installing: `uvx --from https://commontraces.org/dl/commontraces-0.2.1-py3-none-any.whl commontraces`.
 
 ## Commands
 
@@ -36,7 +36,7 @@ Every command that agents use takes `--json` and then never prompts. `upload` st
 
 Redaction replaces keys and emails. It can't tell that a whole session is about your employer's code. So before anything is uploaded, each session is rated low, medium or high, with reasons. A high one isn't uploaded unless you insist.
 
-The strongest signal is whether the session ran in a git repo that visitors can't see: a repo on a company's own git server, or a private one on GitHub or GitLab. To check, the cli requests the repo's page once without logging in, and remembers the answer for a week. Set `COMMONTRACES_OFFLINE=1` to skip that request.
+The strongest signal is whether the session ran in a git repo that visitors can't see: a repo on a company's own git server, or a private one on GitHub or GitLab. A session started somewhere else, like your home folder, gets the same check for each repo it read or changed files in. To check, the cli requests the repo's page once without logging in, and remembers the answer for a week. Set `COMMONTRACES_OFFLINE=1` to skip that request.
 
 It also reads what you typed for things like "confidential", customer or production data, a work email address, and personal matters like money, health or family. And it looks through the whole session for internal hostnames, links into a company's Jira, Slack or Notion, and cloud account ids.
 
@@ -96,8 +96,9 @@ That uses SQLite and a local folder. For production:
 - **Database:** set `DATABASE_URL` to Postgres (Supabase works). It holds accounts, metadata and the search index.
 - **Files:** set `CP_BUCKET` to an S3-compatible bucket for trace files. We use Cloudflare R2, which doesn't charge for downloads.
 - **Uploads straight to the bucket:** with `CP_BUCKET` set, the site and the cli get a short-lived signed URL and send the file to the bucket themselves. The server reads it back once to check it for secrets and convert it, then saves the compressed result. In the bucket's CORS settings, allow `PUT` with a `Content-Type` header from your site, and add a rule that deletes `incoming/` after a day.
-- **Downloads straight from the bucket:** give the bucket a public domain, set `CP_PUBLIC_URL` to it, and allow `GET` from your site in CORS too. Trace pages, downloads and `/dump.jsonl` then read from the bucket, so the server only sends small HTML pages. Drafts stay on random, unlisted keys until they're published.
-- **Full export:** run `python export.py` daily. It writes `exports/all.jsonl.gz`, which `/dump.jsonl` points to.
+- **Downloads straight from the bucket:** give the bucket a public domain, set `CP_PUBLIC_URL` to it, and allow `GET` from your site in CORS too. Trace pages, downloads and `/dump.jsonl` then read from the bucket, so the server only sends small HTML pages. Drafts stay on random, unlisted keys, and their owner reads them through signed links that last ten minutes.
+- **Full export:** with `CP_PUBLIC_URL` set, the site writes `exports/all.jsonl.gz` once a day, and again a few minutes after a published trace is deleted or hidden. `/dump.jsonl` points to it. To run it from cron instead, set `CP_EXPORT_HOURS=0` and schedule `python export.py`.
+- **Moderation:** the first account to sign up is the admin. Its account page lists flagged and hidden traces. An admin can hide a trace at once, put a hidden one back, and delete any trace or feedback.
 - **Bot check (optional):** set `CP_TURNSTILE_SITEKEY` and `CP_TURNSTILE_SECRET` to add Cloudflare Turnstile to sign-up.
 
 See [`server/.env.example`](server/.env.example) for every setting, and [DEPLOY.md](DEPLOY.md) for a full Railway, Supabase and R2 setup.

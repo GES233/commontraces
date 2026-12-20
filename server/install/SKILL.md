@@ -20,7 +20,7 @@ Run `commontraces whoami --json`.
 
 `commontraces list --json` lists sessions on this machine, newest first, each with its folder, first message and a privacy check. Confirm with the user which one they mean. The session you're running in is usually near the top, and it may still be growing.
 
-The privacy check rates each session low, medium or high and gives reasons. High usually means it ran in a private repo, or the user called something confidential. If the one they want is medium or high, tell them the reasons before you go on, and stop if they'd rather not.
+The privacy check rates each session low, medium or high and gives reasons. High usually means it ran in a private repo or touched files in one, or the user called something confidential. If the one they want is medium or high, tell them the reasons before you go on, and stop if they'd rather not.
 
 The user can keep folders out with `commontraces exclude <folder>`. Sessions from those folders aren't listed. Don't go around that.
 
@@ -52,7 +52,7 @@ Only after the user says yes:
 
 Keep the title and notes free of private names. If it stops because the privacy check says high or the folder is excluded, tell the user why. Add `--force` only if they then say to upload it anyway.
 
-It prints the draft's `review_url`. Give that to the user: the draft is private until they publish it.
+It prints the draft's `review_url`. Give that to the user: the draft is private until they publish it, and it's deleted after 24 hours if they don't.
 
 ## 6. Publishing
 

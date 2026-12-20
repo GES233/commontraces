@@ -14,6 +14,13 @@
   <form method="post" action="/item/{{ it.id }}/delete"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">delete draft</button></form>
 </div>
 {% endif %}
+{% if it.dead %}
+<div class="draft">
+  <p><b>This trace is hidden because it was flagged.</b> Only {% if owner %}you and {% endif %}the admins can see it. An admin can put it back or delete it.</p>
+  {% if me.is_admin %}<form method="post" action="/item/{{ it.id }}/restore"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Put it back</button></form>
+  <form method="post" action="/item/{{ it.id }}/delete" onsubmit="return confirm('Delete this trace for good?')"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">delete it</button></form>{% endif %}
+</div>
+{% endif %}
 <h1>{{ it.title }}</h1>
 <div class="meta">
   {% if it.by_name %}by <a href="/user/{{ it.by_name }}">{{ it.by_name }}</a> {% endif %}{{ ago(it.published or it.created) }}{% if owner and not draft %} · yours{% if not it.by_name %} (only you see this){% endif %}{% endif %}
@@ -21,7 +28,7 @@
   {% if it.outcome != 'unsure' %} | <span class="o-{{ it.outcome }}">{{ it.outcome }}</span>{% endif %}
   | <a href="/item/{{ it.id }}.jsonl">download</a>
   {% if owner and not draft %} | <form class="inline" method="post" action="/item/{{ it.id }}/delete" onsubmit="return confirm('Delete from the site? Copies others downloaded stay out there.')"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">delete</button></form>{% endif %}
-  {% if me and not owner and not draft %} | <form class="inline" method="post" action="/item/{{ it.id }}/flag" onsubmit="return confirm('Flag as spam, abuse or leaked private data?')"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">flag</button></form>{% endif %}
+  {% if me and not draft and not it.dead and (not owner or me.is_admin) %} | <form class="inline" method="post" action="/item/{{ it.id }}/flag" onsubmit="return confirm('{{ 'Hide this trace from everyone?' if me.is_admin else 'Flag as spam, abuse or leaked private data?' }}')"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">{{ 'hide' if me.is_admin else 'flag' }}</button></form>{% endif %}
 </div>
 {% if it.notes %}<div class="notes">{{ it.notes }}</div>{% endif %}
 
@@ -30,7 +37,7 @@
 <script src="/static/trace.js" defer></script>
 
 <h2 id="comments">Feedback</h2>
-{% if not draft %}
+{% if not draft and not it.dead %}
 {% if me %}
 <form method="post" action="/item/{{ it.id }}/comment" class="comment-form">
   <input type="hidden" name="csrf" value="{{ csrf }}">
@@ -43,7 +50,7 @@
 {% endif %}
 {% for cm in comments %}
 <div class="comment">
-  <div class="meta">{% if cm.user_id == it.user_id %}{% if it.by_name %}<a href="/user/{{ cm.by }}">{{ cm.by }}</a> (submitter){% else %}submitter{% endif %}{% else %}<a href="/user/{{ cm.by }}">{{ cm.by }}</a>{% endif %} {{ ago(cm.created) }}{% if cm.step %} · <a href="#s{{ cm.step }}">step {{ cm.step }}</a>{% endif %}{% if cm.verdict %} · <span class="v-{{ cm.verdict }}">{{ {'good':'right','bad':'wrong','fix':'correction'}[cm.verdict] }}</span>{% endif %}</div>
+  <div class="meta">{% if cm.user_id == it.user_id %}{% if it.by_name %}<a href="/user/{{ cm.by }}">{{ cm.by }}</a> (submitter){% else %}submitter{% endif %}{% else %}<a href="/user/{{ cm.by }}">{{ cm.by }}</a>{% endif %} {{ ago(cm.created) }}{% if cm.step %} · <a href="#s{{ cm.step }}">step {{ cm.step }}</a>{% endif %}{% if cm.verdict %} · <span class="v-{{ cm.verdict }}">{{ {'good':'right','bad':'wrong','fix':'correction'}[cm.verdict] }}</span>{% endif %}{% if me and (me.id == cm.user_id or me.is_admin) %} | <form class="inline" method="post" action="/comment/{{ cm.id }}/delete" onsubmit="return confirm('Delete this feedback?')"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">delete</button></form>{% endif %}</div>
   <div class="text">{{ cm.text }}</div>
 </div>
 {% endfor %}

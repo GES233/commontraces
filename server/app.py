@@ -6,6 +6,7 @@ Run: uvicorn app:app --port 8000
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import json
@@ -13,6 +14,7 @@ import os
 import re
 import secrets
 import sys
+import threading
 import time
 import urllib.parse
 from collections import defaultdict
@@ -37,6 +39,9 @@ SOURCE_URL = os.environ.get("CP_SOURCE_URL", "https://github.com/")
 # downloads and the full export are read straight from the bucket, not the server.
 PUBLIC_URL = os.environ.get("CP_PUBLIC_URL", "").rstrip("/")
 EXPORT_KEY = "exports/all.jsonl.gz"
+# How often this process rewrites that file when CP_PUBLIC_URL is set. 0 turns it off
+# (run export.py from cron yourself).
+EXPORT_HOURS = float(os.environ.get("CP_EXPORT_HOURS", "24") or 0)
 # Optional Cloudflare Turnstile bot check on sign-up. Both empty means off.
 TURNSTILE_SITEKEY = os.environ.get("CP_TURNSTILE_SITEKEY", "")
 TURNSTILE_SECRET = os.environ.get("CP_TURNSTILE_SECRET", "")
@@ -50,7 +55,14 @@ MAX_BYTES = ct.MAX_UPLOAD  # 10 MB, the same number the cli checks before it upl
 DRAFT_TTL = 24 * 3600
 FLAGS_TO_HIDE = 3
 
-app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+@contextlib.asynccontextmanager
+async def lifespan(_app):
+    # Only a running server keeps house; tests and export.py import this file without it.
+    threading.Thread(target=_housekeeping, daemon=True, name="housekeeping").start()
+    yield
+
+
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
 
 @app.middleware("http")
@@ -58,7 +70,19 @@ async def only_through_proxy(request: Request, call_next):
     sent = request.headers.get("x-origin-auth", "").encode("latin-1", "replace")
     if ORIGIN_SECRET and not hmac.compare_digest(sent, ORIGIN_SECRET.encode()):
         return PlainTextResponse("not found", status_code=404)
-    return await call_next(request)
+    head = request.method == "HEAD"  # `curl -I` and uptime checks: answer as for GET, without the body
+    if head:
+        request.scope["method"] = "GET"
+    resp = await call_next(request)
+    if head:
+        request.scope["method"] = "HEAD"
+        async for _ in resp.body_iterator:
+            pass
+        resp = Response(status_code=resp.status_code, headers=dict(resp.headers))
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "DENY")  # nobody frames the page that approves a login
+    resp.headers.setdefault("Referrer-Policy", "same-origin")
+    return resp
 app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
 tpl = Jinja2Templates(directory=ROOT / "templates")
 
@@ -184,7 +208,7 @@ def contributions(c, uid: int) -> dict:
 def item_row_sql(where: str) -> str:
     # by_name is only set when the submitter chose to show their traces on their profile.
     return f"""select i.id, i.title, i.kind, i.harness, i.model, i.outcome, i.n_msgs, i.published, i.created,
-      i.dead, i.user_id, (select count(*) from comments c where c.item_id=i.id and c.dead=0) as n_comments,
+      i.dead, i.user_id, i.flags, (select count(*) from comments c where c.item_id=i.id and c.dead=0) as n_comments,
       (select u.name from users u where u.id=i.user_id and u.show_traces=1) as by_name
       from items i where {where}"""
 
@@ -204,10 +228,15 @@ def public_url(key: str) -> str:
     return f"{PUBLIC_URL}/{pre + '/' if pre else ''}{key}"
 
 
-def trace_src(it) -> str:
-    """Where the browser reads a trace from: the bucket if it's public and published, else this server."""
+def trace_src(it, filename: str | None = None) -> str:
+    """Where the browser reads a trace from. A published trace has a public address in
+    the bucket. A draft or a hidden trace gets a signed link that works for ten minutes,
+    made only for someone allowed to see it. Either way the file doesn't pass through
+    this server. Without a bucket, this server sends it."""
     if PUBLIC_URL and it["published"] is not None and not it["dead"]:
         return public_url(it["blob_key"])
+    if hasattr(store, "presign_get"):
+        return store.presign_get(it["blob_key"], filename)
     return f"/item/{it['id']}.jsonl"
 
 
@@ -254,7 +283,7 @@ def search(request: Request, q: str = "", p: int = 1):
 
 
 def load_item(c, iid: int, request: Request):
-    it = c.execute(item_row_sql("i.id=?").replace("i.dead, i.user_id", "i.dead, i.user_id, i.notes, i.blob_key, i.flags"), (iid,)).fetchone()
+    it = c.execute(item_row_sql("i.id=?").replace("i.dead, i.user_id", "i.dead, i.user_id, i.notes, i.blob_key"), (iid,)).fetchone()
     if not it:
         raise HTTPException(404)
     me = current_user(request, c)
@@ -284,8 +313,9 @@ def item(request: Request, iid: int):
 def raw(request: Request, iid: int):
     with db() as c:
         it, _, _ = load_item(c, iid, request)
-        if PUBLIC_URL and it["published"] is not None and not it["dead"]:
-            return RedirectResponse(public_url(it["blob_key"]), 302)
+        src = trace_src(it, f"{SITE_NAME}-{iid}.jsonl")
+        if not src.startswith("/"):
+            return RedirectResponse(src, 302)
         return PlainTextResponse(content_of(it), media_type="application/x-ndjson",
                                  headers={"Content-Disposition": f'attachment; filename="{SITE_NAME}-{iid}.jsonl"'})
 
@@ -301,7 +331,11 @@ def dump_lines():
             fb = [dict(step=r["step"], verdict=r["verdict"], text=r["text"]) for r in
                   c.execute("select step, verdict, text from comments where item_id=? and dead=0", (it["id"],))]
         d = dict(it)
-        d["content"] = content_of(it)
+        try:
+            d["content"] = content_of(it)
+        except Exception as e:  # one unreadable file mustn't stop everyone's download
+            print(f"export: skipped item {it['id']}: {e!r}", file=sys.stderr, flush=True)
+            continue
         del d["blob_key"]
         if d["author"] is None:
             del d["author"]
@@ -313,9 +347,51 @@ def dump_lines():
 
 @app.get("/dump.jsonl")
 def dump():
-    if PUBLIC_URL:  # the nightly export.py file, served by the bucket
+    if PUBLIC_URL:  # the export file, served by the bucket
         return RedirectResponse(public_url(EXPORT_KEY), 302)
     return StreamingResponse(dump_lines(), media_type="application/x-ndjson")
+
+
+def write_export() -> int:
+    """Write every published trace, with its feedback, to one gzipped JSONL file in the
+    store. It replaces the last one, so deleted and hidden traces drop out."""
+    import gzip
+    import tempfile
+    n = 0
+    with tempfile.TemporaryFile() as f:
+        with gzip.GzipFile(fileobj=f, mode="wb", mtime=0) as gz:
+            for line in dump_lines():
+                gz.write(line.encode())
+                n += 1
+        f.seek(0)
+        store.put_file(EXPORT_KEY, f, "application/gzip")
+    return n
+
+
+_export_due = threading.Event()
+
+
+def _housekeeping():
+    """Runs in the background of a live server, once at start and then every hour.
+    Drafts past their 24 hours are deleted, so that promise doesn't wait for the next
+    upload. With a public bucket, the export is rewritten daily, and a few minutes
+    after a published trace is deleted or hidden, so a takedown reaches it too."""
+    exported = 0.0
+    while True:
+        try:
+            with db() as c:
+                cleanup(c)
+        except Exception as e:  # the next round tries again
+            print(f"draft cleanup failed: {e!r}", file=sys.stderr, flush=True)
+        if PUBLIC_URL and EXPORT_HOURS > 0 and (_export_due.is_set() or time.time() - exported >= EXPORT_HOURS * 3600):
+            _export_due.clear()
+            try:
+                print(f"export: wrote {write_export()} items", file=sys.stderr, flush=True)
+                exported = time.time()
+            except Exception as e:
+                print(f"export failed: {e!r}", file=sys.stderr, flush=True)
+        if _export_due.wait(3600):
+            time.sleep(300)  # several takedowns in a row make one export
 
 
 @app.get("/user/{name}", response_class=HTMLResponse)
@@ -339,8 +415,11 @@ def user(request: Request, name: str):
                            (u["id"],)).fetchall() if own else []
         if own and u["api_token"]:
             tokens = list(tokens) + [{"id": 0, "label": "token made before devices", "created": u["created"], "last_used": None}]
-        return render(request, "user.html", c, u=u, items=items, stats=stats, own=own, tokens=tokens,
-                      steps=start_steps(c, u) if own else None)
+        flagged = c.execute(item_row_sql("i.dead=1 or i.flags>0") + " order by i.dead, i.flags desc, i.id desc limit 200"
+                            ).fetchall() if own and u["is_admin"] else None
+        return render(request, "user.html", c, u=u, items=items, stats=stats, own=own, tokens=tokens, flagged=flagged,
+                      steps=start_steps(c, u) if own else None,
+                      changed=own and request.query_params.get("changed") == "password")
 
 
 def start_steps(c, u) -> dict:
@@ -385,6 +464,23 @@ def set_about(request: Request, about: str = Form(""), csrf: str = Form("")):
         return RedirectResponse(f"/user/{u['name']}", 303)
 
 
+@app.post("/user/password")
+def set_password(request: Request, old: str = Form(""), new: str = Form(""), csrf: str = Form("")):
+    """Change your password. Your other browsers are logged out. Devices keep their
+    tokens, which the account page lists and removes."""
+    if limited("pw:" + client_ip(request), 10, 3600):
+        raise HTTPException(429, "too many tries, wait an hour")
+    with db() as c:
+        u = require_user(request, c, csrf)
+        if not check_pw(old, u["pw"]):
+            raise HTTPException(400, "that isn't your current password")
+        if len(new) < 8:
+            raise HTTPException(400, "use at least 8 characters for the password")
+        c.execute("update users set pw=? where id=?", (hash_pw(new), u["id"]))
+        c.execute("delete from sessions where user_id=? and token<>?", (u["id"], request.cookies.get("s", "")))
+        return RedirectResponse("/account?changed=password", 303)
+
+
 @app.post("/user/privacy")
 def set_privacy(request: Request, show_stats: str = Form(""), show_traces: str = Form(""), csrf: str = Form("")):
     with db() as c:
@@ -424,16 +520,30 @@ def cli_file():
 NAME_RX = re.compile(r"^[A-Za-z0-9_\-]{2,20}$")
 
 
+def safe_next(next: str) -> str:
+    """Where to go after logging in: a path on this site, never another site."""
+    return next if next.startswith("/") and not next.startswith("//") and "\\" not in next else "/"
+
+
+def login_error(msg: str, next: str = "/"):
+    """Back to the login page with a message, keeping where the visitor was headed
+    (the device page, when they came from `commontraces login`)."""
+    q = {"err": msg}
+    if safe_next(next) != "/":
+        q["next"] = safe_next(next)
+    return RedirectResponse("/login?" + urllib.parse.urlencode(q), 303)
+
+
 @app.get("/login", response_class=HTMLResponse)
 def login_page(request: Request, next: str = "/", err: str = ""):
     with db() as c:
-        return render(request, "login.html", c, next=next if next.startswith("/") else "/", err=err)
+        return render(request, "login.html", c, next=safe_next(next), err=err)
 
 
 def start_session(c, uid: int, next: str):
     tok = secrets.token_urlsafe(32)
     c.execute("insert into sessions values(?,?,?)", (tok, uid, time.time()))
-    r = RedirectResponse(next if next.startswith("/") and not next.startswith("//") else "/", 303)
+    r = RedirectResponse(safe_next(next), 303)
     r.set_cookie("s", tok, httponly=True, samesite="lax", max_age=365 * 86400,
                  secure=os.environ.get("CP_SECURE") == "1")
     return r
@@ -443,11 +553,11 @@ def start_session(c, uid: int, next: str):
 def login(request: Request, name: str = Form(...), pw: str = Form(...), next: str = Form("/")):
     ip = client_ip(request)
     if limited("login:" + ip, 20, 3600):
-        return RedirectResponse("/login?err=too+many+tries,+wait+an+hour", 303)
+        return login_error("too many tries, wait an hour", next)
     with db() as c:
-        u = c.execute("select * from users where name=?", (name,)).fetchone()
+        u = c.execute("select * from users where lower(name)=lower(?)", (name.strip(),)).fetchone()
         if not u or not check_pw(pw, u["pw"]):
-            return RedirectResponse("/login?err=wrong+name+or+password", 303)
+            return login_error("wrong name or password", next)
         return start_session(c, u["id"], next)
 
 
@@ -469,17 +579,18 @@ def human(token: str, ip: str) -> bool:
 def signup(request: Request, name: str = Form(...), pw: str = Form(...), next: str = Form("/"),
            cf_turnstile_response: str = Form("", alias="cf-turnstile-response")):
     ip = client_ip(request)
+    name = name.strip()
     if not NAME_RX.match(name):
-        return RedirectResponse("/login?err=names+are+2-20+letters,+digits,+-+or+_", 303)
+        return login_error("names are 2-20 letters, digits, - or _", next)
     if len(pw) < 8:
-        return RedirectResponse("/login?err=use+at+least+8+characters+for+the+password", 303)
+        return login_error("use at least 8 characters for the password", next)
     if limited("signup:" + ip, 5, 86400):
-        return RedirectResponse("/login?err=too+many+new+accounts+from+here+today", 303)
+        return login_error("too many new accounts from here today", next)
     if not human(cf_turnstile_response, ip):
-        return RedirectResponse("/login?err=the+bot+check+didn't+pass,+try+again", 303)
+        return login_error("the bot check didn't pass, try again", next)
     with db() as c:
         if c.execute("select 1 from users where lower(name)=lower(?)", (name,)).fetchone():
-            return RedirectResponse("/login?err=that+name+is+taken", 303)
+            return login_error("that name is taken", next)
         first = c.execute("select count(*) from users").fetchone()[0] == 0
         uid = c.execute("insert into users(name, pw, created, is_admin) values(?,?,?,?) returning id",
                         (name, hash_pw(pw), time.time(), int(first))).fetchone()["id"]
@@ -724,6 +835,9 @@ def take_upload(u, key: str) -> str:
 
 @app.post("/api/draft")
 async def api_draft(request: Request):
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > MAX_BYTES + 100_000:  # before reading it all in
+        raise HTTPException(413, "traces are capped at 10 MB")
     body = await request.body()
     if len(body) > MAX_BYTES + 100_000:
         raise HTTPException(413, "traces are capped at 10 MB")
@@ -732,12 +846,16 @@ async def api_draft(request: Request):
         cleanup(c)
         try:
             d = json.loads(body)
-        except json.JSONDecodeError:
-            raise HTTPException(400, "send JSON")
+        except ValueError:
+            d = None
+        if not isinstance(d, dict):
+            raise HTTPException(400, "send a JSON object")
         title = (d.get("title") or "").strip()[:120]
         if len(title) < 4:
             raise HTTPException(400, "give it a title")
-        content = take_upload(u, d["key"]) if d.get("key") else (d.get("content") or "")
+        content = take_upload(u, str(d["key"])) if d.get("key") else d.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise HTTPException(400, "there's nothing in that upload")
         kind = "artifact" if d.get("kind") == "artifact" else "trace"
         outcome = d.get("outcome") if d.get("outcome") in ("worked", "partly", "failed", "unsure") else "unsure"
         leftover = ct.scan_secrets(content)
@@ -747,6 +865,7 @@ async def api_draft(request: Request):
         harness = model = None
         n_msgs = n_tools = 0
         search_text = content[:100_000]
+        same = content  # what makes two uploads the same one
         if kind == "trace":
             try:
                 harness, model, msgs = ct.detect_and_convert(content)
@@ -756,14 +875,17 @@ async def api_draft(request: Request):
             n_tools = sum(len(m.get("toolCalls") or []) for m in msgs)
             if n_msgs < 2 or not any(m["role"] == "assistant" for m in msgs):
                 raise HTTPException(400, "a trace needs at least one user message and one model reply")
-            harness = d.get("harness") or harness
+            harness = str(d.get("harness") or harness)[:40]
+            same = json.dumps(msgs, sort_keys=True, ensure_ascii=False)  # the messages, whatever the title says
             content = ct.to_sts(harness, model, msgs, title)
             search_text = "\n".join(m.get("content") or "" for m in msgs if m["role"] in ("user", "assistant"))[:100_000]
             if ct.scan_secrets(content):  # conversion can join split strings
                 raise HTTPException(422, "secrets found after conversion; redact and try again")
-        sha = hashlib.sha256(re.sub(r'"id":\s*"[0-9a-f]+"', "", content).encode()).hexdigest()
-        if c.execute("select 1 from items where sha=?", (sha,)).fetchone():
-            raise HTTPException(409, "this exact trace is already here")
+        sha = hashlib.sha256(same.encode()).hexdigest()
+        dup = c.execute("select id, user_id from items where sha=?", (sha,)).fetchone()
+        if dup:
+            raise HTTPException(409, f"you've already uploaded this one: {site_url(request)}/item/{dup['id']}"
+                                if dup["user_id"] == u["id"] else "this exact trace is already here")
         # Drafts get an unguessable key; the file moves to traces/ when it's published.
         key = f"drafts/{secrets.token_urlsafe(24)}.jsonl.gz"
         storage.put_text(store, key, content)
@@ -813,13 +935,14 @@ def do_publish(c, u, iid: int):
     if not it or it["published"]:
         raise HTTPException(404, "no draft with that number")
     today = c.execute("select count(*) from items where user_id=? and published > ?", (u["id"], time.time() - 86400)).fetchone()[0]
-    if today >= daily_cap(u):
+    if today >= daily_cap(u) and not u["is_admin"]:
         raise HTTPException(429, f"you've published {today} today, which is the limit for now. Accounts get more room after their first week.")
     key = f"traces/{it['sha'][:2]}/{it['sha']}.jsonl.gz"
     if it["blob_key"] != key:
         store.copy(it["blob_key"], key)
-        store.delete(it["blob_key"])
     c.execute("update items set published=?, blob_key=? where id=?", (time.time(), key, iid))
+    if it["blob_key"] != key:
+        store.delete(it["blob_key"])
 
 
 @app.post("/item/{iid}/delete")
@@ -830,9 +953,24 @@ def delete(request: Request, iid: int, csrf: str = Form("")):
         if not it or (it["user_id"] != u["id"] and not u["is_admin"]):
             raise HTTPException(404)
         c.execute("delete from comments where item_id=?", (iid,))
+        c.execute("delete from flags where item_id=?", (iid,))
         c.execute("delete from items where id=?", (iid,))
         store.delete(it["blob_key"])
+        if it["published"] is not None:
+            _export_due.set()  # take it out of the full download too
         return RedirectResponse(f"/user/{u['name']}", 303)
+
+
+@app.post("/comment/{cid}/delete")
+def delete_comment(request: Request, cid: int, csrf: str = Form("")):
+    """Feedback can be removed by whoever wrote it, and by admins."""
+    with db() as c:
+        u = require_user(request, c, csrf)
+        cm = c.execute("select id, item_id, user_id from comments where id=?", (cid,)).fetchone()
+        if not cm or (cm["user_id"] != u["id"] and not u["is_admin"]):
+            raise HTTPException(404)
+        c.execute("delete from comments where id=?", (cid,))
+        return RedirectResponse(f"/item/{cm['item_id']}#comments", 303)
 
 
 @app.post("/item/{iid}/comment")
@@ -863,6 +1001,9 @@ def flag(request: Request, iid: int, csrf: str = Form("")):
         u = require_user(request, c, csrf)
         if time.time() - u["created"] < 86400 and not u["is_admin"]:
             raise HTTPException(403, "accounts can flag once they're a day old")
+        it = c.execute("select user_id from items where id=? and published is not null and dead=0", (iid,)).fetchone()
+        if not it or (it["user_id"] == u["id"] and not u["is_admin"]):  # only what's public, and not your own
+            raise HTTPException(404)
         if c.execute("insert into flags values(?,?) on conflict do nothing", (u["id"], iid)).rowcount:
             c.execute("update items set flags=flags+1 where id=?", (iid,))
         if u["is_admin"]:
@@ -870,13 +1011,34 @@ def flag(request: Request, iid: int, csrf: str = Form("")):
         else:
             c.execute("update items set dead=1 where id=? and flags>=?", (iid, FLAGS_TO_HIDE))
         it = c.execute("select dead, blob_key from items where id=?", (iid,)).fetchone()
-        if it and it["dead"] and it["blob_key"].startswith("traces/"):
-            # Move a hidden trace off its public address in the bucket.
-            key = f"hidden/{secrets.token_urlsafe(24)}.jsonl.gz"
+        if it["dead"]:
+            if it["blob_key"].startswith("traces/"):
+                # Move a hidden trace off its public address in the bucket.
+                key = f"hidden/{secrets.token_urlsafe(24)}.jsonl.gz"
+                store.copy(it["blob_key"], key)
+                store.delete(it["blob_key"])
+                c.execute("update items set blob_key=? where id=?", (key, iid))
+            _export_due.set()
+        return RedirectResponse("/", 303)
+
+
+@app.post("/item/{iid}/restore")
+def restore(request: Request, iid: int, csrf: str = Form("")):
+    """An admin puts a hidden trace back. The accounts that flagged it can't flag it
+    again, so it takes three new ones to hide it a second time."""
+    with db() as c:
+        u = require_user(request, c, csrf)
+        it = c.execute("select * from items where id=?", (iid,)).fetchone()
+        if not u["is_admin"] or not it or not it["dead"]:
+            raise HTTPException(404)
+        key = it["blob_key"]
+        if key.startswith("hidden/"):
+            key = f"traces/{it['sha'][:2]}/{it['sha']}.jsonl.gz"
             store.copy(it["blob_key"], key)
             store.delete(it["blob_key"])
-            c.execute("update items set blob_key=? where id=?", (key, iid))
-        return RedirectResponse("/", 303)
+        c.execute("update items set dead=0, flags=0, blob_key=? where id=?", (key, iid))
+        _export_due.set()
+        return RedirectResponse(f"/item/{iid}", 303)
 
 
 @app.exception_handler(HTTPException)
