@@ -612,8 +612,8 @@ def test_for_search_engines():
     assert '<meta name="description" content="It worked on the second try.">' in page
     front = anon.get("/").text
     assert "<title>commontraces: real coding-agent traces in the public domain</title>" in front
-    assert "level the playing field" in front and "Everything published here is CC0" in front
-    assert "<h1>Use the logs sitting on your computer to help open-source LLM development.</h1>" in front
+    assert "level the playing field and accelerate open-source LLM research.</p>" in front and "Everything published here is CC0" in front
+    assert "<h1>Contribute the logs sitting on your computer to accelerate open-source LLM development.</h1>" in front
     assert '<a href="/data">download and use</a>' in front and "the open-weight labs have almost none" in front
     assert "The <a href=\"/faq\">FAQ</a> has more on how we protect your privacy.</p>" in front
     assert "source</a>" not in front and "The code for" not in front  # only once the repository is public
@@ -622,7 +622,7 @@ def test_for_search_engines():
     assert '<input name="q"' in anon.get("/search").text
     was, A.SOURCE_OK = A.SOURCE_OK, True   # and once it's public, the code is linked
     try:
-        assert f'The code for commontraces is fully <a href="{A.SOURCE_URL}">open-source</a>.</p>' in anon.get("/").text
+        assert f'privacy. commontraces is fully <a href="{A.SOURCE_URL}">open-source</a>.</p>' in anon.get("/").text
     finally:
         A.SOURCE_OK = was
     # the steps: three ways to install, and the uv one names the package only once it's on PyPI

@@ -1,17 +1,14 @@
-<h1>
-  <a href="https://commontraces.org"><picture><source media="(prefers-color-scheme: dark)" srcset="server/static/logo-dark.svg"><img src="server/static/logo.svg" width="24" height="24" alt=""></picture></a>
-  commontraces
-</h1>
+<h1><a href="https://commontraces.org"><picture><source media="(prefers-color-scheme: dark)" srcset="server/static/logo-dark.svg"><img src="server/static/logo.svg" width="24" height="24" alt=""></picture></a> commontraces</h1>
 
 <br>
 
-**Use the logs sitting on your computer to help open-source LLM development.**
+**Contribute the logs sitting on your computer to accelerate open-source LLM development.**
 
 The site is [commontraces.org](https://commontraces.org).
 
 commontraces is a crowdsourced collection of real coding agent traces. The uploaded traces are CC0 (public domain), free for any person or organization to [download and use](https://commontraces.org/data).
 
-Current closed-source AI labs see an enormous number of real sessions through their own products, and can mine them for training data. The open-source community and the open-weight labs have almost none. The goal of commontraces is to give them that data to level the playing field.
+Current closed-source AI labs see an enormous number of real sessions through their own products, and can mine them for training data. The open-source community and the open-weight labs have almost none. The goal of commontraces is to give them that data to level the playing field and accelerate open-source LLM research.
 
 **Privacy.** Our upload cli redacts keys and personal details locally, on your device. You can also flag sessions that shouldn't be uploaded at all using your own coding agent. You don't need an email to start contributing, and you can publish anonymously, in which case we don't store who the author was at all.
 
