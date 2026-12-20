@@ -514,14 +514,28 @@ def model_ready() -> bool:
     return model_here() or bool(model_python())
 
 
+_PROGRESS: dict = {}
+
+
 def _model_progress(done: int, total: int):
+    """A percentage at the keyboard. And once, for anyone, how long a long one will take:
+    the model is slow on a CPU, and an agent waiting on this should know to wait."""
+    now = time.time()
+    first = _PROGRESS.setdefault("first", (done, now))
+    if "said" not in _PROGRESS and done > first[0] and now > first[1]:
+        _PROGRESS["said"] = True
+        left = (total - done) * (now - first[1]) / (done - first[0])
+        if left > 45:
+            sys.stderr.write(f"\r  privacy model: about {max(1, round(left / 60))} min to read this session "
+                             f"({total // 1024:,} KB) on this machine\n")
     if sys.stderr.isatty():
         sys.stderr.write(f"\r  privacy model: {100 * done // max(1, total)}% " if done < total else "\r" + " " * 26 + "\r")
-        sys.stderr.flush()
+    sys.stderr.flush()
 
 
 def find_spans(text: str) -> list[dict]:
     """What the privacy model tags in text (see model_spans), wherever the model is installed."""
+    _PROGRESS.clear()
     if model_here():
         return model_spans(text, progress=_model_progress)
     py = model_python()
@@ -534,13 +548,11 @@ def find_spans(text: str) -> list[dict]:
     try:
         with open(src, "w", encoding="utf-8") as f:
             f.write(text)
-        show = sys.stderr.isatty()
-        r = subprocess.run([py, os.path.abspath(__file__), "_spans", src, dest],
-                           env=dict(os.environ, COMMONTRACES_PII_MODEL=pii_model(), PYTHONIOENCODING="utf-8"),
-                           stdout=subprocess.DEVNULL, stderr=None if show else subprocess.PIPE)
+        quiet = {"TRANSFORMERS_VERBOSITY": "error", "HF_HUB_DISABLE_PROGRESS_BARS": "1", "TOKENIZERS_PARALLELISM": "false"}
+        r = subprocess.run([py, os.path.abspath(__file__), "_spans", src, dest], stdout=subprocess.DEVNULL,
+                           env=dict(os.environ, COMMONTRACES_PII_MODEL=pii_model(), PYTHONIOENCODING="utf-8", **quiet))
         if r.returncode != 0 or not os.path.exists(dest):
-            last = (r.stderr or b"").decode("utf-8", "replace").strip().splitlines()[-1:] if not show else []
-            raise RuntimeError(last[0] if last else "the model stopped with an error")
+            raise RuntimeError("the model stopped with an error (it's printed above)")
         with open(dest, encoding="utf-8") as f:
             return json.load(f)
     finally:
@@ -2225,7 +2237,7 @@ def prep(path: str, use_model: bool | None = None, images: bool | None = None) -
 # it asks the network is whether the project's repo page is public, and
 # COMMONTRACES_OFFLINE=1 turns that off.
 # ---------------------------------------------------------------------------
-CHECK_VERSION = 6  # bump when the check changes, so cached results are redone
+CHECK_VERSION = 7  # bump when the check changes, so cached results are redone
 FREE_MAIL = {"gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "yahoo.com", "icloud.com",
              "me.com", "proton.me", "protonmail.com", "fastmail.com", "aol.com", "gmx.com", "hey.com", "qq.com",
              "163.com", "users.noreply.github.com", "noreply.github.com", "github.com", "anthropic.com", "openai.com",
@@ -2422,7 +2434,7 @@ def repo_public(host: str, path: str, cache: dict | None = None) -> bool | None:
 
 
 def privacy_check(text: str, folder: str | None = None, cache: dict | None = None, local: bool = False,
-                  repos: list | None = None) -> dict:
+                  repos: list | None = None, pictures: int | None = None) -> dict:
     """Rate a session (its converted text, before redaction) for company and personal
     information. Returns {"level": low|medium|high, "score", "reasons": [{"kind", "why"}]}.
     local says the text's paths are this machine's, so the repos they point into are
@@ -2481,7 +2493,7 @@ def privacy_check(text: str, folder: str | None = None, cache: dict | None = Non
             domains.add(dom)
     if domains:
         add("company", 2, f"you typed an email address at {some(domains)}")
-    pics = count_pictures(text)
+    pics = count_pictures(text) if pictures is None else pictures  # the list reads sessions without their pictures
     if pics:  # a screenshot can show anything, and no rule reads one: never low until someone has looked
         add("pictures", 2, f"it has {pics} picture{'' if pics == 1 else 's'}, which the rules can't read: look at "
                            f"{'it' if pics == 1 else 'each one'}, or leave {'it' if pics == 1 else 'them'} out with --no-images")
@@ -2602,7 +2614,7 @@ def session_info(path: str, check: bool = True, cache: dict | None = None) -> di
         try:
             text, first, n, pics = _summary_text(path)
             info.update(first=first, messages=n, cleaned_bytes=len(text), images=pics,
-                        privacy=privacy_check(text, info["folder"], cache, local=True))
+                        privacy=privacy_check(text, info["folder"], cache, local=True, pictures=pics))
             info["turns"] = _turns(text)  # for the reminder
         except (ValueError, OSError, sqlite3.Error, KeyError, TypeError) as e:
             info.update(first="", messages=0, privacy={"level": "unknown", "score": 0,
