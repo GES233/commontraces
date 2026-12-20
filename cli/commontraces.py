@@ -10,7 +10,7 @@
   commontraces publish 12     make draft 12 public (--anonymous: with no account on it)
   commontraces exclude ~/work never show or share sessions from a folder
   commontraces setup          let Claude Code or Codex do all of this for you
-  commontraces remind on      a line in your agent, now and then, when sessions look fine to share
+  commontraces remind on      one line when you start an agent, if finished sessions look safe to share
 
 Nothing leaves your machine until `upload`, and that only saves a private
 draft you review on the site. Stdlib only. `--model` also needs
@@ -2222,6 +2222,7 @@ def session_info(path: str, check: bool = True, cache: dict | None = None) -> di
             text, first, n, pics = _summary_text(path)
             info.update(first=first, messages=n, cleaned_bytes=len(text), images=pics,
                         privacy=privacy_check(text, info["folder"], cache, local=True))
+            info["turns"] = _turns(text)  # for the reminder
         except (ValueError, OSError, sqlite3.Error, KeyError, TypeError) as e:
             info.update(first="", messages=0, privacy={"level": "unknown", "score": 0,
                                                         "reasons": [{"kind": "error", "why": f"couldn't read it: {e}"}]})
@@ -2706,6 +2707,7 @@ def setup_agents(site: str, yes: bool = False) -> None:
     print("\nFor other agents, add this MCP server (stdio):", " ".join(mcp_cmd))
     if did:
         print("Then ask your agent: \"share my last session on commontraces\".")
+    remind_offer(yes)
 
 
 # ---------------------------------------------------------------------------
@@ -3309,18 +3311,20 @@ def tui_plain(site: str, include_sub: bool = False) -> int:
 
 # ---------------------------------------------------------------------------
 # Reminder: `commontraces remind` is run by an agent's session-start hook and
-# prints one line when finished sessions look fine to share. `remind on` adds
-# the hook to the agents on this machine and `remind off` takes it out.
+# prints one line when finished sessions look safe to share. It is off until
+# `remind on` adds the hook to the agents on this machine (`setup` asks too),
+# and `remind off` takes it out. It only tells you: it uploads nothing.
 #
 # It is built to stay out of the way. At most one line a day, and less often
-# each time a line is ignored. A session is mentioned once. It never asks the
-# network, it answers in a fraction of a second, and if anything goes wrong it
-# prints nothing. Sessions it has no time to rate are rated after it has
+# each time a line is ignored. A session is mentioned once. It rates sessions
+# with the privacy check's rules alone: no model is loaded and the network is
+# never asked. It answers in a fraction of a second, and if anything goes wrong
+# it prints nothing. Sessions it has no time to rate are rated after it has
 # answered, for the next line to count.
 # ---------------------------------------------------------------------------
-REMIND_QUIET = 30 * 60         # a session that changed more recently than this may still be going
+REMIND_QUIET = 3600            # a session that changed more recently than this may still be going
 REMIND_WINDOW = 14 * 86400     # older sessions aren't news
-REMIND_FLOOR = 10              # messages, tool calls and their results included: shorter isn't worth a line
+REMIND_TURNS = 3               # things you asked for in the session: fewer isn't worth a line
 REMIND_WAIT = (1, 3, 7, 30)    # days until the next line: one step further each time a line is ignored
 REMIND_NOW = (0.3, 1 << 20)    # in the hook: seconds for the whole look, and the biggest file to start rating
 REMIND_LATER = (20, 32 << 20)  # after the hook has answered: seconds for rating, and the biggest file
@@ -3431,7 +3435,7 @@ def _remind_rate(path: str, memo: dict, cfg: dict, read: bool = True) -> dict:
         _UNASKED = set()
         info = session_info(path, check=True, cache=memo)
         memo.pop(path, None)  # memo is only for what's known about repos
-        fits = (info.get("messages") or 0) >= REMIND_FLOOR and 0 < (info.get("cleaned_bytes") or 0) <= MAX_UPLOAD
+        fits = _remind_fits(info)
         out["ok"] = fits and (info.get("privacy") or {}).get("level") == "low"
         if fits and _UNASKED:
             out.update(ok=None, need=sorted(_UNASKED))
@@ -3440,6 +3444,24 @@ def _remind_rate(path: str, memo: dict, cfg: dict, read: bool = True) -> dict:
     finally:
         _UNASKED = None
     return out
+
+
+def _turns(text: str) -> int:
+    """How many things the person asked for in a converted trace. session_info keeps it
+    beside the rating."""
+    n = 0
+    for row in text.splitlines():
+        if '"role": "user"' in row:  # few lines have it, so few are parsed
+            try:
+                n += json.loads(row)["message"]["role"] == "user"
+            except (ValueError, KeyError, TypeError):
+                pass
+    return n
+
+
+def _remind_fits(info: dict) -> bool:
+    """Long enough to be worth a line, and small enough for the site to take."""
+    return (info.get("turns") or 0) >= REMIND_TURNS and 0 < (info.get("cleaned_bytes") or 0) <= MAX_UPLOAD
 
 
 def _remind_stamp(path: str, size: int, mtime: float) -> str:
@@ -3455,7 +3477,7 @@ def _remind_stamp(path: str, size: int, mtime: float) -> str:
 
 def remind_words(n: int) -> str:
     what, them = ("1 finished session looks", "it") if n == 1 else (f"{n} finished sessions look", "them")
-    return (f"commontraces: {what} fine to share. Run `commontraces` to see {them}, "
+    return (f"commontraces: {what} safe to share. Run `commontraces` to see {them}, "
             "or `commontraces remind off` to stop these notes.")
 
 
@@ -3490,11 +3512,10 @@ def _remind_line(now: float) -> tuple[str, list]:
             continue
         stamp = _remind_stamp(p, size, mtime)
         full = cache.get(p) if isinstance(cache.get(p), dict) else {}
-        if stamp and full.get("stamp") == stamp and isinstance(full.get("privacy"), dict):
+        if stamp and full.get("stamp") == stamp and isinstance(full.get("privacy"), dict) and "turns" in full:
             # A normal run rated it, and that run could ask about its repo.
             folder = full.get("folder")
-            ok = (full["privacy"].get("level") == "low" and (full.get("messages") or 0) >= REMIND_FLOOR
-                  and 0 < (full.get("cleaned_bytes") or 0) <= MAX_UPLOAD)
+            ok = full["privacy"].get("level") == "low" and _remind_fits(full)
         else:
             mine = seen.get(p) if isinstance(seen.get(p), dict) else {}
             again = mine.get("stamp") != stamp  # new, or it has changed
@@ -3506,6 +3527,10 @@ def _remind_line(now: float) -> tuple[str, list]:
                 if size > REMIND_NOW[1] or time.monotonic() > stop:
                     cold.append([p, size])
                     continue
+                # Noted as "can't tell" first. If rating it never finishes and the agent stops
+                # this hook, the note stays, and the session isn't tried at every start.
+                seen[p] = _remind_rate(p, memo, cfg, read=False)
+                _put_json(str(_remind_file()), st)
                 mine = seen[p] = _remind_rate(p, memo, cfg)
             folder, ok = mine.get("folder"), mine.get("ok")
         if ok and folder_allowed(folder, cfg):
@@ -3540,19 +3565,22 @@ def remind_catch_up(cold: list) -> None:
         cfg, cache = load_config(), load_cache()
         cfg, cache = cfg if isinstance(cfg, dict) else {}, cache if isinstance(cache, dict) else {}
         memo = {"repos": dict(cache["repos"]) if isinstance(cache.get("repos"), dict) else {}}
-        stop, done = time.monotonic() + REMIND_LATER[0], {}
-        for p, size in cold:
-            if time.monotonic() > stop:
-                break
-            done[p] = _remind_rate(p, memo, cfg, read=size <= REMIND_LATER[1])
-        if done:
+        stop = time.monotonic() + REMIND_LATER[0]
+
+        def note(path, rating):
             lock = _remind_lock(True)
             try:
                 st = _remind_load()  # as it is now: a hook may have run in the meantime
-                st["seen"].update(done)
+                st["seen"][path] = rating
                 _put_json(str(_remind_file()), st)
             finally:
                 lock.close()
+        for p, size in cold:
+            if time.monotonic() > stop:
+                break
+            note(p, _remind_rate(p, memo, cfg, read=False))  # "can't tell", in case rating it never finishes
+            if size <= REMIND_LATER[1]:
+                note(p, _remind_rate(p, memo, cfg))
     finally:
         busy.close()
 
@@ -3598,7 +3626,7 @@ def remind_hook(shape: str | None = None) -> int:
     line, cold = "", []
     try:
         line, cold = remind_line()
-    except (Exception, SystemExit):  # this runs inside someone's agent: say nothing, never an error
+    except BaseException:  # this runs inside someone's agent: say nothing, never an error, even on Ctrl-C
         line, cold = "", []
     try:
         out = remind_shape(line, shape)
@@ -3606,7 +3634,7 @@ def remind_hook(shape: str | None = None) -> int:
             print(out, flush=True)
         if cold:
             _later(lambda: remind_catch_up(cold))
-    except (Exception, SystemExit):
+    except BaseException:
         try:  # nobody is reading any more: don't let Python complain about that on its way out
             os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         except (OSError, ValueError, AttributeError):
@@ -3799,10 +3827,37 @@ def remind_setup(action: str, names: list[str]) -> int:
         print("Nothing was changed.")
         return 1
     if action == "on":
-        print("\nFrom now on, when you start a session you may see one line saying that finished sessions look fine "
+        print("\nFrom now on, when you start a session you may see one line saying that finished sessions look safe "
               "to share. It shows at most once a day, and less often when you don't act on it. Nothing is uploaded "
               "until you do that yourself. `commontraces remind off` takes it out again.")
     return 0
+
+
+def remind_offer(yes: bool) -> None:
+    """`commontraces setup` asks about the reminder as well. It stays off unless you say
+    yes at the keyboard: -y answers for the skill and the MCP server, not for this."""
+    off = []
+    for agent in REMIND_AGENTS:
+        path, here = _remind_where(agent)
+        if not here:
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                doc = json.load(f)
+        except FileNotFoundError:
+            doc = {}
+        except (OSError, ValueError):
+            continue
+        if isinstance(doc, dict) and not _remind_on(agent, doc) and not (agent == "codex" and _codex_toml_hooks(path)[1]):
+            off.append(agent)
+    if not off:
+        return
+    if yes:
+        print("\n`commontraces remind on` adds one line when you start a session, at most once a day, when finished "
+              "sessions look safe to share.")
+    elif _ask("\nWhen you start a session, show one line, at most once a day, when finished sessions look safe to "
+              "share? Nothing is uploaded. [y/N] ", "n").lower() in ("y", "yes"):
+        remind_setup("on", off)
 
 
 def main(argv=None):
@@ -3883,8 +3938,8 @@ def main(argv=None):
         x.add_argument("--remove", action="store_true", help="take these off the list instead")
     st = sub.add_parser("setup", help="add the commontraces skill and MCP server to Claude Code and Codex")
     st.add_argument("-y", "--yes", action="store_true", help="don't ask before each one")
-    rm = sub.add_parser("remind", help="a line in your agent, at most once a day, when finished sessions look fine "
-                                       "to share. `remind on` adds it, `remind off` takes it out")
+    rm = sub.add_parser("remind", help="one line when you start an agent, at most once a day, if finished sessions "
+                                       "look safe to share. Off until `remind on`; `remind off` takes it out")
     rm.add_argument("action", nargs="?", choices=["on", "off", "status"])
     rm.add_argument("agents", nargs="*", metavar="AGENT", help=f"{', '.join(REMIND_AGENTS)} (default: the ones on this "
                                                                 "machine). There's no reminder for opencode or pi yet")

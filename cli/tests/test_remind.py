@@ -32,28 +32,35 @@ def home(tmp_path, monkeypatch):
         raise AssertionError("the reminder asked the network")
     monkeypatch.setattr(urllib.request.OpenerDirector, "open", no_network)
     monkeypatch.setattr(urllib.request, "urlopen", no_network)
+
+    def no_model(*a, **k):
+        raise AssertionError("the reminder loaded the privacy model")
+    monkeypatch.setattr(ct, "model_spans", no_model)
+    monkeypatch.setattr(ct, "model_values", no_model)
     del LATER[:]
     monkeypatch.setattr(ct, "_later", lambda fn: LATER.append(fn) or True)  # tests rate in the open, not in a fork
     return h
 
 
-def session(home, name, turns=4, cwd="/home/jane/oss/tool", age=2 * 3600, at=None, pad=0):
-    """A made-up Claude Code session of `turns` requests, last changed `age` seconds before T0."""
+def session(home, name, turns=4, cwd="/home/jane/oss/tool", age=2 * 3600, at=None, pad=0, tools=1):
+    """A made-up Claude Code session of `turns` requests with `tools` tool calls each, last
+    changed `age` seconds before T0."""
     rows, n = [], 0
+
+    def row(kind, message):
+        rows.append({"type": kind, "sessionId": name, "uuid": str(len(rows) + 1), "cwd": cwd, "message": message})
     for i in range(turns):
-        rows.append({"type": "user", "sessionId": name, "uuid": str(n + 1), "cwd": cwd,
-                     "message": {"role": "user", "content": f"please fix test number {i} in the parser ({name})"}})
-        rows.append({"type": "assistant", "sessionId": name, "uuid": str(n + 2),
-                     "message": {"id": f"m{n}", "model": "claude-x", "role": "assistant",
-                                 "content": [{"type": "text", "text": "Looking at it."},
-                                             {"type": "tool_use", "id": f"t{n}", "name": "Bash", "input": {"command": "pytest -q"}}]}})
-        rows.append({"type": "user", "sessionId": name, "uuid": str(n + 3),
-                     "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"t{n}",
-                                                              "content": "1 passed" + " ok" * pad}]}})
-        rows.append({"type": "assistant", "sessionId": name, "uuid": str(n + 4),
-                     "message": {"id": f"m{n + 1}", "model": "claude-x", "role": "assistant",
-                                 "content": [{"type": "text", "text": "Fixed, the test passes now."}]}})
-        n += 4
+        row("user", {"role": "user", "content": f"please fix test number {i} in the parser ({name})"})
+        for _ in range(tools):
+            n += 1
+            row("assistant", {"id": f"m{n}", "model": "claude-x", "role": "assistant",
+                              "content": [{"type": "text", "text": "Looking at it."},
+                                          {"type": "tool_use", "id": f"t{n}", "name": "Bash", "input": {"command": "pytest -q"}}]})
+            row("user", {"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"t{n}",
+                                                      "content": "1 passed" + " ok" * pad}]})
+        n += 1
+        row("assistant", {"id": f"m{n}", "model": "claude-x", "role": "assistant",
+                          "content": [{"type": "text", "text": "Fixed, the test passes now."}]})
     d = home / ".claude" / "projects" / "-home-jane-oss-tool"
     d.mkdir(parents=True, exist_ok=True)
     p = d / f"{name}.jsonl"
@@ -82,8 +89,9 @@ def cli(capsys, *args):
 
 def test_nothing_to_say(home):
     assert ct.remind_line(T0) == ("", [])
-    session(home, "one-request", turns=1)                      # too short to matter
-    session(home, "still-going", age=10 * 60)                  # changed ten minutes ago
+    session(home, "two-requests", turns=2)                     # too short to matter
+    session(home, "one-long-request", turns=1, tools=12)       # however many tool calls it took
+    session(home, "still-going", age=45 * 60)                  # changed within the hour
     session(home, "long-ago", age=20 * DAY)                    # not news
     session(home, "at-work", cwd="/home/jane/acme-internal/api")  # the privacy check doesn't rate it low
     assert line() == ""
@@ -92,13 +100,13 @@ def test_nothing_to_say(home):
 
 def test_counts_what_is_worth_sharing(home):
     session(home, "a")
-    assert line() == ("commontraces: 1 finished session looks fine to share. Run `commontraces` to see it, "
+    assert line() == ("commontraces: 1 finished session looks safe to share. Run `commontraces` to see it, "
                       "or `commontraces remind off` to stop these notes.")
     session(home, "b", at=T0 + 2 * DAY)
     session(home, "c", at=T0 + 2 * DAY)
     session(home, "at-work", cwd="/home/jane/acme-internal/api", at=T0 + 2 * DAY)
     said = line(T0 + 2 * DAY)
-    assert said.startswith("commontraces: 2 finished sessions look fine to share. Run `commontraces` to see them,")
+    assert said.startswith("commontraces: 2 finished sessions look safe to share. Run `commontraces` to see them,")
     assert "\n" not in said and len(said) < 160
 
 
@@ -208,6 +216,33 @@ def test_too_big_to_read_unasked(home, monkeypatch):
     assert "1 finished session looks" in line(T0 + 3600)
 
 
+def test_a_session_that_never_finishes_rating_is_tried_once(home, monkeypatch, capsys):
+    session(home, "fine", age=3 * 3600)
+    stuck = session(home, "stuck")  # the newer of the two, so it's rated first
+    real, tried = ct.session_info, []
+
+    class Killed(BaseException):
+        """The agent gave up on the hook and stopped it."""
+
+    def info(path, check=True, cache=None):
+        if check and path == stuck:
+            tried.append(path)
+            raise Killed()
+        return real(path, check=check, cache=cache)
+    monkeypatch.setattr(ct, "session_info", info)
+    assert cli(capsys, "remind", "--for", "codex") == (0, "", "")
+    assert tried == [stuck] and state(home)["seen"][stuck]["ok"] is None
+    code, out, err = cli(capsys, "remind", "--for", "codex")  # the next start: it's left alone, and the rest is counted
+    assert (code, err) == (0, "") and json.loads(out) == {"systemMessage": ct.remind_words(1)} and tried == [stuck]
+    # and the same when it was left for after the hook
+    stuck = session(home, "stuck-later", at=T0 + 2 * DAY)
+    del tried[:]
+    with pytest.raises(Killed):
+        ct.remind_catch_up([[stuck, 10]])
+    assert tried == [stuck] and state(home)["seen"][stuck]["ok"] is None
+    assert ct.remind_line(T0 + 2 * DAY) == ("", [])
+
+
 def test_uses_what_a_normal_run_already_rated(home, monkeypatch):
     session(home, "a"), session(home, "b"), session(home, "at-work", cwd="/home/jane/acme-internal/api")
     assert len(ct.sessions()) == 3
@@ -216,6 +251,26 @@ def test_uses_what_a_normal_run_already_rated(home, monkeypatch):
     assert "2 finished sessions look" in line()
     # The reminder leaves the list's cache alone: the numbers in `commontraces list` come from it.
     assert (home / ".cache" / "commontraces" / "sessions.json").read_bytes() == cache
+
+
+def test_a_rating_from_before_turns_were_counted_is_redone(home):
+    a = session(home, "a")
+    ct.sessions()
+    cache = ct.load_cache()
+    assert cache[a]["turns"] == 4 and cache[a]["messages"] == 16
+    del cache[a]["turns"]  # as an older commontraces left it
+    ct.save_cache(cache)
+    assert "1 finished session looks" in line()
+    assert state(home)["seen"][a]["ok"] is True  # rated by the reminder itself
+
+
+def test_turns_are_what_the_person_asked():
+    def msg(**m):
+        return json.dumps({"type": "message", "message": m})
+    text = "\n".join([json.dumps({"type": "session", "harness": "x"}),
+                      msg(role="user", content="first"), msg(role="assistant", content='then I set "role": "user"'),
+                      msg(role="tool", content={"role": "user"}), msg(content="second", role="user"), "{not json \"role\": \"user\""])
+    assert ct._turns(text) == 2 and ct._turns("") == 0
 
 
 def test_never_asks_the_network(home, monkeypatch, tmp_path):
@@ -242,7 +297,7 @@ def test_never_asks_the_network(home, monkeypatch, tmp_path):
 def test_any_error_prints_nothing(home, monkeypatch, capsys, shape, quiet):
     session(home, "a")
     args = ["remind"] + (["--for", shape] if shape else [])
-    for boom in (RuntimeError("no"), SystemExit("Error: no"), OSError("disk")):
+    for boom in (RuntimeError("no"), SystemExit("Error: no"), OSError("disk"), KeyboardInterrupt()):
         def fail(*a, **k):
             raise boom
         monkeypatch.setattr(ct, "discover", fail)
@@ -417,6 +472,34 @@ def test_antigravity_round_trip(home, capsys):
     assert json.loads(path.read_text()) == before
 
 
+def test_setup_asks_and_the_answer_defaults_to_no(home, capsys, monkeypatch):
+    import io
+    import shutil
+    (home / ".claude").mkdir()
+    (home / ".codex").mkdir()
+    monkeypatch.setattr(shutil, "which", lambda name: None)  # no real agent is started, and no MCP server added
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: io.BytesIO(b"# the skill"))
+    asked = []
+
+    def answers(*replies):
+        replies = list(replies)
+        monkeypatch.setattr(ct, "_ask", lambda q, default="": (asked.append(q), replies.pop(0) or default)[1])
+    hooks = lambda: (os.path.exists(home / ".claude" / "settings.json"), os.path.exists(home / ".codex" / "hooks.json"))
+    answers("y", "y", "")  # yes to the skill twice, then Enter at the reminder's question
+    ct.setup_agents("http://127.0.0.1:9")
+    assert len(asked) == 3 and "at most once a day" in asked[2] and asked[2].endswith("[y/N] ") and hooks() == (False, False)
+    ct.setup_agents("http://127.0.0.1:9", yes=True)  # -y, or an agent running it: it says how, and turns nothing on
+    out = capsys.readouterr().out
+    assert len(asked) == 3 and "`commontraces remind on` adds one line" in out and hooks() == (False, False)
+    answers("n", "n", "yes")
+    ct.setup_agents("http://127.0.0.1:9")
+    out = capsys.readouterr().out
+    assert hooks() == (True, True) and "Claude Code: on" in out and "Codex: on" in out
+    answers("n", "n")  # already on everywhere: it doesn't ask again
+    ct.setup_agents("http://127.0.0.1:9")
+    assert len(asked) == 8 and "remind" not in capsys.readouterr().out
+
+
 def test_only_agents_on_this_machine(home, capsys):
     code, out, _ = cli(capsys, "remind", "on")
     assert code == 1 and out == "Nothing was changed.\n" and os.listdir(home) == []
@@ -479,7 +562,7 @@ def test_the_installed_command_end_to_end(home, capsys, monkeypatch):
     assert (p.returncode, p.stdout, p.stderr) == (0, "", "") and time.time() - began < 5
     assert state(home)["told"] == {}
     for _ in range(100):  # the process the hook left behind rates the big one
-        if big in state(home)["seen"]:
+        if (state(home)["seen"].get(big) or {}).get("ok"):
             break
         time.sleep(0.1)
     assert state(home)["seen"][big]["ok"] is True
