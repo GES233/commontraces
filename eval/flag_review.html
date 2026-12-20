@@ -73,6 +73,7 @@ td.n { font-variant-numeric: tabular-nums; }
   <p class="session" id="title"></p>
   <p class="dim" id="where"></p>
   <p id="sum"></p>
+  <p>The model read each field below by itself, as text. Ids, roles and tool names are not shown: it doesn't read them, and its flags never change them.</p>
   <p><span class="r">Shaded text</span> would become a placeholder like [PERSON_1].
      <span class="t">Underlined text</span> was tagged and stays as written.
      Click either to find it in the list.</p>
@@ -191,9 +192,9 @@ function build() {
     el.className = "step";
     el.innerHTML = `<div class="role">${esc(s.role || "step")}</div>`;
     s.fields.forEach(f => {
-      if (f.k !== "content" && f.k !== "raw") el.insertAdjacentHTML("beforeend", `<div class="key">${esc(f.k)}</div>`);
+      if (f.k) el.insertAdjacentHTML("beforeend", `<div class="key">${esc(f.k)}</div>`);
       f.el = document.createElement("div");
-      f.el.className = "text" + (f.k === "content" && (s.role === "user" || s.role === "assistant") ? "" : " code");
+      f.el.className = "text" + ((!f.k || f.k === "reasoning") && (s.role === "user" || s.role === "assistant") ? "" : " code");
       f.el.addEventListener("click", e => {
         if (e.target.classList.contains("gap")) { f.open = true; draw(f); return; }
         const hit = e.target.closest("[data-v]");
@@ -212,9 +213,8 @@ function row(i) {
   let why;
   if (v.skip) why = v.skip[0].toUpperCase() + v.skip.slice(1) + ".";
   else if (!play) why = "Score below the cut-off.";
-  else if (!n && !v.struct) why = "No whole-word match, so nothing is replaced.";
-  else why = `Would be replaced in ${plural(n + v.struct, "place", "places")}.`;
-  if (play && v.struct) why += ` ${plural(v.struct, "is", "are")} in the file's own structure, not in the conversation, which would damage the file.`;
+  else if (!n) why = "No whole-word match, so nothing is replaced.";
+  else why = `Would be replaced in ${plural(n, "place", "places")}.`;
   const tags = v.n > 1 ? `, tagged ${v.n} times, top score ${v.max.toFixed(2)}` : `, scored ${v.max.toFixed(2)}`;
   return `<li class="row${i === sel ? " sel" : ""}" data-i="${i}">
     <button type="button" class="val" title="Show the next place">${esc(shownText)}</button>
@@ -224,7 +224,7 @@ function row(i) {
 
 function lists() {
   const all = V.map((v, i) => i).filter(shown);
-  const play = all.filter(inPlay).sort((p, q) => ((count[q] || 0) + V[q].struct) - ((count[p] || 0) + V[p].struct) || V[q].max - V[p].max);
+  const play = all.filter(inPlay).sort((p, q) => (count[q] || 0) - (count[p] || 0) || V[q].max - V[p].max);
   const rest = all.filter(i => !inPlay(i)).sort((p, q) => V[q].max - V[p].max);
   order = play.concat(rest);
   $("play").innerHTML = play.map(row).join("") || '<li class="dim">Nothing at this cut-off.</li>';
@@ -232,7 +232,7 @@ function lists() {
   $("restsum").textContent = `Tagged and kept (${rest.length})`;
   $("restbox").hidden = !rest.length;
   const every = V.map((v, i) => i).filter(inPlay);
-  const places = every.reduce((n, i) => n + (count[i] || 0) + V[i].struct, 0);
+  const places = every.reduce((n, i) => n + (count[i] || 0), 0);
   const tags = V.reduce((n, v) => n + v.n, 0);
   $("sum").textContent = `At ${cutoff.toFixed(2)}, the cli would replace ${plural(every.length, "different value", "different values")} in ${plural(places, "place", "places")}. `
     + `The model tagged text ${plural(tags, "time", "times")}.`;
@@ -318,7 +318,7 @@ $("labels").addEventListener("change", e => {
 });
 $("save").addEventListener("click", () => {
   const rows = V.map((v, i) => ({ value: v.v, label: name(v.l), top_score: v.max, tagged: v.n, replaced: inPlay(i),
-    places: inPlay(i) ? (count[i] || 0) + v.struct : 0, left_in_because: v.skip || (inPlay(i) ? null : "under the cut-off"),
+    places: inPlay(i) ? count[i] || 0 : 0, left_in_because: v.skip || (inPlay(i) ? null : "under the cut-off"),
     mark: verdict(i) || null }));
   const blob = new Blob([JSON.stringify({ session: D.source, cutoff, values: rows }, null, 1)], { type: "application/json" });
   const a = document.createElement("a");
@@ -329,7 +329,7 @@ $("save").addEventListener("click", () => {
 });
 
 $("title").textContent = D.title;
-$("where").textContent = `${D.source}, a ${D.harness} session, ${Math.round(D.bytes / 1024)} KB after cleaning. The model read it on ${D.made}. Nothing was uploaded.`;
+$("where").textContent = `${D.source}, a ${D.harness} session, ${Math.round(D.bytes / 1024)} KB after the rules. ${D.model} read it on ${D.made}. Nothing was uploaded.`;
 $("cut").value = cutoff;
 $("cutv").textContent = cutoff.toFixed(2);
 $("cutnote").textContent = `The cli uses ${D.cutoff.toFixed(2)}.`;

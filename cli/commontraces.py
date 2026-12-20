@@ -231,35 +231,41 @@ class Redactor:
         """Why a string a model flagged isn't replaced, or None when it is."""
         if len(value) < 3:
             return "under 3 characters"
-        if '"' in value or "\\" in value:
-            return "has a quote or an escape in it, so replacing it could break the JSON"
-        if PLACEHOLDER.search(value):
-            return "already a placeholder"
+        if PLACEHOLDER.search(value) or re.search(r"\[[A-Z][A-Z_]*\d*$|^[A-Z_]*_\d+\]", value):
+            return "already a placeholder"  # or cut through one, like "/home/[USER_"
         return None
 
     @staticmethod
     def value_rx(value: str):
         """Finds value as a whole word, so "Ann" doesn't turn "Annotate" into
-        "[PERSON_1]otate". The text is JSON, where a new line is written \\n: a word
-        right after one starts a line, though the character before it is a letter."""
+        "[PERSON_1]otate". Code writes a new line as \\n: a word right after one starts
+        a line, though the character before it is a letter."""
         return re.compile(r"(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))" + re.escape(value) + r"(?![A-Za-z0-9_])")
 
-    def apply_values(self, text: str, values: list[tuple[str, str]], source: str) -> str:
-        """Replace exact strings (from a model) everywhere. Skips values that
-        would break JSON escaping or are too short to be safe, and leaves a
-        picture's bytes alone: a short name can turn up in base64 by chance."""
-        parts = PACKED.split(text)  # text at the even places, packed data at the odd ones
-        for value, label in sorted(set(values), key=lambda x: -len(x[0])):
-            value = value.strip()
-            if self.unsafe_value(value):
-                continue
+    def apply_values(self, text: str, values: list[tuple[str, str]], source: str, everywhere: bool = False) -> str:
+        """Replace exact strings wherever they stand as whole words in text a person or
+        an agent wrote. A trace's own structure is left alone: a model's flag must not
+        rename a tool or break the id that ties a call to its result (see _map_text).
+        everywhere reaches those too, for a string a person asked to have taken out.
+        A value too short to be safe is skipped, and so are long packed runs, where a
+        short name turns up by chance."""
+        todo = sorted({(v.strip(), label) for v, label in values}, key=lambda x: (-len(x[0]), x))
+        todo = [(v, label) for v, label in todo if not self.unsafe_value(v)]
+        if not todo:
+            return text
+        rows, fields = _text_fields(text, everywhere)
+        texts = [PACKED.split(s) for _row, _path, s in fields]  # text at the even places, packed data at the odd ones
+        changed = False
+        for value, label in todo:
             rx = self.value_rx(value)
-            n = sum(len(rx.findall(p)) for p in parts[::2])
+            n = sum(len(rx.findall(p)) for parts in texts for p in parts[::2] if value in p)
             if n:
                 ph = self.placeholder(value, label, times=n)
-                parts[::2] = [rx.sub(lambda _m: ph, p) for p in parts[::2]]
+                for parts in texts:
+                    parts[::2] = [rx.sub(lambda _m: ph, p) if value in p else p for p in parts[::2]]
                 self.findings.append({"rule": source, "kind": "pii", "label": label})
-        return "".join(parts)
+                changed = True
+        return _put_back(rows, ["".join(parts) for parts in texts], everywhere) if changed else text
 
 
 _WHOLE = object()
@@ -286,6 +292,72 @@ def _is_blob(k: str, v: str, o: dict) -> bool:
     kind = o.get("type") if k == "data" and "/" in str(o.get("type") or "") else (
         o.get("media_type") or o.get("mimeType") or o.get("mime_type") or o.get("mime"))
     return isinstance(kind, str) and kind.startswith("image/")
+
+
+# A trace's own structure. A model that looks for names reads none of it and may replace
+# none of it: "user" is a role, not a person, and a tool call's id has to stay its id.
+_STRUCTURE = {"harness", "id", "model", "toolCallId"}
+_FIXED = {"type", "role", "attachments"}  # never text: replacing "user" must not unmake a role
+_JSON_STYLES = ({"ensure_ascii": False}, {"ensure_ascii": False, "separators": (",", ":")}, {}, {"separators": (",", ":")})
+
+
+def _nested(s: str):
+    """(object, how it was written) when a string is itself JSON, as a tool call's
+    arguments and many tool results are, and writing it back gives the same string."""
+    if len(s) < 2 or s[0] not in "{[" or s[-1] not in "}]" or len(s) > 4_000_000:
+        return None
+    try:
+        o = json.loads(s)
+    except (ValueError, RecursionError):
+        return None
+    for style in _JSON_STYLES:
+        if json.dumps(o, **style) == s:
+            return o, style
+    return None
+
+
+def _map_text(o, fn, path=(), free=False, depth=0, everywhere=False):
+    """o with fn(text, path) in place of each piece of text a person or an agent wrote,
+    in reading order. JSON inside a string is opened, so its text is read with its
+    escapes decoded, and written back the way it was. free: inside such JSON, where
+    every key is somebody's own and none is the trace's structure. everywhere: ids,
+    tool names and the model's name count as text too, for a person who asks to have
+    a string taken out."""
+    if isinstance(o, str):
+        inner = _nested(o) if depth < 2 else None
+        if inner is None:
+            return fn(o, path)
+        return json.dumps(_map_text(inner[0], fn, path, True, depth + 1, everywhere), **inner[1])
+    if isinstance(o, list):
+        return [_map_text(x, fn, path + (i,), free, depth, everywhere) for i, x in enumerate(o)]
+    if isinstance(o, dict):
+        def keep(k, v):  # a picture's bytes, the trace's structure, or a tool's name
+            if isinstance(v, str) and _is_blob(k, v, o):
+                return True
+            return not free and (k in _FIXED or (not everywhere and (k in _STRUCTURE or (k == "name" and "arguments" in o))))
+        return {k: v if keep(k, v) else _map_text(v, fn, path + (k,), free, depth, everywhere) for k, v in o.items()}
+    return o
+
+
+def _text_fields(text: str, everywhere: bool = False):
+    """(rows, fields). fields is every piece of text in a trace as [(row, path, text)],
+    in reading order; rows is what _put_back needs. Text that isn't JSON is one field."""
+    rows = _json_rows(text)
+    if rows is None:
+        return None, [(0, (), text)]
+    fields = []
+    for i, row in enumerate(rows[1:] if rows[0] is _WHOLE else rows):
+        _map_text(row, lambda s, p: fields.append((i, p, s)) or s, everywhere=everywhere)
+    return rows, fields
+
+
+def _put_back(rows, texts: list[str], everywhere: bool = False) -> str:
+    """The trace again, with texts where _text_fields found its fields."""
+    if rows is None:
+        return texts[0]
+    it = iter(texts)
+    put = lambda row: json.dumps(_map_text(row, lambda _s, _p: next(it), everywhere=everywhere), ensure_ascii=False)
+    return put(rows[1]) if rows[0] is _WHOLE else "\n".join(put(r) for r in rows) + "\n"
 
 
 def _map_strings(o, fn):
@@ -381,34 +453,92 @@ def _join_tags(tokens: list[dict]) -> list[dict]:
             for s in spans]
 
 
-def model_spans(text: str, chunk: int = 6000, progress=None) -> list[dict]:
-    """Everything openai/privacy-filter tags in text, whatever its score, in order:
-    [{"start", "end", "label", "score"}]. label is the model's own (private_person, ...)."""
+# Agents and models that the privacy model takes for people. Nearly every trace names one.
+NOT_PEOPLE = {"claude", "claude code", "codex", "gemini", "copilot", "cursor", "cline", "goose", "qwen", "aider", "devin",
+              "chatgpt", "gpt", "grok", "sonnet", "opus", "haiku", "anthropic", "openai"}
+_PAIRS = {")": "(", "]": "[", "}": "{", ">": "<"}
+_OPENERS = {v: k for k, v in _PAIRS.items()}
+
+
+def _tighten(text: str, a: int, b: int) -> tuple[int, int]:
+    """text[a:b] without what the model left round a tag: space, the comma or full stop
+    that goes on with the sentence, a quote or a bracket that nothing in it pairs with.
+    "https://x.dev/)" is the link and not the bracket; "(415) 555-0182" keeps both."""
+    while a < b:
+        first, last = text[a], text[b - 1]
+        if first.isspace() or (first in "\"'`" and text.count(first, a, b) % 2) or (
+                first in _OPENERS and text.count(first, a, b) > text.count(_OPENERS[first], a, b)):
+            a += 1
+        elif last.isspace() or last in ".,;:!?" or (last in "\"'`" and text.count(last, a, b) % 2) or (
+                last in _PAIRS and text.count(last, a, b) > text.count(_PAIRS[last], a, b)):
+            b -= 1
+        else:
+            break
+    return a, b
+
+
+def model_kept(value: str, label: str, names=()) -> str | None:
+    """Why the cli leaves in a value the model tagged, whatever its score, or None when
+    it would replace it. label is the placeholder's (PERSON, ...), and names are the
+    words the trace itself is made of (see structural_names)."""
+    if label == "DATE":
+        return "dates stay in"
+    if value in names:
+        return "a word the trace itself uses, like a tool's name"
+    if label == "PERSON" and value.lower() in NOT_PEOPLE:
+        return "the name of an agent or a model"
+    return Redactor.unsafe_value(value)
+
+
+def model_spans(text: str, chunk: int = 6000, progress=None, margin: int = 200) -> list[dict]:
+    """Everything openai/privacy-filter tags in a piece of plain text, whatever its
+    score, in order: [{"start", "end", "label", "score"}]. label is the model's own
+    (private_person, ...). The model reads chunk characters at a time with margin more
+    on each side, so what stands at a seam is read whole, with its surroundings."""
     global _CLF
     if _CLF is None:
         from transformers import pipeline  # optional dependency
         _CLF = pipeline("token-classification", model=pii_model(), aggregation_strategy="none", device=_device())
-    out, done = [], 0
+    out = []
     blank = PACKED.sub(lambda m: " " * len(m.group(0)), text)  # same length, so places still match
     for i in range(0, len(text), chunk):
-        part = blank[i:i + chunk + 200]  # chunks overlap, so an entity at a seam is seen whole once
+        lo = max(0, i - margin)
+        part = blank[lo:i + chunk + margin]
         for s in _join_tags(_CLF(part) if part.strip() else []):
-            a, b = i + s["start"], i + s["end"]
-            while a < b and text[a].isspace():
-                a += 1
-            while b > a and text[b - 1].isspace():
-                b -= 1
-            if a < b and a >= done:  # not empty, and not the one the chunk before already found
+            a, b = _tighten(text, lo + s["start"], lo + s["end"])
+            if a < b and i <= a < i + chunk:  # one that starts in a margin belongs to the chunk beside this one
                 out.append({"start": a, "end": b, "label": s["label"], "score": s["score"]})
-                done = b
         if progress:
             progress(min(i + chunk, len(text)), len(text))
     return out
 
 
-# The model reads the file as it is written, JSON and all, so a tag can run over the
-# quote that closes a string, or land on a tool's name. Both are handled here.
-_EDGE = " \t\r\n\"'\\.,;:!?()[]{}<>"
+def model_fields(text: str, chunk: int = 6000, progress=None) -> tuple[list, list[dict]]:
+    """What the model tags in a trace, read the way a person reads it: one field at a
+    time, as text with its escapes decoded, and none of the file's keys, ids and roles.
+    Read as raw JSONL it tagged tool-call ids as secrets. Read with its neighbours, a
+    message lost its street address to the code in the tool call after it.
+
+    Returns (fields, tags). fields is [(row, path, text)], every piece of text in the
+    trace. tags is [{"field", "start", "end", "label", "score", "text"}], where start
+    and end are places in that field's text and nothing is left out for a low score.
+    This is the model's whole answer, for a page or an agent to go through."""
+    _rows, fields = _text_fields(text)
+    total, done, tags = sum(len(f[2]) for f in fields), 0, []
+    for i, (_row, _path, s) in enumerate(fields):
+        if len(s.strip()) >= 3:  # nothing shorter is ever replaced
+            step = (lambda n, _all, base=done: progress(base + n, total)) if progress else None
+            tags += [{"field": i, "start": x["start"], "end": x["end"], "label": x["label"], "score": x["score"],
+                      "text": s[x["start"]:x["end"]]} for x in model_spans(s, chunk, step)]
+        done += len(s)
+    if progress:
+        progress(total, total)
+    return fields, tags
+
+
+# The model reads a trace's text and not its keys, but text still says `Bash` and
+# `user`, and the model takes those for people. They are left in.
+_EDGE = " \t\r\n\"'\\.,;:!?()[]{}<>"  # for a tag given as a place in the file as it is written
 _STS_WORDS = {"session", "message", "user", "assistant", "tool", "system", "type", "role", "content", "reasoningContent",
               "toolCalls", "toolCallId", "function", "name", "arguments", "attachments", "data", "file", "model", "harness"}
 
@@ -430,27 +560,29 @@ def structural_names(text: str) -> set[str]:
 def model_findings(text: str, spans: list[dict], threshold: float = MODEL_CUTOFF) -> tuple[list[tuple[str, str]], list[dict]]:
     """What the model tagged, sorted into what gets replaced, [(value, label)], and what
     is left in for a person or their agent to look at, [{"text", "label", "score",
-    "times", "why"}], highest score first."""
-    keep = structural_names(text) if text[:1] == "{" else set()
-    sure, unsure = [], {}
+    "times", "why"}], highest score first. spans are model_fields' tags; one without
+    its "text" is a place in the file as it is written."""
+    names = structural_names(text) if text[:1] == "{" else set()
+    sure, unsure = {}, {}
     for s in spans:
-        value, label = text[s["start"]:s["end"]].strip(_EDGE), placeholder_label(s["label"])
-        if label == "DATE" or len(value) < 3 or PLACEHOLDER.search(value) or value in keep:
+        value = s["text"] if "text" in s else text[s["start"]:s["end"]].strip(_EDGE)
+        label = placeholder_label(s["label"])
+        if model_kept(value, label, names):
             continue  # dates are everywhere in a log, and the rest can't be told from noise
-        why = Redactor.unsafe_value(value) or (
-            f"scored {s['score']:.2f}, under the {threshold} it takes to be replaced" if s["score"] < threshold else None)
-        if why is None:
-            if (value, label) not in sure:
-                sure.append((value, label))
+        if s["score"] >= threshold:
+            sure[(value, label)] = True
         else:
+            why = f"scored {s['score']:.2f}, under the {threshold} it takes to be replaced"
             u = unsure.setdefault(value, {"text": value, "label": label, "score": 0.0, "times": 0, "why": why})
             u["score"], u["times"] = max(u["score"], round(float(s["score"]), 2)), u["times"] + 1
     taken = {v for v, _ in sure}
-    return sure, sorted((u for v, u in unsure.items() if v not in taken), key=lambda u: -u["score"])
+    return list(sure), sorted((u for v, u in unsure.items() if v not in taken), key=lambda u: -u["score"])
 
 
 def model_values(text: str, threshold: float = MODEL_CUTOFF, chunk: int = 6000) -> list[tuple[str, str]]:
-    return model_findings(text, model_spans(text, chunk), threshold)[0]
+    """What the cli replaces on the model's word: (value, label) for each tag scored at
+    least threshold, without what model_kept leaves in."""
+    return model_findings(text, model_fields(text, chunk)[1], threshold)[0]
 
 
 # Which model, and where it runs. torch and transformers are big, so they get a folder
@@ -522,7 +654,7 @@ def _model_progress(done: int, total: int):
     the model is slow on a CPU, and an agent waiting on this should know to wait."""
     now = time.time()
     first = _PROGRESS.setdefault("first", (done, now))
-    if "said" not in _PROGRESS and done > first[0] and now > first[1]:
+    if "said" not in _PROGRESS and done > first[0] and now - first[1] >= 5:  # a few seconds' reading: one short field says little
         _PROGRESS["said"] = True
         left = (total - done) * (now - first[1]) / (done - first[0])
         if left > 45:
@@ -534,10 +666,10 @@ def _model_progress(done: int, total: int):
 
 
 def find_spans(text: str) -> list[dict]:
-    """What the privacy model tags in text (see model_spans), wherever the model is installed."""
+    """What the privacy model tags in a trace (see model_fields), wherever the model is installed."""
     _PROGRESS.clear()
     if model_here():
-        return model_spans(text, progress=_model_progress)
+        return model_fields(text, progress=_model_progress)[1]
     py = model_python()
     if not py:
         raise RuntimeError("it isn't installed: `commontraces model install` adds it")
@@ -566,7 +698,7 @@ def _spans_worker(args: list[str]) -> int:
     """`commontraces _spans in out`: what find_spans runs inside the model's own folder."""
     with open(args[0], encoding="utf-8") as f:
         text = f.read()
-    spans = model_spans(text, progress=_model_progress)
+    spans = model_fields(text, progress=_model_progress)[1]
     with open(args[1], "w", encoding="utf-8") as f:
         json.dump(spans, f)
     return 0
@@ -3055,7 +3187,7 @@ def redact_file(path: str, values: list[str], label: str = "PRIVATE") -> dict:
     for v in values:
         v = v.strip()
         why = Redactor.unsafe_value(v)
-        new = text if why else red.apply_values(text, [(v, label)], "review")
+        new = text if why else red.apply_values(text, [(v, label)], "review", everywhere=True)
         done[v] = why or (red.seen[v][1] if new != text else 0)
         text = new
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

@@ -470,7 +470,8 @@ def test_model_tags_are_joined_into_whole_entities(monkeypatch):
     assert ct.model_values(text) == [("Maren Halvorsen", "PERSON"), ("555", "PHONE")]   # 0.6 is under the cut-off
     out = ct.Redactor().apply_values(text, ct.model_values(text), "privacy-filter")
     assert out == "Thanks, [PERSON_1] will ask Wen. Not O'Brien, call [PHONE_1]."
-    assert ct.Redactor.unsafe_value("ok") and ct.Redactor.unsafe_value('a"b') and not ct.Redactor.unsafe_value("Wen")
+    assert ct.Redactor.unsafe_value("ok") and ct.Redactor.unsafe_value("[EMAIL_1]") and not ct.Redactor.unsafe_value("Wen")
+    assert ct.Redactor.unsafe_value("/home/[USER_") and ct.Redactor.unsafe_value("USER_1]/proj") and not ct.Redactor.unsafe_value("a[0] USER_ID]")
 
 
 def test_a_flagged_name_at_the_start_of_a_line_is_replaced():
@@ -492,3 +493,113 @@ def test_the_model_step_leaves_packed_data_alone(monkeypatch):
     out = ct.Redactor().apply_values(text, [("Wen", "PERSON")], "privacy-filter")
     row = json.loads(out)["message"]
     assert row["content"] == "Ask [PERSON_1]." and row["attachments"][0]["data"] == blob
+
+
+def _trace(model="Maren Halvorsen"):
+    args = json.dumps({"file_path": "notes.md", "content": 'Owner:\nMaren Halvorsen\n"q"'}, separators=(",", ":"))
+    msgs = [{"role": "user", "content": 'Ask "Maren Halvorsen" first.\nMaren Halvorsen signs off. A user error. Marenda stays.'},
+            {"role": "assistant", "content": "ok", "model": model,
+             "toolCalls": [{"id": "call_Maren Halvorsen", "type": "function", "function": {"name": "Write", "arguments": args}}]},
+            {"role": "tool", "toolCallId": "call_Maren Halvorsen", "content": json.dumps({"stdout": "by Maren Halvorsen\n", "code": 0})},
+            {"role": "user", "content": "ship it to 412 Larkin St, unit 4"}, {"role": "assistant", "content": "ok, done"}]
+    return ct.Redactor().apply_structured(ct.to_sts("claude-code", "m", msgs))
+
+
+def test_the_model_step_reads_and_replaces_text_not_structure():
+    sts = _trace()
+    rows, fields = ct._text_fields(sts)
+    assert [".".join(map(str, p)) for _r, p, _s in fields] == [
+        "message.content", "message.content", "message.toolCalls.0.function.arguments.file_path",
+        "message.toolCalls.0.function.arguments.content", "message.content.stdout", "message.content", "message.content"]
+    assert fields[3][2] == 'Owner:\nMaren Halvorsen\n"q"'                       # JSON inside a string is read decoded
+    assert ct._put_back(rows, [s for _r, _p, s in fields]) == sts               # and written back as it was
+    red = ct.Redactor()
+    out = red.apply_values(sts, [("Maren Halvorsen", "PERSON"), ("user", "PERSON"), ('"q"', "SECRET"), ("Write", "PERSON")], "privacy-filter")
+    rows = [json.loads(line) for line in out.splitlines()]
+    assert rows[1]["message"] == {"role": "user", "content": 'Ask "[PERSON_1]" first.\n[PERSON_1] signs off. A [PERSON_2] error. Marenda stays.'}
+    call = rows[2]["message"]["toolCalls"][0]
+    assert rows[2]["message"]["model"] == "Maren Halvorsen" and call["id"] == rows[3]["message"]["toolCallId"] == "call_Maren Halvorsen"
+    assert call["function"]["name"] == "Write"
+    assert call["function"]["arguments"] == '{"file_path":"notes.md","content":"Owner:\\n[PERSON_1]\\n[SECRET_1]"}'   # still compact, still JSON
+    assert json.loads(rows[3]["message"]["content"]) == {"stdout": "by [PERSON_1]\n", "code": 0}
+    assert {r["value"]: r["times"] for r in red.replaced()}["Maren Halvorsen"] == 4
+    assert ct.Redactor().apply_values(sts, [("Nobody Here", "PERSON"), ("ok", "PERSON")], "privacy-filter") == sts
+    assert ct.Redactor().apply_values("Ask Maren Halvorsen.\nMaren Halvorsen", [(" Maren Halvorsen", "PERSON")], "x") == "Ask [PERSON_1].\n[PERSON_1]"
+
+
+def test_model_fields_reads_one_field_at_a_time(monkeypatch):
+    sts = _trace(model="m-1")
+    docs = []
+
+    def clf(doc):  # tags the name and the address wherever it is shown them
+        docs.append(doc)
+        out = []
+        for word, label, score in (("Maren Halvorsen", "private_person", 0.99), ("412 Larkin St, unit 4", "private_address", 0.9)):
+            at = -1
+            while (at := doc.find(word, at + 1)) >= 0:
+                out.append({"entity": "S-" + label, "index": at, "score": score, "start": at, "end": at + len(word)})
+        return sorted(out, key=lambda t: t["start"])
+    monkeypatch.setattr(ct, "_CLF", clf)
+    seen = []
+    fields, tags = ct.model_fields(sts, progress=lambda done, total: seen.append((done, total)))
+    assert docs == [s for _r, _p, s in fields if len(s) >= 3]                    # each field alone, and "ok" isn't worth a call
+    assert docs[2] == 'Owner:\nMaren Halvorsen\n"q"' and not any('"role"' in d or "call_Maren" in d for d in docs)
+    got = [(".".join(map(str, fields[t["field"]][1])), t["text"], fields[t["field"]][2][t["start"]:t["end"]]) for t in tags]
+    assert got == [("message.content", "Maren Halvorsen", "Maren Halvorsen"), ("message.content", "Maren Halvorsen", "Maren Halvorsen"),
+                   ("message.toolCalls.0.function.arguments.content", "Maren Halvorsen", "Maren Halvorsen"),
+                   ("message.content.stdout", "Maren Halvorsen", "Maren Halvorsen"),
+                   ("message.content", "412 Larkin St, unit 4", "412 Larkin St, unit 4")]
+    assert seen[-1][0] == seen[-1][1] == sum(len(s) for _r, _p, s in fields) and seen == sorted(seen)
+    assert ct.model_values(sts) == [("Maren Halvorsen", "PERSON"), ("412 Larkin St, unit 4", "ADDRESS")]
+    out = ct.Redactor().apply_values(sts, ct.model_values(sts), "privacy-filter")
+    assert "Larkin" not in out and '"id": "call_Maren Halvorsen"' in out and out.count("[PERSON_1]") == 4   # the id is not text
+    assert ct.model_values(_trace()) == [("412 Larkin St, unit 4", "ADDRESS")]     # what the trace calls its model is left in
+
+
+def test_a_persons_own_redact_reaches_tool_names_and_ids(tmp_path):
+    sts = _trace()
+    red = ct.Redactor()
+    out = red.apply_values(sts, [("call_Maren Halvorsen", "PRIVATE"), ("Write", "PRIVATE"), ("user", "PRIVATE"), ("m", "PRIVATE")], "review", everywhere=True)
+    rows = [json.loads(line) for line in out.splitlines()]
+    call = rows[2]["message"]["toolCalls"][0]
+    assert call["id"] == rows[3]["message"]["toolCallId"] == "[PRIVATE_1]" and call["function"]["name"] == "[PRIVATE_2]"
+    assert rows[1]["message"]["role"] == "user" and "A [PRIVATE_3] error" in rows[1]["message"]["content"]   # a role stays a role
+    assert rows[0]["type"] == "session" and rows[0]["model"] == "m"                                         # too short to take out
+    # an edited file that isn't written the way the cli writes it is left as it is when nothing matches
+    loose = sts.replace('{"type": "session"', '{ "type":"session"', 1)
+    assert ct.Redactor().apply_values(loose, [("nobody here", "PRIVATE")], "review", everywhere=True) == loose
+
+
+def test_the_model_reads_a_seam_whole(monkeypatch):
+    text = "x" * 95 + " Maren Halvorsen " + "y" * 200            # the name straddles the first 100 characters
+    seen = []
+
+    def clf(part):
+        seen.append(part)
+        at = part.find("Maren Halvorsen")
+        cut = part.find("Maren") if at < 0 else -1               # a chunk that ends mid-name would tag the half it sees
+        return ([{"entity": "S-private_person", "index": 1, "score": 0.99, "start": at, "end": at + 15}] if at >= 0 else
+                [{"entity": "S-private_person", "index": 1, "score": 0.99, "start": cut, "end": len(part)}] if cut >= 0 else [])
+    monkeypatch.setattr(ct, "_CLF", clf)
+    spans = ct.model_spans(text, chunk=100, margin=20)
+    assert [text[s["start"]:s["end"]] for s in spans] == ["Maren Halvorsen"]     # once, and whole
+    assert len(seen) == 4 and len(seen[0]) == 120 and len(seen[1]) == 140
+
+
+def test_a_tag_loses_the_punctuation_round_it_and_agents_are_not_people(monkeypatch):
+    tight = lambda s: s[slice(*ct._tighten(s, 0, len(s)))]
+    assert [tight(s) for s in (' https://x.dev/) ', 'https://x.dev/post/".', "https://x.dev/a .", "(415) 555-0182", "Chris I.",
+                               "https://en.wikipedia.org/wiki/Foo_(bar)", "'Maren Halvorsen", "St. Louis, Mo.,", "?!")] == [
+        "https://x.dev/", "https://x.dev/post/", "https://x.dev/a", "(415) 555-0182", "Chris I",
+        "https://en.wikipedia.org/wiki/Foo_(bar)", "Maren Halvorsen", "St. Louis, Mo", ""]
+    text = "Claude asked Maren Halvorsen, then Claude Shannon. See (https://x.dev/) on 2026-01-05."
+    tags = [("Claude", "private_person", 0.99), ("Maren Halvorsen,", "private_person", 0.99), ("Claude Shannon.", "private_person", 0.9),
+            ("https://x.dev/)", "private_url", 0.95), ("2026-01-05", "private_date", 0.99)]
+    monkeypatch.setattr(ct, "_CLF", lambda part: [{"entity": "S-" + label, "index": i, "score": score, "start": part.index(w), "end": part.index(w) + len(w)}
+                                                   for i, (w, label, score) in enumerate(tags)])
+    assert ct.model_values(text) == [("Maren Halvorsen", "PERSON"), ("Claude Shannon", "PERSON"), ("https://x.dev/", "URL")]
+    assert ct.model_kept("Claude", "PERSON") and ct.model_kept("2026-01-05", "DATE") and ct.model_kept("x", "PERSON")
+    assert ct.model_kept("Bash", "PERSON", {"Bash"}) and not ct.model_kept("Bashir", "PERSON", {"Bash"})
+    assert not ct.model_kept("Claude Shannon", "PERSON") and not ct.model_kept("claude", "URL")
+    out = ct.Redactor().apply_values(text, ct.model_values(text), "privacy-filter")
+    assert out == "Claude asked [PERSON_1], then [PERSON_2]. See ([URL_1]) on 2026-01-05."

@@ -103,7 +103,7 @@ def m_pf(text):
 
 def m_rules_pf(text):
     r = ct.Redactor()
-    out = r.apply_rules(text)
+    out = r.apply_structured(text)  # as the cli does it
     out = r.apply_values(out, pf_values(out), "privacy-filter")
     return out, [f["label"] for f in r.findings]
 

@@ -81,7 +81,7 @@ def test_redact_takes_text_out_of_a_cleaned_file(tmp_path, monkeypatch, capsys):
     r = ct.prepare(session(tmp_path), out=str(tmp_path / "s.cleaned.jsonl"))
     assert ct.main(["redact", r["path"], "Wen Oduya", "Northfold Logistics", "nobody here", 'a"b', "--as", "person", "--json"]) == 0
     done = json.loads(capsys.readouterr().out)["replaced"]
-    assert done["Wen Oduya"] == 1 and done["Northfold Logistics"] == 1 and done["nobody here"] == 0 and "quote" in done['a"b']
+    assert done["Wen Oduya"] == 1 and done["Northfold Logistics"] == 1 and done["nobody here"] == 0 and done['a"b'] == 0
     msgs = [json.loads(x)["message"] for x in open(r["path"]).read().splitlines()[1:]]
     assert msgs[2]["content"] == "Bash says [PERSON_2] and [PERSON_3]"       # numbered on from the one already there
     assert ct.prepare(r["path"])["text"].count("[PERSON_3]") == 1             # and the edit is what gets uploaded

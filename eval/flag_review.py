@@ -18,9 +18,10 @@
   python3 eval/flag_review.py --serve --bind "$(tailscale ip -4)"   # or to your own devices
 
 Each session is cleaned with the rules, then openai/privacy-filter reads the
-result exactly as `commontraces --model` does. The page shows the session with
-every piece of text the model tagged, its label and its score, and every place
-the cli would put a placeholder. Mark the false flags as you go and download them.
+result exactly as `commontraces --model` does: field by field, as text. The page
+shows the session with every piece of text the model tagged, its label and its
+score, and every place the cli would put a placeholder. Mark the false flags as
+you go and download them.
 
 The pages hold your sessions' text. They are written to eval/out/flags, which
 is git-ignored and readable only by you, and nothing is sent anywhere.
@@ -31,7 +32,6 @@ transformers torch, then python eval/flag_review.py.
 from __future__ import annotations
 
 import argparse
-import bisect
 import hashlib
 import html
 import http.server
@@ -48,139 +48,77 @@ sys.path.insert(0, str(HERE.parent / "cli"))
 import commontraces as ct  # noqa: E402
 
 
-def encode(obj) -> tuple[str, list[tuple[int, int, tuple, str]]]:
-    """json.dumps(obj, ensure_ascii=False), plus where each string value sits in it:
-    (start, end, path, value), start and end being inside the quotes."""
-    out, found, pos = [], [], 0
-
-    def emit(s):
-        nonlocal pos
-        out.append(s)
-        pos += len(s)
-
-    def walk(o, path):
-        if isinstance(o, str):
-            enc = json.dumps(o, ensure_ascii=False)
-            found.append((pos + 1, pos + len(enc) - 1, path, o))
-            emit(enc)
-        elif isinstance(o, dict):
-            emit("{")
-            for i, (k, v) in enumerate(o.items()):
-                emit((", " if i else "") + json.dumps(k, ensure_ascii=False) + ": ")
-                walk(v, path + (k,))
-            emit("}")
-        elif isinstance(o, list):
-            emit("[")
-            for i, v in enumerate(o):
-                emit(", " if i else "")
-                walk(v, path + (i,))
-            emit("]")
-        else:
-            emit(json.dumps(o))
-
-    walk(obj, ())
-    return "".join(out), found
-
-
-def decoded_offsets(value: str) -> list[int]:
-    """For each character of value's JSON encoding, its index in value, so a place in
-    the file can be shown in the text a person reads. One more entry marks the end."""
-    at = []
-    for i, ch in enumerate(value):
-        enc = json.dumps(ch, ensure_ascii=False)[1:-1]  # "\\n" for a newline, the character itself otherwise
-        at += [i] * len(enc)
-    return at + [len(value)]
-
-
-def layout(text: str) -> tuple[list[dict], list[dict], list[int]]:
-    """The cleaned file as steps of text fields, each field knowing where it sits in the file."""
-    steps, fields, starts, pos = [], [], [], 0
-    for line in text.split("\n"):
-        if line.strip():
-            try:
-                row = json.loads(line)
-                enc, strings = encode(row)
-            except ValueError:
-                row, enc, strings = None, None, []
-            if enc != line or not isinstance(row, dict):  # not a line this file's writer made: show it as it is
-                row, strings = {"type": "raw"}, [(0, len(line), ("raw",), None)]
-            msg = row.get("message") if isinstance(row.get("message"), dict) else {}
-            step = {"role": msg.get("role") or row.get("type") or "", "fields": []}
-            for a, b, where, value in strings:
-                name = ".".join(str(x) for x in where if x != "message")
-                if name in ("type", "role"):
-                    continue
-                f = {"k": name, "t": line[a:b] if value is None else value, "m": [], "o": [],
-                     "_at": None if value is None else decoded_offsets(value), "_start": pos + a, "_end": pos + b}
-                step["fields"].append(f)
-                fields.append(f)
-                starts.append(pos + a)
-            steps.append(step)
-        pos += len(line) + 1
-    return steps, fields, starts
+def where(row: dict, path: tuple) -> str:
+    """What the page calls a field. A message's own text needs no name."""
+    path = tuple(x for x in path if x != "message")
+    if path == ("content",):
+        return ""
+    if path[:1] == ("reasoningContent",):
+        return "reasoning"
+    if path[:1] == ("toolCalls",) and path[2:4] == ("function", "arguments"):
+        try:
+            name = row["message"]["toolCalls"][path[1]]["function"]["name"]
+        except (KeyError, IndexError, TypeError):
+            name = "a tool"
+        rest = ".".join(str(x) for x in path[4:])
+        return f"call to {name}" + (f", {rest}" if rest else "")
+    if path[:1] == ("content",):  # a tool's answer that is JSON: its own keys
+        return ".".join(str(x) for x in path[1:])
+    return ".".join(str(x) for x in path)
 
 
 def analyse(path: str, say=print) -> dict:
-    """One session: its cleaned text as steps, everything the model tagged in it, and
-    every place the cli would replace a tagged value."""
-    text, _red, harness = ct.prep(path, False, images=False)  # the model reads text, so pictures are left off the page
+    """One session: its cleaned text field by field, everything the model tagged in it,
+    and every place the cli would replace a tagged value."""
+    text, _red, harness = ct.prep(path, False, images=False)  # rules only; the model reads text, so pictures are left off
     t0 = time.time()
-    spans = ct.model_spans(text, progress=lambda done, total: say(f"\r  model: {100 * done // total}%", end="", flush=True))
-    say(f"\r  model: {len(spans)} tags in {time.time() - t0:.0f} s")
-    steps, fields, starts = layout(text)
+    fields, tags = ct.model_fields(text, progress=lambda done, total: say(f"\r  model: {100 * done // max(total, 1)}%", end="", flush=True))
+    say(f"\r  model: {len(tags)} tags in {time.time() - t0:.0f} s")
+    rows = ct._json_rows(text) or []
+    rows = rows[1:] if rows and rows[0] is ct._WHOLE else rows
 
-    def place(a: int, b: int):
-        """The field that holds file[a:b], with the same place in the field's own text."""
-        i = bisect.bisect_right(starts, a) - 1
-        f = fields[i] if i >= 0 else None
-        if f is None or a >= f["_end"]:
-            return None, 0, 0, False
-        whole = b <= f["_end"]
-        a, b = a - f["_start"], min(b, f["_end"]) - f["_start"]
-        if f["_at"] is not None:
-            a, b = f["_at"][a], f["_at"][b]
-        return f, a, b, whole
+    steps, by_row, shown = [], {}, []
+    for i, where_, s in fields:
+        row = rows[i] if i < len(rows) and isinstance(rows[i], dict) else {}
+        f = {"k": where(row, where_), "t": s, "m": [], "o": []}
+        shown.append(f)
+        if not s.strip():
+            continue
+        if i not in by_row:
+            msg = row.get("message") if isinstance(row.get("message"), dict) else {}
+            by_row[i] = {"role": msg.get("role") or row.get("type") or "", "fields": []}
+            steps.append(by_row[i])
+        by_row[i]["fields"].append(f)
 
-    values, index = [], {}
-    for s in spans:
-        raw = text[s["start"]:s["end"]]
-        key = (raw, s["label"])
+    values, index, names = [], {}, ct.structural_names(text)
+    for t in tags:
+        f = shown[t["field"]]
+        raw = f["t"][t["start"]:t["end"]]
+        key = (raw, t["label"])
         if key not in index:
             index[key] = len(values)
-            skip = ct.Redactor.unsafe_value(raw)
-            if ct.MODEL_LABELS.get(s["label"]) == "DATE":
-                skip = "the cli keeps dates"
-            elif s["label"] not in ct.MODEL_LABELS:
-                skip = "the cli doesn't use this label"
-            values.append({"v": raw, "l": s["label"], "max": 0.0, "n": 0, "skip": skip, "out": 0, "struct": 0})
+            values.append({"v": raw, "l": t["label"], "max": 0.0, "n": 0,
+                           "skip": ct.model_kept(raw, ct.placeholder_label(t["label"]), names)})
         v = values[index[key]]
-        v["max"], v["n"] = max(v["max"], round(s["score"], 4)), v["n"] + 1
-        f, a, b, _whole = place(s["start"], s["end"])
-        if f is None or a >= b:  # in a key or between fields, not in text a person or an agent wrote
-            v["out"] += 1
-        else:
-            f["m"].append([a, b, index[key], round(s["score"], 4)])
+        v["max"], v["n"] = max(v["max"], round(t["score"], 4)), v["n"] + 1
+        f["m"].append([t["start"], t["end"], index[key], round(t["score"], 4)])
 
     # The cli replaces a flagged value everywhere it stands as a whole word, not only where the model saw it.
     for i, v in enumerate(values):
         if v["skip"]:
             continue
-        for m in ct.Redactor.value_rx(v["v"]).finditer(text):
-            f, a, b, whole = place(m.start(), m.end())
-            if f is None or not whole or a >= b:
-                v["struct"] += 1  # a key, a role or the like: replacing it changes the file's structure
-            else:
-                f["o"].append([a, b, i])
-    for f in fields:
-        for k in ("_at", "_start", "_end"):
-            del f[k]
+        rx = ct.Redactor.value_rx(v["v"])
+        for f in shown:
+            if v["v"] in f["t"]:
+                blank = ct.PACKED.sub(lambda m: " " * len(m.group(0)), f["t"])  # nothing is replaced inside packed data
+                f["o"] += [[m.start(), m.end(), i] for m in rx.finditer(blank)]
 
-    first = next((f["t"] for s in steps if s["role"] == "user" for f in s["fields"] if f["k"] == "content" and f["t"].strip()), "")
+    first = next((f["t"] for s in steps if s["role"] == "user" for f in s["fields"] if not f["k"]), "")
     title = " ".join(first.split())[:90] or os.path.basename(path)
     return {"id": hashlib.sha256(path.encode()).hexdigest()[:12], "title": title, "harness": harness,
             "source": ct.short_dir(path), "bytes": len(text.encode()), "cutoff": ct.MODEL_CUTOFF,
-            "labels": {k: v.lower() for k, v in ct.MODEL_LABELS.items()}, "values": values, "steps": steps,
-            "made": time.strftime("%Y-%m-%d %H:%M")}
+            "labels": {v["l"]: ct.placeholder_label(v["l"]).lower() for v in values}, "values": values, "steps": steps,
+            "model": ct.pii_model(), "made": time.strftime("%Y-%m-%d %H:%M")}
 
 
 def page(data: dict) -> str:
