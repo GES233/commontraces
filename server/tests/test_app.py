@@ -39,31 +39,30 @@ def test_flow():
     b.post(f"/item/{iid}/comment", data={"csrf": cb, "text": "step 2 skipped the tests", "step": "2", "verdict": "bad"})
     page = b.get(f"/item/{iid}").text
     assert "step 2 skipped the tests" in page and "points" not in page
-    d = [json.loads(l) for l in b.get("/dump.jsonl").text.splitlines()]
-    assert d[0]["feedback"][0]["verdict"] == "bad" and d[0]["license"] == "CC0-1.0"
+    # everything is listed in an index, one line a trace, with where its file is
+    d = [json.loads(l) for l in b.get("/data/index.jsonl").text.splitlines()]
+    assert d[0]["feedback"][0]["verdict"] == "bad" and d[0]["license"] == "CC0-1.0" and d[0]["steps"] == 2
+    assert d[0]["file"].endswith(f"/item/{iid}.jsonl") and "content" not in d[0]
+    assert TestClient(A.app).get(d[0]["file"]).status_code == 200
+    assert "/data/index.jsonl" in b.get("/data").text and "1 trace so far" in b.get("/data").text
+    assert b.get("/dump.jsonl", follow_redirects=False).headers["location"] == "/data"
     r = a.post("/api/draft", json={"title": "fix a bug", "content": trace()}, headers={"X-CSRF": ca})
     assert r.status_code == 409  # duplicate
     # traces are never linked to their submitter in public
     assert "fix a bug" not in b.get("/user/alice").text and "fix a bug" in a.get("/user/alice").text
     assert "alice" not in b.get(f"/item/{iid}").text and "alice" not in b.get("/").text
-    assert "alice" not in b.get("/dump.jsonl").text
+    assert "alice" not in b.get("/data/index.jsonl").text
     a.post(f"/item/{iid}/comment", data={"csrf": ca, "text": "my own note"})
     assert "submitter" in b.get(f"/item/{iid}").text and "alice" not in b.get(f"/item/{iid}").text
     assert "fix a bug" in b.get("/search?q=bug").text and "fix a bug" not in b.get("/search?q=zebra").text
     assert b.get("/leaders").status_code == 404
-    # stats and trace list stay private until alice turns them on
+    # what someone has shared is for them alone, and there's no way to turn that off
     assert "1 trace" not in b.get("/user/alice").text and "1 trace" in a.get("/user/alice").text
     assert "1 note" in b.get("/user/bob").text and "1 note" not in a.get("/user/bob").text
-    a.post("/user/privacy", data={"csrf": ca, "show_stats": "yes"})
-    assert "1 trace" in b.get("/user/alice").text and "fix a bug" not in b.get("/user/alice").text
-    assert "alice" not in b.get(f"/item/{iid}").text
-    a.post("/user/privacy", data={"csrf": ca, "show_stats": "yes", "show_traces": "yes"})
-    assert "fix a bug" in b.get("/user/alice").text
-    assert "by <a href=\"/user/alice\">" in b.get(f"/item/{iid}").text and "/user/alice" in b.get("/").text
-    assert json.loads(b.get("/dump.jsonl").text.splitlines()[0])["author"] == "alice"
-    a.post("/user/privacy", data={"csrf": ca})
+    assert "fix a bug" in a.get("/user/alice").text and "fix a bug" not in b.get("/user/alice").text
+    assert a.post("/user/privacy", data={"csrf": ca, "show_stats": "yes", "show_traces": "yes"}).status_code in (404, 405)
     assert "fix a bug" not in b.get("/user/alice").text and "alice" not in b.get(f"/item/{iid}").text
-    assert "author" not in b.get("/dump.jsonl").text
+    assert "/user/alice" not in b.get("/").text and "show_traces" not in a.get("/user/alice").text
     # new accounts can't flag yet
     assert b.post(f"/item/{iid}/flag", data={"csrf": cb}).status_code == 403
     assert b.get("/faq").status_code == 200 and b.get("/rules.json").json()
@@ -100,8 +99,14 @@ def test_public_bucket(monkeypatch):
     assert f'data-src="https://files.example.org/{key}"' in anon.get(f"/item/{iid}").text
     r = anon.get(f"/item/{iid}.jsonl", follow_redirects=False)
     assert r.status_code == 302 and r.headers["location"] == f"https://files.example.org/{key}"
-    r = anon.get("/dump.jsonl", follow_redirects=False)
-    assert r.headers["location"] == "https://files.example.org/exports/all.jsonl.gz"
+    r = anon.get("/data/index.jsonl", follow_redirects=False)
+    assert r.headers["location"] == "https://files.example.org/exports/index.jsonl.gz"
+    import gzip
+    assert A.write_export() >= 1
+    line = [json.loads(l) for l in gzip.decompress(A.store.get("exports/index.jsonl.gz")).decode().splitlines()
+            if "public bucket" in l][0]
+    assert line["file"] == f"https://files.example.org/{key}"
+    assert "https://files.example.org/exports/index.jsonl.gz | gunzip" in anon.get("/data").text
     # an admin hiding it moves the file off its public address
     with A.db() as c:
         c.execute("update users set is_admin=1 where name='dana'")
@@ -323,13 +328,13 @@ def test_export_file():
     iid = a.post("/api/draft", json={"title": "goes in the export", "content": trace("export")}, headers={"X-CSRF": ca}).json()["id"]
     a.post(f"/item/{iid}/publish", data={"csrf": ca, "ack": "yes"})
     n = A.write_export()
-    rows = [json.loads(l) for l in gzip.decompress(A.store.get(A.EXPORT_KEY)).decode().splitlines()]
+    rows = [json.loads(l) for l in gzip.decompress(A.store.get(A.INDEX_KEY)).decode().splitlines()]
     assert n == len(rows) and any(r["title"] == "goes in the export" and r["license"] == "CC0-1.0" for r in rows)
     A._export_due.clear()
     a.post(f"/item/{iid}/delete", data={"csrf": ca})
-    assert A._export_due.is_set()                          # deleting a published trace asks for a fresh export
+    assert A._export_due.is_set()                          # deleting a published trace asks for a fresh index
     A.write_export()
-    assert "goes in the export" not in gzip.decompress(A.store.get(A.EXPORT_KEY)).decode()
+    assert "goes in the export" not in gzip.decompress(A.store.get(A.INDEX_KEY)).decode()
 
 
 def test_drafts_come_straight_from_the_bucket(monkeypatch):
@@ -349,7 +354,7 @@ def test_drafts_come_straight_from_the_bucket(monkeypatch):
         assert TestClient(A.app).get(f"/item/{iid}.jsonl", follow_redirects=False).status_code == 404   # still private
         d.post(f"/item/{iid}/publish", data={"csrf": cd, "ack": "yes"})
         assert 'data-src="https://files.example.org/traces/' in d.get(f"/item/{iid}").text
-        assert A.write_export() >= 1 and boto3.client("s3").head_object(Bucket="cp-drafts", Key=A.EXPORT_KEY)["ContentLength"] > 0
+        assert A.write_export() >= 1 and boto3.client("s3").head_object(Bucket="cp-drafts", Key=A.INDEX_KEY)["ContentLength"] > 0
         # an upload that never became a draft is swept once it's a day old, and nothing else is
         A.store.put("incoming/7/abandoned.jsonl", b"{}")
         assert A.store.sweep("incoming/", 86400) == 0 and A.store.size("incoming/7/abandoned.jsonl") == 2
@@ -416,7 +421,7 @@ def test_publish_anonymously():
     mine = a.get("/user/anna").text
     assert "anonymous one" not in mine and "0 traces" in mine
     assert "yours" not in a.get(f"/item/{iid}").text and "yours" not in a.get("/").text
-    line = [json.loads(l) for l in b.get("/dump.jsonl").text.splitlines() if "anonymous one" in l][0]
+    line = [json.loads(l) for l in b.get("/data/index.jsonl").text.splitlines() if "anonymous one" in l][0]
     assert "author" not in line and "anna" not in json.dumps(line)
     assert a.get("/api/me").json()["traces"] == 0
     # so she can't delete it; an admin can
@@ -522,7 +527,7 @@ def test_a_copy_is_refused_before_it_is_sent(monkeypatch):
 def test_the_prompt_for_agents():
     c = TestClient(A.app)
     p = c.get("/prompt.txt")
-    assert p.status_code == 200 and "__SITE__" not in p.text and "--privacy low" in p.text and "Don't publish" in p.text
+    assert p.status_code == 200 and "__SITE__" not in p.text and "/skill.md" in p.text and "wait for my OK" in p.text
     import html
     front = html.unescape(c.get("/").text)
     assert p.text.strip() in front and "works over ssh" not in front
@@ -530,3 +535,121 @@ def test_the_prompt_for_agents():
     readme = open(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "README.md")).read()
     want = open(os.path.join(os.path.dirname(os.path.dirname(__file__)), "install", "prompt.txt")).read().replace("__SITE__", "https://commontraces.org").strip()
     assert want in readme
+
+
+def test_the_site_reads_a_draft_again_before_it_goes_public(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
+    asked = []
+
+    def model(text, session=True):
+        asked.append(text)
+        if "Dana Whitfield" in text:
+            return {"hold": True, "session": True, "findings": [
+                {"step": 1, "kind": "person", "text": "Dana Whitfield", "why": "A named person and what she owes."}]}
+        return {"hold": False, "session": True, "findings": []}
+    monkeypatch.setattr(A.check, "read", model)
+    a, ca = client("cora")
+    b, _ = client("carl")
+    h = {"X-CSRF": ca}
+    assert "read my trace again when I publish" in a.get("/faq").text and "use-model" not in a.get("/submit").text
+    iid = a.post("/api/draft", json={"title": "chase an invoice", "content": trace("and ask Dana Whitfield what she owes")},
+                 headers=h).json()["id"]
+    # held: it stays a draft, and its page says what was found and where
+    r = a.post(f"/item/{iid}/publish", data={"csrf": ca, "ack": "yes"}, follow_redirects=False)
+    assert r.status_code == 303 and b.get(f"/item/{iid}").status_code == 404
+    page = a.get(f"/item/{iid}").text
+    assert "Not published" in page and "Dana Whitfield" in page and "Replace these with placeholders" in page
+    assert 'name="ack"' not in page and len(asked) == 1 and "step 1 (user)" in asked[0]
+    # asking again gets the same answer without paying for another read
+    r = a.post(f"/api/item/{iid}/publish", json={"confirm": "public"}, headers=h)
+    assert r.status_code == 422 and "step 1: A named person" in r.json()["error"] and len(asked) == 1
+    assert a.get("/api/me").json()["drafts"][0]["held"] is True
+    # one click swaps what it found for a placeholder, in the draft itself
+    assert b.post(f"/item/{iid}/replace", data={"csrf": ca}).status_code in (403, 404)
+    r = a.post(f"/item/{iid}/replace", data={"csrf": ca}, follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"].endswith("replaced=1")
+    text = a.get(f"/item/{iid}.jsonl").text
+    assert "Dana Whitfield" not in text and "[NAME_1]" in text
+    assert "Replaced 1 value." in a.get(r.headers["location"]).text
+    # then it's read afresh, and goes out
+    assert a.post(f"/api/item/{iid}/publish", json={"confirm": "public"}, headers=h).status_code == 200
+    assert len(asked) == 2 and b.get(f"/item/{iid}").status_code == 200
+    # if the model can't be reached, nothing goes out, and the try isn't used up
+    def down(text, session=True):
+        raise A.check.Unavailable("no route")
+    monkeypatch.setattr(A.check, "read", down)
+    two = a.post("/api/draft", json={"title": "second one", "content": trace("something else")}, headers=h).json()["id"]
+    r = a.post(f"/api/item/{two}/publish", json={"confirm": "public"}, headers=h)
+    assert r.status_code == 503 and b.get(f"/item/{two}").status_code == 404
+    with A.db() as c:
+        uid = c.execute("select id from users where name='cora'").fetchone()["id"]
+    assert len(A._hits[f"check:{uid}"]) == 2 and len(A._hits["check:all"]) == 2
+    # an account gets twice its daily publishes in checks, then waits
+    monkeypatch.setattr(A.check, "read", model)
+    A._hits[f"check:{uid}"] = [__import__("time").time()] * 6
+    r = a.post(f"/api/item/{two}/publish", json={"confirm": "public"}, headers=h)
+    assert r.status_code == 429 and "checked today" in r.json()["error"]
+    # and the whole site has a ceiling for the day
+    A._hits[f"check:{uid}"] = []
+    monkeypatch.setattr(A, "CHECK_DAILY", 2)
+    assert a.post(f"/api/item/{two}/publish", json={"confirm": "public"}, headers=h).status_code == 503
+    assert A._hits[f"check:{uid}"] == []
+
+
+def test_what_the_model_is_shown():
+    msgs = [{"role": "user", "content": "read the customers table"},
+            {"role": "assistant", "content": "ok", "reasoningContent": "they want the list",
+             "toolCalls": [{"id": "1", "function": {"name": "sql", "arguments": "select * from customers"}}]},
+            {"role": "tool", "content": "row " * 5000 + "LAST ROW"}, {"role": "assistant", "content": "done"}]
+    d = A.check.digest(msgs, "a title", "some notes", budget=2000)
+    assert "Title: a title" in d and "Notes: some notes" in d and "--- step 1 (user)\nread the customers table" in d
+    assert "[calls sql] select * from customers" in d and "[thinking] they want the list" in d
+    assert "characters left out" in d and d.rstrip().endswith("done") and "LAST ROW" in d and len(d) < 3000
+    # what people typed is never shortened to make room for tool output
+    long = [{"role": "user", "content": "word " * 300}, {"role": "tool", "content": "x" * 50_000}, {"role": "assistant", "content": "k"}]
+    assert "word " * 300 in A.check.digest(long, budget=2000)
+
+
+def test_not_for_storing_files(monkeypatch):
+    a, ca = client("stan")
+    h = {"X-CSRF": ca}
+    rows = [{"type": "user", "sessionId": "s", "uuid": "1", "message": {"role": "user", "content": "keep this " + "ab" * 150_000}},
+            {"type": "assistant", "sessionId": "s", "uuid": "2", "message": {"id": "m", "model": "x", "role": "assistant",
+                                                                             "content": [{"type": "text", "text": "ok"}]}}]
+    r = a.post("/api/draft", json={"title": "a file in disguise", "content": "\n".join(json.dumps(x) for x in rows)}, headers=h)
+    assert r.status_code == 422 and "doesn't read like an agent session" in r.json()["error"]
+    r = a.post("/api/draft", json={"title": "big notes", "kind": "artifact", "content": "notes " * 200_000}, headers=h)
+    assert r.status_code == 413 and "1 MB" in r.json()["error"]
+    # ordinary long sessions pass
+    words = "the agent read the file and then ran the tests again because one of them failed on the second assertion\n" * 3000
+    assert ct.not_a_session(words) is None and ct.not_a_session("x" * 100) is None
+    import hashlib
+    packed = " ".join(hashlib.sha256(str(i).encode()).hexdigest() for i in range(5000))
+    assert "packed or random" in ct.not_a_session(packed)
+    # and an account has so many bytes a day
+    monkeypatch.setattr(A, "DAILY_BYTES", 400)
+    assert a.post("/api/draft", json={"title": "first of the day", "content": trace("one")}, headers=h).status_code == 200
+    r = a.post("/api/draft", json={"title": "second of the day", "content": trace("two")}, headers=h)
+    assert r.status_code == 429 and "in the last day" in r.json()["error"]
+
+
+def test_for_search_engines():
+    a, ca = client("sara")
+    iid = a.post("/api/draft", json={"title": "teach the parser about tabs", "content": trace("in the parser"),
+                                     "notes": "It worked on the second try."}, headers={"X-CSRF": ca}).json()["id"]
+    assert '<meta name="robots" content="noindex">' in a.get(f"/item/{iid}").text  # a draft
+    a.post(f"/item/{iid}/publish", data={"csrf": ca, "ack": "yes"})
+    anon = TestClient(A.app)
+    page = anon.get(f"/item/{iid}").text
+    assert f'<link rel="canonical" href="http://testserver/item/{iid}">' in page and "noindex" not in page
+    assert '<meta name="description" content="It worked on the second try.">' in page
+    front = anon.get("/").text
+    assert "<title>commontraces: real coding-agent traces in the public domain</title>" in front
+    assert "level the playing field" in front and "Everything published here is CC0" in front
+    assert "source</a>" not in front and "open source" not in front  # only once the repository is public
+    robots = anon.get("/robots.txt").text
+    assert "Disallow: /api/" in robots and "Sitemap: http://testserver/sitemap.xml" in robots
+    assert f"<loc>http://testserver/item/{iid}</loc>" in anon.get("/sitemap.xml").text
+    assert '"@type": "Dataset"' in anon.get("/data").text
+    assert anon.get("/favicon.ico").headers["content-type"] == "image/png" and "favicon.svg" in front
+    assert 'content="noindex"' in a.get("/user/sara").text and 'content="noindex"' in anon.get("/search?q=tabs").text

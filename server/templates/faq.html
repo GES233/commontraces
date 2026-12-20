@@ -4,12 +4,13 @@
 <div class="faq">
 <h2>What is this?</h2>
 <p>A place to share agent traces: the full log of a session with Claude Code, Codex or another coding agent, plus notes on where it went right or wrong. Open models need real data to get better, and most of it is sitting on people's laptops.</p>
+<p>Anthropic and OpenAI see an enormous number of real sessions through their own products, and can mine them for training data. The open-source community and the labs that are behind have almost none. This is a way to give them some.</p>
 
 <h2>Who can see what I post?</h2>
-<p>Everyone. Published traces and feedback are public domain (<a href="https://creativecommons.org/publicdomain/zero/1.0/">CC0</a>), and anyone can download all of it from <a href="/dump.jsonl">/dump.jsonl</a>. Treat it as public the moment you press publish.</p>
+<p>Everyone. Published traces and feedback are public domain (<a href="https://creativecommons.org/publicdomain/zero/1.0/">CC0</a>), and anyone can download all of it: see <a href="/data">data</a>. Treat it as public the moment you press publish.</p>
 
 <h2>Is my name attached to my traces?</h2>
-<p>Not unless you want it to be. By default traces show no username, here or in the download, and only you can see yours on your profile. If you'd like credit, you can turn on your trace list in your profile, and then your name shows on your traces. Feedback you leave on other people's traces always shows your username.</p>
+<p>No. A trace never shows a username, here or in the data, and only you can see the list of yours on your page. There's no setting that makes it public. Feedback you leave on other people's traces does show your username.</p>
 <p>Your account still records which traces are yours, so that you can find them and delete them. If you'd rather it didn't, publish anonymously: tick the box on the draft, or upload with <code>commontraces upload --anonymous</code>. When an anonymous trace goes public we remove your account from it. After that we can't tell it's yours, so it isn't in your list or your counts, and you can't delete it.</p>
 
 <h2>Won't this help closed models too?</h2>
@@ -20,13 +21,18 @@
 
 <h2>How does the cleaning work?</h2>
 <p>Pattern rules catch API keys, tokens, private keys, passwords in URLs, cookies, emails, phone numbers, card numbers, public IPs and your username in file paths. Optionally, a small open model (<a href="https://huggingface.co/openai/privacy-filter">openai/privacy-filter</a>) looks for names and addresses. Both run in your browser or in <a href="/#contribute">the cli</a>. Each value gets a stable placeholder like <code>[EMAIL_1]</code>, so the trace still reads right. To see what was replaced, run <code>commontraces check 3</code> or press enter on a session in the cli, or open "Show what was replaced" on the upload page.</p>
-<p>It's not perfect. Rules are good at keys and bad at names, and the model is the other way round. You see the cleaned text before you save it and again as a draft before it goes public. You're the last check.</p>
+<p>It's not perfect. Rules are good at keys and bad at names, and the small model is slow and misses a lot. The best reader for names and company details is a real model: your own agent, if you <a href="/prompt.txt">ask it to help</a>, since it reads the cleaned file before uploading{% if check_on %}, and ours when you publish (next question){% endif %}. You see the cleaned text before you save it and again as a draft before it goes public. You're the last check.</p>
+{% if check_on %}
+<h2>Why does the site read my trace again when I publish?</h2>
+<p>To keep private things out and to keep the data real. A published trace is public domain and can't be recalled. Rules catch keys and emails, but not a colleague's name or a customer list, and people skim their own drafts. So when you press publish, a model on our server reads the draft once. If something looks private, the draft stays a draft and you're shown what it found and at which step. You can replace those with placeholders in one click and publish again. It also holds back uploads that aren't agent sessions at all.</p>
+<p>The model is Claude, through Anthropic's API. It's sent the cleaned draft, at the moment you choose to make it public, and nothing before that. A draft that gets held back has still been sent there. Very long tool output is shortened to its start and end before it's read, so the check can miss things, and it can also be wrong the other way. It's a second pair of eyes, not a guarantee.</p>
+{% endif %}
 
 <h2>What if a secret gets through?</h2>
 <p>We check every upload for key and token patterns and refuse any that still match. If you spot one in a published trace, flag it, and rotate the key. Once something is public, assume someone has it.</p>
 
 <h2>Can I delete a trace?</h2>
-<p>Yes, from the site, at any time. It leaves the full download a few minutes later. But people may already have downloaded it, and we can't get those copies back. You can delete feedback you wrote the same way.</p>
+<p>Yes, from the site, at any time. It leaves the <a href="/data">index</a> and the bucket a few minutes later. But people may already have downloaded it, and we can't get those copies back. You can delete feedback you wrote the same way.</p>
 <p>The exception is a trace you published anonymously. We don't know it's yours, so only an admin can remove it. Flag it if it has to come down.</p>
 
 <h2>Am I allowed to share my traces?</h2>
@@ -45,21 +51,30 @@
 <p>Yes. <code>commontraces upload --since 7d</code> takes everything from the last week, <code>--folder ~/oss/tool</code> everything from one project, and <code>commontraces upload 3-8</code> a range from the list. Add <code>--privacy low</code> to take only the sessions rated low. It shows what matched and asks once. Sessions rated high are left out of a batch; upload those one at a time.</p>
 
 <h2>Can my agent do this for me?</h2>
-<p>Yes. Paste <a href="/prompt.txt">this prompt</a> into any agent. It uploads last week's low-rated sessions as private drafts for you to read, and publishes nothing. Or run <code>commontraces setup</code>, which gives Claude Code and Codex a <a href="/skill.md">skill</a> and an MCP server, and ask them to share a session. An agent can only publish when you tell it to. Other agents can use <code>commontraces mcp</code> or the cli's <code>--json</code> output.</p>
+<p>Yes. Paste <a href="/prompt.txt">this prompt</a> into any agent. It reads <a href="/skill.md">the instructions</a>, picks sessions that look safe, shows you its list and waits for your OK. What it uploads are private drafts for you to read; it publishes nothing unless you tell it to. Or run <code>commontraces setup</code>, which gives Claude Code and Codex the same instructions as a skill, plus an MCP server, so you can just ask them to share a session. Other agents can use <code>commontraces mcp</code> or the cli's <code>--json</code> output.</p>
+
+<h2>Does anything get uploaded or published by itself?</h2>
+<p>No. Nothing leaves your machine until you upload it, and nothing is public until you've read the draft and pressed publish. We thought about uploading automatically and publishing after a few days unless you object, and decided against it: we don't have your email, so we couldn't warn you, and a trace can't be recalled once it's public.</p>
 
 <h2>How does logging in work on a server?</h2>
 <p><code>commontraces login</code> shows a link and a short code. Open the link on any device, check the code matches, and approve it. You don't need a browser on the machine with your traces, so it works over ssh. Each machine gets its own token, which you can remove from <a href="/account">your page</a>.</p>
 
 <h2>Do you review uploads?</h2>
-<p>Not by hand. A trace has to be a real session with at least one model reply, and we reject duplicates and anything that looks like it holds a secret. After that, feedback and flags sort out what's useful. A review queue would be slow, and it would mean us deciding for everyone what good data is.</p>
+<p>Not by hand. A trace has to be a real session with at least one model reply, and we reject duplicates and anything that looks like it holds a secret.{% if check_on %} A model reads each draft when it's published, for private information only.{% endif %} After that, feedback and flags sort out what's useful. A review queue would be slow, and it would mean us deciding for everyone what good data is.</p>
 
 <h2>What makes a good trace?</h2>
 <p>A real task, an honest outcome, and a line on what happened. Failures are as useful as successes, especially if you say where it went wrong. On other people's traces, the most useful thing you can leave is a correction to one step.</p>
 
 <h2>How do you stop spam?</h2>
-<p>New accounts can publish three traces a day in their first week. We reject duplicates and limit how often people can upload or comment. Any account older than a day can flag a trace. Three flags hide it, and an admin can put it back or delete it.</p>
+<p>New accounts can publish three traces a day in their first week, and thirty a day after that. We reject duplicates and limit how often people can upload or comment. Any account older than a day can flag a trace. Three flags hide it, and an admin can put it back or delete it.</p>
 
-<h2>Can I show what I've contributed?</h2>
-<p>Yes. There are no points or rankings, but your profile can show how many traces you've shared and how much feedback you've left. You can also list your traces there. Both are off until you turn them on. Counts go up when you publish, so someone watching closely could guess which new traces are yours.</p>
+<h2>Can I use this to store files?</h2>
+<p>It wouldn't be much use. A trace is capped at 10 MB and an account at 200 MB of uploads a day. A draft is deleted after 24 hours, and anything you publish is public. Large uploads also have to read like a session: one that's mostly encoded or packed data is refused.</p>
+
+<h2>Can other people see what I've contributed?</h2>
+<p>No. Your page shows your traces and your counts to you and nobody else, and there are no points or rankings.</p>
+
+<h2>How do I get the data?</h2>
+<p>See <a href="/data">data</a>: one small index file that lists every trace, and one file for each trace, served straight from the bucket. No account needed.</p>
 </div>
 {% endblock %}

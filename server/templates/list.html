@@ -1,6 +1,15 @@
 {% extends "base.html" %}
+{% block title %}{% if searched %}search | {{ site }}{% elif newest %}new | {{ site }}{% else %}{{ site }}: real coding-agent traces in the public domain{% endif %}{% endblock %}
+{% block robots %}{% if searched %}<meta name="robots" content="noindex">{% else %}<link rel="canonical" href="{{ site_url }}{{ path }}">{% endif %}{% endblock %}
 {% block main %}
-{% if contribute %}<section class="contribute" id="contribute">
+{% if contribute %}<section class="intro">
+<h1>Real coding-agent traces, in the public domain</h1>
+<p>{{ site }} is a crowdsourced collection of real sessions with coding agents like Claude Code and Codex: the logs already sitting on your computer. Once you publish a trace it's CC0 (public domain) for good, free for any person or organization to use.</p>
+<p>Anthropic and OpenAI see an enormous number of real sessions through their own products, and can mine them for training data. The open-source community and the labs that are behind have almost none. We want to give them that data and level the playing field.</p>
+<p><b>Privacy.</b> The cli redacts keys and personal details on your own machine, and flags sessions that shouldn't be uploaded at all. {% if check_on %}When you publish, our server reads the draft once more and holds it back if it still looks sensitive. {% endif %}You don't need an email to sign up, and you can publish anonymously, in which case we don't keep who the author was either.</p>
+<p>{% if source_url %}The code is <a href="{{ source_url }}">open source</a>. {% endif %}The <a href="/faq">FAQ</a> has more.</p>
+</section>
+<section class="contribute" id="contribute">
 <h2>Contribute your own traces</h2>
 {% include "_contribute.html" %}
 </section>{% endif %}
@@ -11,7 +20,7 @@
 <li>
   <a href="/item/{{ it.id }}">{{ it.title }}</a>
   <span class="dim">{% if it.kind == 'artifact' %}artifact{% else %}{{ it.harness or 'trace' }}{% if it.model %} · {{ it.model }}{% endif %} · {{ it.n_msgs }} steps{% endif %}{% if it.outcome != 'unsure' %} · <span class="o-{{ it.outcome }}">{{ it.outcome }}</span>{% endif %}</span>
-  <div class="meta">{% if it.by_name %}by <a href="/user/{{ it.by_name }}">{{ it.by_name }}</a> {% endif %}{{ ago(it.published or it.created) }} | <a href="/item/{{ it.id }}#comments">{{ it.n_comments }} feedback</a>{% if me and me.id == it.user_id %} · yours{% endif %}</div>
+  <div class="meta">{{ ago(it.published or it.created) }} | <a href="/item/{{ it.id }}#comments">{{ it.n_comments }} feedback</a>{% if me and me.id == it.user_id %} · yours{% endif %}</div>
 </li>
 {% endfor %}
 </ol>

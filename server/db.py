@@ -155,7 +155,7 @@ class DB:
 
 
 MIGRATE = (("users", "show_stats", "integer default 0"), ("users", "show_traces", "integer default 0"),
-           ("items", "cli_privacy", "text"), ("items", "anonymous", "integer default 0"))
+           ("items", "cli_privacy", "text"), ("items", "anonymous", "integer default 0"), ("items", "held", "text"))
 
 
 class Tx:

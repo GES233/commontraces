@@ -18,14 +18,7 @@ The installer uses [uv](https://docs.astral.sh/uv/) if you have it, and plain Py
 Paste this into Claude Code, Codex or any other agent:
 
 ```text
-Share my recent coding-agent sessions on https://commontraces.org, a public dataset of agent traces.
-
-1. If the `commontraces` command is missing, install it: `curl -fsSL https://commontraces.org/install.sh | sh` (Windows PowerShell: `irm https://commontraces.org/install.ps1 | iex`).
-2. Run `commontraces whoami --json`. If I'm not logged in, run `commontraces login --json`, show me the link and the code, and wait until I say I've approved it.
-3. Run `commontraces list --privacy low --since 7d --json`. It lists my sessions from the last 7 days that the privacy check rates low.
-4. For each one, run `commontraces prep <n> --json` with its number and read the cleaned file it writes. Replace anything private the rules missed (people's names, company or customer names, internal hostnames, private repo names) with placeholders like [NAME_1]. Skip a session that is mostly about something private.
-5. Upload each cleaned file as a private draft: `commontraces upload <file> --yes --json --title "<what I asked for>" --notes "<did it work, and where it went wrong>"`.
-6. Don't publish anything. Give me the draft links, and tell me what you replaced or skipped.
+Help me share my coding-agent sessions on https://commontraces.org. Read https://commontraces.org/skill.md first. Pick sessions that are safe to share, with nothing personal, confidential or otherwise sensitive in them, and wait for my OK on your list before you upload anything.
 ```
 
 It saves private drafts for you to read and publishes nothing. Change `7d` to go further back, or drop `--privacy low` to take every session.

@@ -10,7 +10,6 @@ header { display: flex; gap: 12px; align-items: baseline; padding: 10px 0 6px; b
 header a { text-decoration: none; }
 header .name { font-weight: bold; color: var(--accent); }
 header .right { margin-left: auto; }
-.public { font-size: 12px; color: var(--dim); margin: 6px 0 14px; }
 main { min-height: 60vh; }
 footer { border-top: 1px solid var(--line); margin: 30px 0 20px; padding-top: 8px; font-size: 12px; color: var(--dim); text-align: center; }
 .dim, .meta { color: var(--dim); }
@@ -64,3 +63,9 @@ pre.prompt { background: var(--bg); border: 1px solid var(--line); padding: 8px 
 #replaced { margin: 6px 0 10px; }
 .draft form p { margin: 8px 0; }
 .code { font-size: 15px; letter-spacing: .08em; }
+.intro { margin: 12px 0 18px; max-width: 700px; }
+.intro h1 { font-size: 18px; margin: 14px 0 8px; }
+.intro p { margin: 6px 0 10px; }
+footer p { margin: 4px 0 6px; }
+#held ul { margin: 6px 0; padding-left: 22px; }
+#held code { background: var(--bg); padding: 0 3px; }

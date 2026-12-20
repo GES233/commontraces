@@ -56,7 +56,11 @@ Keep the title and notes free of private names. If it stops because the privacy 
 
 It prints the draft's `review_url`. Give that to the user: the draft is private until they publish it, and it's deleted after 24 hours if they don't.
 
+When the user publishes, the site may read the draft once more and hold it back, listing what looked private and at which step. They can replace those from the draft's page. If they ask you to fix it instead, edit the cleaned file and upload it again.
+
 If the user asks for several sessions ("everything from this week", "all the low ones"), list them with the filters above and do steps 3 to 5 for each one. Don't hand the filters to `upload` to skip reading the files. Tell the user at the end which ones you uploaded, which you skipped, and why.
+
+If the user leaves the choice to you ("share what's safe"), start from `commontraces list --privacy low --since 14d --json`. Leave out sessions that are trivially short and ones in folders that look like work. Show the user your list, with each session's folder, age and first message, and wait for their OK before you clean or upload any of them. Then do steps 3 to 5 for each one they agreed to.
 
 If the user wants a trace to be anonymous, add `--anonymous` to `upload`. The draft is then published without their account on it: the site keeps no record that it's theirs, and they can't delete it afterwards. Say that before you do it, and don't add it unasked.
 

@@ -1,17 +1,28 @@
 {% extends "base.html" %}
 {% block title %}{{ it.title }} | {{ site }}{% endblock %}
+{% block description %}{{ ((it.notes or it.excerpt or it.title) | replace("\n", " "))[:200] }}{% endblock %}
+{% block robots %}{% if draft or it.dead %}<meta name="robots" content="noindex">{% else %}<link rel="canonical" href="{{ site_url }}{{ path }}">{% endif %}{% endblock %}
 {% block main %}
 {% if draft %}
 <div class="draft">
   <p><b>This is a draft, and only you can see it.</b> Read it as if you were a stranger. Once it's published, anyone can read and download it, and you can't pull back copies people already have. Drafts disappear after 24 hours.</p>
   {% if privacy %}<p>Privacy check: <b class="{{ 'err' if privacy.level == 'high' else '' }}">{{ privacy.level }}</b>{% if from_cli %}. The cli gave it this rating on your machine, where it can see the folder and repo the session ran in. Run <code>commontraces check</code> there for the reasons.{% if privacy.reasons %} Here, look for:{% endif %}{% elif privacy.reasons %}. Look for:{% else %}. Nothing stood out, but read it anyway.{% endif %}</p>
   {% if privacy.reasons %}<ul>{% for r in privacy.reasons %}<li>{{ r.why }}</li>{% endfor %}</ul>{% endif %}{% endif %}
+  {% if held %}<div id="held">
+  <p><b class="err">Not published.</b> When you pressed publish, our server read the draft once more and found things that look private:</p>
+  <ul>{% for f in held %}<li>{% if f.step %}<a href="#s{{ f.step }}">step {{ f.step }}</a>: {% endif %}{{ f.why }}{% if f.text %} <code>{{ f.text }}</code>{% endif %}</li>{% endfor %}</ul>
+  {% if fixable %}<form method="post" action="/item/{{ it.id }}/replace"><input type="hidden" name="csrf" value="{{ csrf }}">
+    <p><button>Replace these with placeholders</button> <span class="dim">Then read it again and publish.</span></p></form>
+  <p class="dim">Or delete this draft, fix the cleaned file on your computer and upload it again.</p>
+  {% else %}<p>That can't be fixed by swapping a few values. Delete this draft, and upload it again once what's private is out of it.</p>{% endif %}
+  </div>{% else %}
+  {% if replaced %}<p><b>Replaced {{ replaced }} value{{ '' if replaced == '1' else 's' }}.</b> Read it again, then publish.</p>{% endif %}
   <form method="post" action="/item/{{ it.id }}/publish">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <p><label><input type="checkbox" name="ack" value="yes" required> I've read it, there's nothing private left in it, and it's mine to share. Publish it into the public domain (CC0).</label></p>
     <p><label><input type="checkbox" name="anonymous" value="yes"{% if it.anonymous %} checked{% endif %}> Publish it anonymously. We won't keep it under your account, so it won't be in your list and you won't be able to delete it.</label></p>
-    <button>Publish</button>
-  </form>
+    <button>Publish</button>{% if check_on %} <span class="dim">It takes a few seconds: our server reads the draft once more first, and holds it back if something private is left.</span>{% endif %}
+  </form>{% endif %}
   <form method="post" action="/item/{{ it.id }}/delete"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">delete draft</button></form>
 </div>
 {% endif %}
@@ -24,7 +35,7 @@
 {% endif %}
 <h1>{{ it.title }}</h1>
 <div class="meta">
-  {% if it.by_name %}by <a href="/user/{{ it.by_name }}">{{ it.by_name }}</a> {% endif %}{{ ago(it.published or it.created) }}{% if owner and not draft %} · yours{% if not it.by_name %} (only you see this){% endif %}{% endif %}
+  {{ ago(it.published or it.created) }}{% if owner and not draft %} · yours (only you see this){% endif %}
   {% if it.kind == 'trace' %} | {{ it.harness }}{% if it.model %} · {{ it.model }}{% endif %} · {{ it.n_msgs }} steps{% endif %}
   {% if it.outcome != 'unsure' %} | <span class="o-{{ it.outcome }}">{{ it.outcome }}</span>{% endif %}
   | <a href="/item/{{ it.id }}.jsonl">download</a>
@@ -51,7 +62,7 @@
 {% endif %}
 {% for cm in comments %}
 <div class="comment">
-  <div class="meta">{% if cm.user_id == it.user_id %}{% if it.by_name %}<a href="/user/{{ cm.by }}">{{ cm.by }}</a> (submitter){% else %}submitter{% endif %}{% else %}<a href="/user/{{ cm.by }}">{{ cm.by }}</a>{% endif %} {{ ago(cm.created) }}{% if cm.step %} · <a href="#s{{ cm.step }}">step {{ cm.step }}</a>{% endif %}{% if cm.verdict %} · <span class="v-{{ cm.verdict }}">{{ {'good':'right','bad':'wrong','fix':'correction'}[cm.verdict] }}</span>{% endif %}{% if me and (me.id == cm.user_id or me.is_admin) %} | <form class="inline" method="post" action="/comment/{{ cm.id }}/delete" onsubmit="return confirm('Delete this feedback?')"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">delete</button></form>{% endif %}</div>
+  <div class="meta">{% if cm.user_id == it.user_id %}submitter{% else %}<a href="/user/{{ cm.by }}">{{ cm.by }}</a>{% endif %} {{ ago(cm.created) }}{% if cm.step %} · <a href="#s{{ cm.step }}">step {{ cm.step }}</a>{% endif %}{% if cm.verdict %} · <span class="v-{{ cm.verdict }}">{{ {'good':'right','bad':'wrong','fix':'correction'}[cm.verdict] }}</span>{% endif %}{% if me and (me.id == cm.user_id or me.is_admin) %} | <form class="inline" method="post" action="/comment/{{ cm.id }}/delete" onsubmit="return confirm('Delete this feedback?')"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">delete</button></form>{% endif %}</div>
   <div class="text">{{ cm.text }}</div>
 </div>
 {% endfor %}

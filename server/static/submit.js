@@ -140,7 +140,7 @@ $("redact").addEventListener("click", async () => {
     rules = rules || await (await fetch("/rules.json")).json();
     const r = new Redactor();
     let out = r.applyStructured(text);
-    if ($("use-model").checked) {
+    if ($("use-model")?.checked) {
       try { out = r.applyValues(out, await modelValues(out, status)); }
       catch (err) { status(`The privacy model didn't load here (${err.message}). The pattern rules still ran.`); }
     }

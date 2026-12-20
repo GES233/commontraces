@@ -30,6 +30,7 @@ import sqlite3
 import sys
 import urllib.error
 import urllib.request
+import zlib
 
 __version__ = "0.3.0"
 
@@ -723,6 +724,51 @@ def msgs_sha(msgs: list[dict]) -> str:
     """What makes two uploads the same trace: its messages, whatever the title says.
     The site refuses a second copy, and the cli asks with this before it sends one."""
     return hashlib.sha256(json.dumps(msgs, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def not_a_session(text: str) -> str | None:
+    """Why a big upload doesn't read like an agent session, or None when it does.
+
+    The site is public and free, so it mustn't double as file storage. A file encoded
+    into a trace shows up as long runs with no spaces, or as text that barely
+    compresses. Of 160 real sessions measured, none over 200 KB had more than 18% of
+    its text in such runs, and none compressed to more than 34% of its size; the limits
+    here are 50% and 45%. Small uploads aren't worth testing."""
+    if len(text) < 200_000:
+        return None
+    packed = sum(len(m) for m in re.findall(r"\S{200,}", text))
+    if packed > len(text) / 2:
+        return "more than half of it is long unbroken strings, like encoded files"
+    sample = text[:2_000_000].encode("utf-8", "replace")
+    if len(zlib.compress(sample, 6)) > 0.45 * len(sample):
+        return "it reads like packed or random data, not like text"
+    return None
+
+
+def session_text(msgs: list[dict]) -> str:
+    """Everything said and done in a session as plain text, for not_a_session."""
+    return "\n".join(_strings(msgs))
+
+
+def how_big(n: int) -> str:
+    """A count for a sentence: 950, 45k, 1.2M."""
+    if n < 1000:
+        return str(n)
+    if n < 1_000_000:
+        return f"{round(n / 1000)}k"
+    return f"{n / 1e6:.1f}M"
+
+
+def thanks(results: list[dict]) -> str:
+    """The line after an upload: how much was shared. Tokens are an estimate, a quarter
+    of the bytes, which is close for English and code."""
+    done = [r for r in results if r.get("uploaded")]
+    if not done:
+        return ""
+    turns, tokens = sum(r.get("turns") or 0 for r in done), sum(r.get("tokens") or 0 for r in done)
+    what = "a trace" if len(done) == 1 else f"{len(done)} traces"
+    return (f"Thank you for sharing {what} spanning {turns:,} turn{'' if turns == 1 else 's'} "
+            f"and about {how_big(tokens)} tokens!")
 
 
 # ---------------------------------------------------------------------------
@@ -2036,7 +2082,8 @@ def publish_draft(site: str, token: str, iid: int, anonymous: bool = False) -> d
     body = {"confirm": "public"}
     if anonymous:
         body["anonymous"] = True
-    res = call(site, "POST", f"/api/item/{iid}/publish", body, token)
+    # The site may read the draft once more before it lets it out, which takes a while.
+    res = call(site, "POST", f"/api/item/{iid}/publish", body, token, timeout=150)
     return {"url": site + res["url"], "anonymous": bool(res.get("anonymous"))}
 
 
@@ -2107,9 +2154,13 @@ def prepare(target: str, use_model: bool = False, include_sub: bool = False, out
         title = title[:80].rsplit(" ", 1)[0].rstrip(" ,;:.-")
     privacy = privacy_check(original, folder, cache, repos=repos)
     save_cache(cache)
+    size = len(text.encode())
     return {"path": dest, "source": source, "harness": harness, "replaced": by, "secret_lines": left,
-            "messages": len(msgs), "bytes": len(text.encode()), "suggested_title": title, "folder": folder,
-            "privacy": privacy, "text": text, "redacted": redacted}
+            "messages": len(msgs), "bytes": size, "suggested_title": title, "folder": folder,
+            "privacy": privacy, "text": text, "redacted": redacted,
+            # a turn is one thing the person asked; tokens are an estimate (see thanks)
+            "turns": sum(1 for m in msgs if m.get("role") == "user"), "tokens": size // 4,
+            "not_a_session": not_a_session(session_text(msgs))}
 
 
 def redacted_of(path: str) -> list[dict]:
@@ -2408,6 +2459,8 @@ def upload_one(site: str, tok: str, target: str, *, title: str | None = None, no
         return stop(f"lines {r['secret_lines']} of {r['path']} still look like secrets; edit the file and upload it again")
     if r["bytes"] > MAX_UPLOAD:
         return stop(f"it's {r['bytes'] / 1e6:.0f} MB after cleaning, and the site takes traces up to {MAX_UPLOAD // 2 ** 20} MB")
+    if r["not_a_session"]:
+        return stop(f"this doesn't read like an agent session: {r['not_a_session']}")
     if folder and not folder_allowed(folder) and not force:
         excluded = any(folder_matches(folder, x) for x in load_config().get("exclude") or [])
         return stop(f"{short_dir(folder)} " + ("is excluded by" if excluded else "isn't one of the folders you included in")
@@ -2429,7 +2482,8 @@ def upload_one(site: str, tok: str, target: str, *, title: str | None = None, no
     if len((title or "").strip()) < 4:
         return stop("give it a title of a few words with --title")
     d = upload_draft(site, tok, r["text"], title.strip()[:120], notes, outcome, privacy=pv["level"], anonymous=anonymous)
-    res.update(uploaded=True, id=d["id"], review_url=d["review_url"], title=title.strip()[:120], anonymous=anonymous)
+    res.update(uploaded=True, id=d["id"], review_url=d["review_url"], title=title.strip()[:120], anonymous=anonymous,
+               turns=r["turns"], tokens=r["tokens"])
     out(f"Saved as private draft {d['id']}: {d['review_url']}")
     if anonymous:
         out("It's set to be published anonymously: once it's public it isn't tied to your account, and you can't delete it.")
@@ -2575,9 +2629,10 @@ def upload_batch(site: str, tok: str, rows: list[dict], *, interactive: bool, ye
         say(f"\nThe site stopped taking uploads for now, with {untried} still to go. Run the same command again "
             "later: it skips what's already there.")
     if done:
-        say(f"\n{len(done)} draft{'' if len(done) == 1 else 's'} saved. They stay private until you publish them from "
-            f"their links, or with `commontraces publish {' '.join(done[:3])}{' ...' if len(done) > 3 else ''}`. "
-            "A draft that isn't published is deleted after 24 hours.")
+        one = len(done) == 1
+        say(f"\n{thanks(results)}\n{'It is a private draft' if one else 'They are private drafts'} for now. Publish "
+            f"{'it from its link' if one else 'them from their links'}, or with `commontraces publish "
+            f"{' '.join(done[:3])}{' ...' if len(done) > 3 else ''}`. A draft that isn't published is deleted after 24 hours.")
     return results
 
 
@@ -3123,9 +3178,11 @@ def run(a, site: str) -> int:
                 say("Left as a draft: --publish needs you at the keyboard. Use `commontraces publish <id> --yes`.")
         if as_json:
             print(json.dumps(r, indent=1))
-        elif r.get("uploaded") and "url" not in r:
-            print("It stays private until you publish it from its link (or `commontraces publish "
-                  f"{r['id']}`). A draft that isn't published is deleted after 24 hours.")
+        elif r.get("uploaded"):
+            print(thanks([r]))
+            if "url" not in r:
+                print("It is a private draft for now. Publish it from its link, or with `commontraces publish "
+                      f"{r['id']}`. A draft that isn't published is deleted after 24 hours.")
         return 0 if r.get("uploaded") else 1
     return 1
 

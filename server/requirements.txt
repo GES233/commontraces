@@ -5,3 +5,5 @@ python-multipart
 # Postgres (DATABASE_URL) and S3-compatible buckets (CP_BUCKET). Not needed for local use.
 psycopg[binary]
 boto3
+# The model that reads a draft before it goes public (check.py). Only used when ANTHROPIC_API_KEY is set.
+anthropic

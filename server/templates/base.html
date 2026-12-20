@@ -4,22 +4,33 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{% block title %}{{ site }}{% endblock %}</title>
-<link rel="icon" href="data:,">
+<meta name="description" content="{% block description %}Real sessions with coding agents like Claude Code and Codex, shared by the people who ran them. Everything is CC0 (public domain) and free to download and train on.{% endblock %}">
+{% block robots %}<link rel="canonical" href="{{ site_url }}{{ path }}">{% endblock %}
+<meta property="og:site_name" content="{{ site }}">
+<meta property="og:type" content="website">
+<meta property="og:title" content="{{ self.title() }}">
+<meta property="og:description" content="{{ self.description() }}">
+<meta property="og:url" content="{{ site_url }}{{ path }}">
+<meta name="twitter:card" content="summary">
+<link rel="icon" href="/static/favicon.svg?v={{ v }}" type="image/svg+xml">
+<link rel="alternate icon" href="/favicon.ico">
 <link rel="stylesheet" href="/static/style.css?v={{ v }}">
+{% block head %}{% endblock %}
 </head>
 <body>
 <header>
   <a href="/" class="name">{{ site }}</a>
   <a href="/new">new</a>
   <a href="/faq">faq</a>
+  <a href="/data">data</a>
   <a href="/submit">submit</a>
   <span class="right">{% if me %}<a href="/account">{{ me.name }}</a> | <a href="/logout">logout</a>{% else %}<a href="/login">login</a>{% endif %}</span>
 </header>
-<p class="public">Everything published here is public domain. Anyone can read it, download it and train on it. Your traces aren't shown with your name unless you choose to, and they're cleaned on your own computer before they're sent.</p>
 <main>{% block main %}{% endblock %}</main>
 <footer>
   <form action="/search"><input name="q" placeholder="search" size="24"></form>
-  <a href="/faq">faq</a> · <a href="/dump.jsonl">download everything</a> · <a href="/install.sh">cli</a> · <a href="/skill.md">agent skill</a> · <a href="{{ source_url }}">source</a>
+  <p>Everything published here is CC0 (public domain).</p>
+  <a href="/faq">faq</a> · <a href="/data">data</a> · <a href="/install.sh">cli</a> · <a href="/skill.md">agent skill</a>{% if source_url %} · <a href="{{ source_url }}">source</a>{% endif %}
 </footer>
 </body>
 </html>

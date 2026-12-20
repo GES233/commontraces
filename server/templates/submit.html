@@ -1,13 +1,20 @@
 {% extends "base.html" %}
 {% block title %}submit | {{ site }}{% endblock %}
+{% block robots %}<meta name="robots" content="noindex">{% endblock %}
 {% block main %}
+<div class="contribute">
+<p>It's easier with the cli. Install it with <code>curl -fsSL {{ site_url }}/install.sh | sh</code> and run <code>commontraces</code>.</p>
+<p>Or ask your agent: <button class="link" type="button" onclick="navigator.clipboard.writeText(document.getElementById('prompt').textContent).then(() => { this.textContent = 'copied' })">copy</button></p>
+<pre class="prompt" id="prompt">{{ agent_prompt }}</pre>
+</div>
 <div id="submit" data-csrf="{{ csrf }}">
 <p>Pick a session file or paste one in. We clean it on your computer first. Nothing is sent until you save a draft, and the draft stays private until you publish it.</p>
 <p class="dim">Claude Code keeps sessions in <code>~/.claude/projects</code>, Codex in <code>~/.codex/sessions</code>, Gemini CLI in <code>~/.gemini/tmp/*/chats</code>, Cline and Roo in VS Code's <code>globalStorage/*/tasks</code>. Cursor, OpenCode and Goose keep sessions in a database, so use the cli for those. The <a href="/#contribute">cli</a> finds sessions of any kind and checks them for company and personal information before it uploads.</p>
 
 <p><input type="file" id="file" accept=".jsonl,.json,.txt,.md,.log,.diff,.patch"></p>
 <p><textarea id="paste" rows="4" placeholder="or paste here"></textarea></p>
-<p><label><input type="checkbox" id="use-model"> Also look for names and addresses with a small model that runs in your browser (a few hundred MB download, slow on long traces)</label></p>
+{% if check_on %}<p class="dim">The rules here catch keys, emails and the like. Names and company details are looked for when you publish: our server reads the draft once more and holds it back if something private is left.</p>
+{% else %}<p><label><input type="checkbox" id="use-model"> Also look for names and addresses with a small model that runs in your browser (a few hundred MB download, slow on long traces)</label></p>{% endif %}
 <p><button id="redact">Redact on this device</button> <span id="status" class="dim"></span></p>
 
 <div id="review" hidden>

@@ -420,3 +420,31 @@ def test_what_was_replaced_is_shown_to_you_only(tmp_path):
     for cmd in (["check", str(f), "--json"], ["prep", str(f), "--json"]):                # an agent gets counts, not values
         out = subprocess.run(cli + cmd, capture_output=True, text=True, env=env).stdout
         assert "jane.roe" not in out and "AbCdEf" not in out and json.loads(out)["replaced"]["email"] == 2
+
+
+def test_the_thank_you_says_how_much(tmp_path, monkeypatch):
+    assert ct.how_big(950) == "950" and ct.how_big(45_300) == "45k" and ct.how_big(1_240_000) == "1.2M"
+    done = [{"uploaded": True, "turns": 300, "tokens": 1_200_000}, {"uploaded": True, "turns": 12, "tokens": 40_000},
+            {"uploaded": False, "stopped": "no"}]
+    assert ct.thanks(done) == "Thank you for sharing 2 traces spanning 312 turns and about 1.2M tokens!"
+    assert ct.thanks(done[1:2]) == "Thank you for sharing a trace spanning 12 turns and about 40k tokens!"
+    assert ct.thanks(done[2:]) == ""
+
+
+def test_a_file_dressed_up_as_a_session_is_not_uploaded(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("COMMONTRACES_OFFLINE", "1")
+    rows = [{"type": "user", "sessionId": "s", "uuid": "1", "cwd": str(tmp_path), "message": {"role": "user", "content": "hold this " + "ab" * 150_000}},
+            {"type": "assistant", "sessionId": "s", "uuid": "2", "message": {"id": "m", "model": "x", "role": "assistant",
+                                                                             "content": [{"type": "text", "text": "ok"}]}}]
+    f = tmp_path / "s.jsonl"
+    f.write_text("\n".join(json.dumps(r) for r in rows))
+    monkeypatch.setattr(ct, "upload_draft", lambda *a, **k: (_ for _ in ()).throw(AssertionError("sent")))
+    r = ct.upload_one("http://x", "tok", str(f), yes=True, interactive=False, out=lambda *_: None)
+    assert not r["uploaded"] and "doesn't read like an agent session" in r["stopped"]
+    ok = tmp_path / "ok.jsonl"
+    rows[0]["message"]["content"] = "fix the parser"
+    ok.write_text("\n".join(json.dumps(r) for r in rows))
+    p = ct.prepare(str(ok))
+    assert p["not_a_session"] is None and p["turns"] == 1 and p["tokens"] == p["bytes"] // 4
