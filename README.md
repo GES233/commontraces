@@ -14,9 +14,8 @@ Current closed-source AI labs see an enormous number of real sessions through th
 The [FAQ](https://commontraces.org/faq) has more on how we protect your privacy.
 
 ```sh
-curl -fsSL https://commontraces.org/install.sh | sh      # macOS, Linux
+curl -fsSL https://commontraces.org/install.sh | sh      # macOS, Linux. It logs you in: approve a code in any browser
 irm https://commontraces.org/install.ps1 | iex           # Windows PowerShell
-commontraces login     # approve a code in any browser
 commontraces           # pick sessions with the keyboard and upload them as private drafts
 ```
 

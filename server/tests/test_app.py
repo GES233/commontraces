@@ -650,19 +650,26 @@ def test_for_search_engines():
         A.SOURCE_OK = was
     # the steps: three ways to install, and the uv one names the package only once it's on PyPI
     assert front.count('name="how"') == 3 and 'id="tab-curl"><pre>curl -fsSL http://testserver/install.sh | sh</pre>' in front
-    assert f'id="tab-uv"><pre>uv tool install http://testserver/dl/{A.WHEEL_NAME}</pre>' in front
-    assert 'id="tab-ps"><pre>irm http://testserver/install.ps1 | iex</pre>' in front and "<pre>commontraces login</pre>" in front
+    assert f'id="tab-uv"><pre>uv tool install http://testserver/dl/{A.WHEEL_NAME} && commontraces --site http://testserver login</pre>' in html.unescape(front)
+    assert 'id="tab-ps"><pre>irm http://testserver/install.ps1 | iex</pre>' in front
+    # installing logs you in, so logging in isn't a step of its own
+    assert "Install the cli and log in" in front and "<pre>commontraces login</pre>" not in front and front.count("<li") >= 3
     assert ("on http://testserver, using the installed commontraces CLI. Read http://testserver/skill.md first. "
             "Pick sessions from the last 6 months that are safe to share, with nothing personal") in front
     # each of those is a block with a copy button in its corner: three ways to install, logging in, the prompt and the TUI
-    assert front.count('<button type="button" class="copy"') == 6 and '<script src="/static/copy.js?v=' in front
+    assert front.count('<button type="button" class="copy"') == 5 and '<script src="/static/copy.js?v=' in front
     assert 'closest("button.copy")' in anon.get("/static/copy.js").text
     assert "<p>You can ask your agent by pasting this into Claude Code, Codex, Pi, or any other:</p>" in front
     assert "<p>Or upload manually by running the TUI</p>" in front and "<pre>commontraces</pre>" in front
     assert "then saved on our servers as a private draft. After you review and publish, the trace will be in the public domain." in front
     was, A.PYPI_OK = A.PYPI_OK, True
     try:
-        assert 'id="tab-uv"><pre>uv tool install commontraces</pre>' in anon.get("/").text
+        assert f'id="tab-uv"><pre>uv tool install commontraces && commontraces --site http://testserver login</pre>' in html.unescape(anon.get("/").text)
+        os.environ["CP_SITE_URL"] = "https://commontraces.org"
+        try:
+            assert 'id="tab-uv"><pre>uv tool install commontraces && commontraces login</pre>' in html.unescape(anon.get("/").text)
+        finally:
+            del os.environ["CP_SITE_URL"]
     finally:
         A.PYPI_OK = was
     # the prompt for someone who hasn't installed anything still starts from the instructions

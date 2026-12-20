@@ -82,7 +82,8 @@ if ($LASTEXITCODE -ne 0) {
         commontraces --site $Site login
         if ($LASTEXITCODE -eq 0) { $Said = $true }
     }
-    if ($env:COMMONTRACES_NO_LOGIN -or $LASTEXITCODE -ne 0) { Write-Host "Log in next:             commontraces login" }
+    if ($env:COMMONTRACES_NO_LOGIN) { Write-Host "Log in next:             commontraces login" }
+    elseif ($LASTEXITCODE -ne 0) { Write-Host "Login failed. To sign in, run: commontraces login" }
 }
 # A login that just worked has said what to run next.
 if (-not $Said) {

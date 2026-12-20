@@ -228,10 +228,17 @@ def render(request: Request, name: str, c, **ctx):
     ctx.update(request=request, me=u, site=SITE_NAME, ago=ago, until=until, draft_ttl=DRAFT_TTL, source_url=SOURCE_URL if SOURCE_OK else "", contact=CONTACT,
                site_url=site_url(request), v=STATIC_V, csrf=csrf_for(request.cookies.get("s", "")) if u else "",
                turnstile=TURNSTILE_SITEKEY, agent_prompt=agent_prompt(request),
-               uv_install="uv tool install " + ("commontraces" if PYPI_OK else f"{site_url(request)}/dl/{WHEEL_NAME}"),
+               uv_install=uv_install(request),
                mail_on=mail.on(),
                path=request.url.path)
     return tpl.TemplateResponse(request, name, ctx)
+
+
+def uv_install(request: Request) -> str:
+    """The uv way to do what the installer does: install the cli, then log in."""
+    site = site_url(request)
+    login = "commontraces login" if site == "https://commontraces.org" else f"commontraces --site {site} login"
+    return "uv tool install " + ("commontraces" if PYPI_OK else f"{site}/dl/{WHEEL_NAME}") + " && " + login
 
 
 def agent_prompt(request: Request) -> str:

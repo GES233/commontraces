@@ -102,7 +102,7 @@ SITE_ARG=""
 SAID=""
 if [ -z "${COMMONTRACES_NO_LOGIN:-}" ] && [ -t 1 ] && ! "$CT" --site "$SITE" whoami >/dev/null 2>&1; then
   say ""
-  if "$CT" --site "$SITE" login; then SAID=1; else say "You can log in later with: $RUN$SITE_ARG login"; fi
+  if "$CT" --site "$SITE" login; then SAID=1; else say "Login failed. To sign in, run: $RUN$SITE_ARG login"; fi
 elif ! "$CT" --site "$SITE" whoami >/dev/null 2>&1; then
   say "Log in next:             $RUN$SITE_ARG login"
 fi
