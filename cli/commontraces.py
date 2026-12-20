@@ -478,10 +478,20 @@ def _tighten(text: str, a: int, b: int) -> tuple[int, int]:
     return a, b
 
 
-def model_kept(value: str, label: str, names=()) -> str | None:
+# What a model may tag that the cli still leaves in, by the model's own label. Most
+# places, links and company names in a session are public, and a trace with all of them
+# gone is no use to anyone. Those marked True go in the review file instead, where a
+# person or their agent decides.
+MODEL_LEAVES = {"ORG": ("a company or organisation", True), "LOCATION": ("a place", True), "URL": ("a link or a host", True),
+                "DATETIME": ("a date or a time", False), "MISC": ("a detail about a person, like a job title", False)}
+
+
+def model_kept(value: str, label: str, names=(), raw: str = "") -> str | None:
     """Why the cli leaves in a value the model tagged, whatever its score, or None when
-    it would replace it. label is the placeholder's (PERSON, ...), and names are the
-    words the trace itself is made of (see structural_names)."""
+    it would replace it. label is the placeholder's (PERSON, ...), raw is the model's
+    own, and names are the words the trace itself is made of (see structural_names)."""
+    if raw in MODEL_LEAVES:
+        return f"{MODEL_LEAVES[raw][0]}: most are public, so these stay in unless you take one out"
     if label == "DATE":
         return "dates stay in"
     if value in names:
@@ -497,6 +507,8 @@ def model_spans(text: str, chunk: int = 6000, progress=None, margin: int = 200) 
     (private_person, ...). The model reads chunk characters at a time with margin more
     on each side, so what stands at a seam is read whole, with its surroundings."""
     global _CLF
+    if model_plan()["kind"] == "onnx":
+        return onnx_spans(text, progress)
     if _CLF is None:
         from transformers import pipeline  # optional dependency
         _CLF = pipeline("token-classification", model=pii_model(), aggregation_strategy="none", device=_device())
@@ -558,44 +570,132 @@ def structural_names(text: str) -> set[str]:
     return names
 
 
-def model_findings(text: str, spans: list[dict], threshold: float = MODEL_CUTOFF) -> tuple[list[tuple[str, str]], list[dict]]:
+def model_findings(text: str, spans: list[dict], threshold: float | None = None) -> tuple[list[tuple[str, str]], list[dict]]:
     """What the model tagged, sorted into what gets replaced, [(value, label)], and what
     is left in for a person or their agent to look at, [{"text", "label", "score",
     "times", "why"}], highest score first. spans are model_fields' tags; one without
     its "text" is a place in the file as it is written."""
     names = structural_names(text) if text[:1] == "{" else set()
+    threshold = model_cutoff() if threshold is None else threshold
     sure, unsure = {}, {}
     for s in spans:
         value = s["text"] if "text" in s else text[s["start"]:s["end"]].strip(_EDGE)
         label = placeholder_label(s["label"])
-        if model_kept(value, label, names):
+        why = None
+        if s["label"] in MODEL_LEAVES:
+            what, listed = MODEL_LEAVES[s["label"]]
+            if not listed or s["score"] < threshold or model_kept(value, label, names):
+                continue
+            why = f"tagged as {what}. These stay in, since most are public: take it out if this one is private"
+        elif model_kept(value, label, names):
             continue  # dates are everywhere in a log, and the rest can't be told from noise
-        if s["score"] >= threshold:
+        elif s["score"] >= threshold:
             sure[(value, label)] = True
-        else:
-            why = f"scored {s['score']:.2f}, under the {threshold} it takes to be replaced"
-            u = unsure.setdefault(value, {"text": value, "label": label, "score": 0.0, "times": 0, "why": why})
-            u["score"], u["times"] = max(u["score"], round(float(s["score"]), 2)), u["times"] + 1
+            continue
+        why = why or f"scored {s['score']:.2f}, under the {threshold} it takes to be replaced"
+        u = unsure.setdefault(value, {"text": value, "label": label, "score": 0.0, "times": 0, "why": why})
+        u["score"], u["times"] = max(u["score"], round(float(s["score"]), 2)), u["times"] + 1
     taken = {v for v, _ in sure}
     return list(sure), sorted((u for v, u in unsure.items() if v not in taken), key=lambda u: -u["score"])
 
 
-def model_values(text: str, threshold: float = MODEL_CUTOFF, chunk: int = 6000) -> list[tuple[str, str]]:
+def model_values(text: str, threshold: float | None = None, chunk: int = 6000) -> list[tuple[str, str]]:
     """What the cli replaces on the model's word: (value, label) for each tag scored at
     least threshold, without what model_kept leaves in."""
     return model_findings(text, model_fields(text, chunk)[1], threshold)[0]
 
 
-# Which model, and where it runs. torch and transformers are big, so they get a folder
-# of their own (`commontraces model install`) and the model runs there as a second
-# process. If they're already installed beside the cli, it runs in this one.
+# Which model, and where it runs. Its libraries are big, so they get a folder of their
+# own (`commontraces model install`) and the model runs there as a second process. If
+# they're already installed beside the cli, it runs in this one.
+#
+# There are two kinds. One is read with torch and transformers: openai/privacy-filter,
+# 2.7 GB and about 1 GB of libraries. The other is a token classifier saved as ONNX, read
+# with onnxruntime: a few hundred MB all told, and far quicker on a CPU.
 DEFAULT_MODEL = "openai/privacy-filter"
+ONNX_CUTOFF = 0.5   # an ONNX model's tag is replaced from here up: more likely private than not
+ONNX_FLOOR = 0.2    # and from here up it's listed for review
+NEEDS = {"torch": ("transformers", "torch"), "onnx": ("onnxruntime", "tokenizers", "numpy", "huggingface_hub")}
+_PLANS: dict = {}
+_ONNX = None
 
 
 def pii_model() -> str:
     """The model that reads for names and the like: a Hugging Face repo or a folder.
     `commontraces model use <name>` sets it; COMMONTRACES_PII_MODEL sets it for one run."""
     return os.environ.get("COMMONTRACES_PII_MODEL") or load_config().get("model") or DEFAULT_MODEL
+
+
+def _hub_files(name: str) -> dict:
+    """A Hugging Face repo's files and their sizes. A private repo needs your login there."""
+    import urllib.parse
+    req = urllib.request.Request(f"https://huggingface.co/api/models/{urllib.parse.quote(name, safe='/')}?blobs=true")
+    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    if not token:  # where `hf auth login` leaves it, found the way huggingface_hub finds it
+        home = os.environ.get("HF_HOME") or os.path.join(
+            os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"), "huggingface")
+        try:
+            with open(os.environ.get("HF_TOKEN_PATH") or os.path.join(home, "token"), encoding="utf-8") as f:
+                token = f.read().strip()
+        except OSError:
+            token = None
+    if token:
+        req.add_header("Authorization", "Bearer " + token)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return {x["rfilename"]: x.get("size") or 0 for x in json.load(r).get("siblings") or []}
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f"couldn't look up {name} on Hugging Face ({e}). A private repo needs your login there: "
+                           "`hf auth login`, or set HF_TOKEN") from None
+
+
+def model_plan(name: str | None = None) -> dict:
+    """How a model is run: {"kind": "onnx" or "torch", "file": its ONNX file, "bytes": the
+    download}. A repo with an ONNX file and no torch weights is the first kind. Looked up
+    once and remembered."""
+    name = name or pii_model()
+    if name == DEFAULT_MODEL:
+        return {"kind": "torch", "file": None, "bytes": 2_669_000_000}
+    if name in _PLANS:
+        return _PLANS[name]
+    known = cache_dir() / "models.json"
+    try:
+        seen = json.loads(known.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        seen = {}
+    if os.path.isdir(name):
+        files = {f: os.path.getsize(os.path.join(name, f)) for f in os.listdir(name)}
+    elif name in seen:
+        _PLANS[name] = seen[name]
+        return seen[name]
+    else:
+        files = _hub_files(name)
+    onnx = next((f for f in ("model.int8.onnx", "model_quantized.onnx", "model.onnx") if f in files), None) or \
+        next((f for f in sorted(files) if f.endswith(".onnx") and "/" not in f), None)
+    weights = next((f for f in ("model.safetensors", "pytorch_model.bin") if f in files), None)
+    if onnx and not weights and "tokenizer.json" in files:
+        plan = {"kind": "onnx", "file": onnx, "bytes": files[onnx] + files["tokenizer.json"]}
+    else:
+        plan = {"kind": "torch", "file": None, "bytes": files.get(weights, 0)}
+    _PLANS[name] = plan
+    if not os.path.isdir(name):
+        try:
+            known.parent.mkdir(parents=True, exist_ok=True)
+            known.write_text(json.dumps(dict(seen, **{name: plan})), encoding="utf-8")
+        except OSError:
+            pass
+    return plan
+
+
+def model_cutoff() -> float:
+    """The score from which a tag is replaced. openai/privacy-filter flags a lot of
+    harmless text, so it has to be surer. COMMONTRACES_PII_CUTOFF sets it for one run."""
+    if os.environ.get("COMMONTRACES_PII_CUTOFF"):
+        return float(os.environ["COMMONTRACES_PII_CUTOFF"])
+    try:
+        return ONNX_CUTOFF if model_plan()["kind"] == "onnx" else MODEL_CUTOFF
+    except RuntimeError:
+        return MODEL_CUTOFF
 
 
 def _device():
@@ -617,13 +717,147 @@ def placeholder_label(name: str) -> str:
         return MODEL_LABELS[name]
     n = name.lower()
     for word, label in (("mail", "EMAIL"), ("phone", "PHONE"), ("user", "USER"), ("ip", "IP"), ("address", "ADDRESS"),
-                        ("location", "ADDRESS"), ("url", "URL"), ("birth", "BIRTHDATE"), ("date", "DATE"),
+                        ("location", "ADDRESS"), ("url", "URL"), ("birth", "BIRTHDATE"), ("dob", "BIRTHDATE"), ("date", "DATE"),
                         ("secret", "SECRET"), ("password", "SECRET"), ("key", "SECRET"), ("token", "SECRET"),
                         ("account", "ACCOUNT"), ("card", "ACCOUNT"), ("iban", "ACCOUNT"), ("ssn", "ACCOUNT"),
-                        ("org", "COMPANY"), ("company", "COMPANY"), ("person", "PERSON"), ("name", "PERSON")):
+                        ("financ", "ACCOUNT"), ("org", "COMPANY"), ("company", "COMPANY"), ("person", "PERSON"), ("name", "PERSON")):
         if (n.startswith("ip") and word == "ip") or (word != "ip" and word in n):
             return label
     return re.sub(r"[^A-Z]+", "_", n.upper()).strip("_")[:20] or "PRIVATE"
+
+
+# Reading with an ONNX model. The text is cut into the model's tokens and read 510 at a
+# time, each window lapping the one before, and a token is believed by the window it
+# stands nearest the middle of. Each token gets a chance of being private (one minus the
+# chance of "O") and its likeliest label. Neighbouring tokens with one label make a tag.
+_GLUE = (" ", "-", ".", "_", "@", "/", ":", "+", ",")
+
+
+def _onnx_load():
+    global _ONNX
+    if _ONNX is None:
+        import numpy as np  # optional dependencies, like torch for the other kind
+        import onnxruntime as ort
+        from tokenizers import Tokenizer
+        name, plan = pii_model(), model_plan()
+        folder = name
+        if not os.path.isdir(name):
+            from huggingface_hub import snapshot_download
+            folder = snapshot_download(name, allow_patterns=[plan["file"], "tokenizer.json", "config.json"])
+        tok = Tokenizer.from_file(os.path.join(folder, "tokenizer.json"))
+        if not hasattr(tok, "no_truncation"):  # tokenizers 1.0 no longer says where in the text a token stands
+            raise RuntimeError("this needs tokenizers older than 1.0: `commontraces model install` puts it in")
+        tok.no_truncation()
+        tok.no_padding()
+        with open(os.path.join(folder, "config.json"), encoding="utf-8") as f:
+            cfg = json.load(f)
+        labels = [re.sub(r"^[BIES]-", "", cfg["id2label"][str(i)]) for i in range(len(cfg["id2label"]))]
+        opt = ort.SessionOptions()
+        opt.intra_op_num_threads = int(os.environ.get("COMMONTRACES_THREADS") or min(8, os.cpu_count() or 4))
+        opt.log_severity_level = 3
+        sess = ort.InferenceSession(os.path.join(folder, plan["file"]), opt, providers=["CPUExecutionProvider"])
+        bare, edged = tok.encode("a", add_special_tokens=False).ids, tok.encode("a").ids
+        ends = (edged[0], edged[-1]) if len(edged) == len(bare) + 2 else None  # the tokens a text starts and ends with
+        room = int(cfg.get("max_position_embeddings") or 512) - (4 if "roberta" in str(cfg.get("model_type")) else 2)
+        pad = cfg.get("pad_token_id")
+        if pad is None:
+            pad = next((i for i in (tok.token_to_id("<pad>"), tok.token_to_id("[PAD]")) if i is not None), 0)
+        _ONNX = {"np": np, "tok": tok, "sess": sess, "labels": labels, "ends": ends, "window": max(16, min(510, room)), "pad": pad,
+                 "o": labels.index("O") if "O" in labels else 0, "inputs": {i.name for i in sess.get_inputs()}}
+    return _ONNX
+
+
+def _onnx_chances(text: str, progress=None):
+    """For each token of text: (where it stands, the chance it's private, its likeliest label)."""
+    m = _onnx_load()
+    np, wide, lap = m["np"], m["window"], 64
+    enc = m["tok"].encode(text, add_special_tokens=False)
+    ids, n = np.asarray(enc.ids, dtype=np.int64), len(enc.ids)
+    if not n:
+        return [], [], []
+    probs = np.zeros((n, len(m["labels"])), dtype=np.float32)
+    starts = [0]
+    while starts[-1] + wide < n:
+        starts.append(min(starts[-1] + wide - lap, n - wide))
+    edge = 1 if m["ends"] else 0
+    size = lambda i: min(wide, n - starts[i])
+    order = sorted(range(len(starts)), key=lambda i: -size(i))
+    # Eight windows at a time, the longest first, as the model was measured: a model
+    # stored in 8 bits answers a little differently depending on what it's read beside.
+    for b in range(0, len(order), 8):
+        group = order[b:b + 8]
+        length = max(size(i) for i in group) + 2 * edge
+        x = np.full((len(group), length), m["pad"], dtype=np.int64)
+        mask = np.zeros((len(group), length), dtype=np.int64)
+        for r, i in enumerate(group):
+            seg = ids[starts[i]:starts[i] + wide]
+            if edge:
+                x[r, 0], x[r, len(seg) + 1] = m["ends"]
+            x[r, edge:len(seg) + edge] = seg
+            mask[r, :len(seg) + 2 * edge] = 1
+        feed = {"input_ids": x, "attention_mask": mask, "token_type_ids": np.zeros_like(x)}
+        logits = m["sess"].run(None, {k: v for k, v in feed.items() if k in m["inputs"]})[0]
+        for r, i in enumerate(group):
+            at, k = starts[i], size(i)
+            z = logits[r, edge:k + edge]
+            z = z - z.max(-1, keepdims=True)
+            e = np.exp(z)
+            e /= e.sum(-1, keepdims=True)
+            lo = 0 if i == 0 else (starts[i - 1] + wide - at) // 2  # the middle of each window: its neighbours read the rest
+            hi = k if i == len(starts) - 1 else k - (at + wide - starts[i + 1]) // 2
+            probs[at + lo:at + hi] = e[lo:hi]
+        if progress:
+            progress(len(text) * min(len(order), b + 8) // len(order), len(text))
+    private = 1.0 - probs[:, m["o"]]
+    probs[:, m["o"]] = -1.0
+    return enc.offsets, private.tolist(), [m["labels"][k] for k in probs.argmax(-1).tolist()]
+
+
+def _onnx_tags(text: str, places, private, labels, at: float) -> list[dict]:
+    """Tags from tokens: neighbours with one label, each private with a chance of at
+    least `at`, grown to whole words. A tag's score is its surest token's."""
+    runs, cur = [], None
+    for (a, b), chance, label in zip(places, private, labels):
+        if chance < at or b <= a:
+            continue
+        while a < b and text[a].isspace():
+            a += 1
+        if cur and cur["label"] == label and (a <= cur["end"] or (a - cur["end"] <= 1 and text[cur["end"]:a] in _GLUE)):
+            cur["end"], cur["score"] = max(cur["end"], b), max(cur["score"], chance)
+        else:
+            cur = {"start": a, "end": b, "label": label, "score": chance}
+            runs.append(cur)
+    out = []
+    for r in runs:
+        a, b, k = r["start"], r["end"], 0
+        while a > 0 and text[a - 1].isalnum() and text[a].isalnum() and k < 256:  # a tag never stops inside a word
+            a, k = a - 1, k + 1
+        k = 0
+        while b < len(text) and text[b].isalnum() and text[b - 1].isalnum() and k < 256:
+            b, k = b + 1, k + 1
+        if out and a <= out[-1]["end"] and (out[-1]["label"] == r["label"] or a < out[-1]["end"]):
+            out[-1]["end"], out[-1]["score"] = max(out[-1]["end"], b), max(out[-1]["score"], r["score"])
+        elif sum(c.isalnum() for c in text[a:b]) >= 2:
+            out.append({"start": a, "end": b, "label": r["label"], "score": r["score"]})
+    return out
+
+
+def onnx_spans(text: str, progress=None) -> list[dict]:
+    """Everything an ONNX model tags in a piece of plain text, in order: the same shape
+    model_spans gives. What it would replace is scored ONNX_CUTOFF or more; what it only
+    half believes is scored under that, for the review file."""
+    blank = PACKED.sub(lambda m: " " * len(m.group(0)), text)  # same length, so places still match
+    places, private, labels = _onnx_chances(blank, progress) if blank.strip() else ([], [], [])
+    sure = _onnx_tags(text, places, private, labels, ONNX_CUTOFF)
+    taken = [(s["start"], s["end"]) for s in sure]
+    maybe = [s for s in _onnx_tags(text, places, private, labels, ONNX_FLOOR)
+             if not any(a < s["end"] and s["start"] < b for a, b in taken)]
+    out = []
+    for s in sorted(sure + maybe, key=lambda s: s["start"]):
+        a, b = _tighten(text, s["start"], s["end"])
+        if a < b:
+            out.append({"start": a, "end": b, "label": s["label"], "score": round(float(s["score"]), 4)})
+    return out
 
 
 def model_env() -> pathlib.Path:
@@ -631,15 +865,26 @@ def model_env() -> pathlib.Path:
 
 
 def model_python() -> str | None:
+    """The python in the model's own folder, if what's installed there can run the chosen
+    model. A folder made before there were two kinds holds torch."""
     py = model_env() / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    return str(py) if py.exists() else None
+    if not py.exists():
+        return None
+    try:
+        kinds = (model_env() / "kinds").read_text(encoding="utf-8").split()
+    except OSError:
+        kinds = ["torch"]
+    try:
+        return str(py) if model_plan()["kind"] in kinds else None
+    except RuntimeError:
+        return None
 
 
 def model_here() -> bool:
     import importlib.util
     try:
-        return bool(importlib.util.find_spec("transformers") and importlib.util.find_spec("torch"))
-    except (ImportError, ValueError):
+        return all(importlib.util.find_spec(x) for x in NEEDS[model_plan()["kind"]])
+    except (ImportError, ValueError, RuntimeError):
         return False
 
 
@@ -705,22 +950,40 @@ def _spans_worker(args: list[str]) -> int:
     return 0
 
 
+def model_size(plan: dict) -> str:
+    """Roughly what `model install` downloads, in words."""
+    total = plan["bytes"] + (1_100_000_000 if plan["kind"] == "torch" else 150_000_000)
+    return f"{round(total / 1e9)} GB" if total >= 1.5e9 else f"{max(100, round(total / 1e8) * 100)} MB"
+
+
 def model_install(say=print) -> bool:
-    """Put torch and transformers in a folder of their own, then fetch the model."""
+    """Put the libraries the chosen model runs on in a folder of their own, then fetch the model."""
     import shutil
     import subprocess
+    try:
+        kind = model_plan()["kind"]
+    except RuntimeError as e:
+        say(str(e)[:1].upper() + str(e)[1:])
+        return False
     env, uv = model_env(), shutil.which("uv")
     py = str(env / ("Scripts/python.exe" if os.name == "nt" else "bin/python"))
     pip = [uv, "pip", "install", "--quiet", "--python", py] if uv else [py, "-m", "pip", "install", "--quiet"]
     # Linux's usual torch brings gigabytes of graphics-card libraries; the CPU build is far smaller.
     torch = ["torch"] if not sys.platform.startswith("linux") or os.environ.get("COMMONTRACES_GPU") else \
         ["torch", "--index-url", "https://download.pytorch.org/whl/cpu"]
-    steps = [] if model_python() else [[uv, "venv", "--quiet", str(env)] if uv else [sys.executable, "-m", "venv", str(env)]]
-    say(f"Installing torch and transformers into {env}…")
-    for step in steps + [pip + torch, pip + ["transformers"]]:
+    steps = [] if os.path.exists(py) else [[uv, "venv", "--quiet", str(env)] if uv else [sys.executable, "-m", "venv", str(env)]]
+    steps += [pip + torch, pip + ["transformers"]] if kind == "torch" else \
+        [pip + ["onnxruntime", "tokenizers<1", "numpy", "huggingface_hub"]]
+    say(f"Installing {' and '.join(NEEDS[kind][:2])} into {env}…")
+    for step in steps:
         if subprocess.run(step).returncode != 0:
             say("That didn't work: " + " ".join(step))
             return False
+    try:
+        kinds = set((env / "kinds").read_text(encoding="utf-8").split())
+    except OSError:
+        kinds = {"torch"} if kind != "torch" and (env / "lib").exists() and list(env.glob("lib/*/site-packages/torch")) else set()
+    (env / "kinds").write_text(" ".join(sorted(kinds | {kind})), encoding="utf-8")
     say(f"Fetching {pii_model()}…")
     try:
         find_spans("A first line to read, so the model is on this machine before the first upload.")
@@ -3139,9 +3402,15 @@ def offer_model() -> None:
         return
     cfg["model_asked"] = True
     save_config(cfg)
+    try:
+        plan = model_plan()
+    except RuntimeError:
+        return
     print("The rules catch keys, emails and phone numbers. A privacy model can also read each session,\n"
-          "on this machine, and take out the names and addresses the rules can't know.\n"
-          f"It's a one-time download of about 4 GB ({pii_model()} and the libraries it runs on).")
+          "on this machine, and replace the names and addresses it finds.\n"
+          f"It's a one-time download of about {model_size(plan)} ({pii_model()} and the libraries it runs on)."
+          + ("\nIt's slow without a graphics card: about 25 minutes for a 1 MB session on our test machine."
+             if plan["kind"] == "torch" else ""))
     if _ask("Install it now? [Y/n] ", "y").lower().startswith("y"):
         model_install(print)
     else:
@@ -4832,10 +5101,18 @@ def run(a, site: str) -> int:
             import shutil
             shutil.rmtree(model_env(), ignore_errors=True)
         where = "beside the cli" if model_here() else str(model_env()) if model_python() else None
+        try:
+            plan, trouble = model_plan(), None
+        except RuntimeError as e:
+            plan, trouble = None, str(e)
         if as_json:
-            print(json.dumps({"model": pii_model(), "installed": bool(where), "where": where}))
+            print(json.dumps({"model": pii_model(), "installed": bool(where), "where": where, "kind": plan and plan["kind"],
+                              "download": plan and model_size(plan), "cutoff": model_cutoff(), "error": trouble}))
         else:
-            print(f"model: {pii_model()}")
+            print(f"model: {pii_model()}" + (f" ({'ONNX' if plan['kind'] == 'onnx' else 'torch'}, about {model_size(plan)} "
+                                             f"to install)" if plan else ""))
+            if trouble:
+                print(trouble[:1].upper() + trouble[1:])
             print(f"installed: {where}" if where else "not installed. `commontraces model install` adds it; "
                                                       "until then sessions are cleaned with the rules only.")
             print("It runs on this machine. Sessions are never sent anywhere to be cleaned.")

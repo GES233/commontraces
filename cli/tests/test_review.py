@@ -12,7 +12,12 @@ def sandbox(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     monkeypatch.setenv("COMMONTRACES_OFFLINE", "1")
     monkeypatch.delenv("COMMONTRACES_PII_MODEL", raising=False)
+    monkeypatch.delenv("COMMONTRACES_PII_CUTOFF", raising=False)
+    def nowhere(name):  # no test looks anything up on Hugging Face
+        raise RuntimeError(f"couldn't look up {name} on Hugging Face (tests don't use the network)")
+    monkeypatch.setattr(ct, "_hub_files", nowhere)
     ct._MEMO.clear()
+    ct._PLANS.clear()
 
 
 def session(tmp_path, typed="Ask Maren Halvorsen at 41 Tolliver Lane, Duluth.", tool_out="Bash says Wen Oduya and Northfold Logistics"):
@@ -111,7 +116,8 @@ def test_another_model_is_a_setting(monkeypatch, capsys):
     monkeypatch.setattr(ct, "model_here", lambda: False)
     capsys.readouterr()
     assert ct.main(["model", "--json"]) == 0
-    assert json.loads(capsys.readouterr().out) == {"model": "openai/privacy-filter", "installed": False, "where": None}
+    assert json.loads(capsys.readouterr().out) == {"model": "openai/privacy-filter", "installed": False, "where": None,
+                                                   "kind": "torch", "download": "4 GB", "cutoff": 0.85, "error": None}
     # a model with labels of its own still gets sensible placeholders
     assert [ct.placeholder_label(x) for x in ("private_person", "EMAIL_ADDRESS", "ip_address", "USERNAME", "ORG", "street_address",
                                                "API_KEY", "date_of_birth", "DATE", "weird thing")] == [
@@ -124,3 +130,82 @@ def test_the_model_process_reads_a_file_and_writes_its_tags(tmp_path, monkeypatc
     (tmp_path / "in.txt").write_text(text)
     assert ct.main(["_spans", str(tmp_path / "in.txt"), str(tmp_path / "out.json")]) == 0
     assert [(text[s["start"]:s["end"]], s["label"]) for s in json.load(open(tmp_path / "out.json"))] == [("Maren", "private_person")]
+
+
+def test_a_model_saved_as_onnx_is_another_kind(tmp_path, monkeypatch, capsys):
+    # the default needs no looking up
+    assert ct.model_plan()["kind"] == "torch" and ct.model_cutoff() == ct.MODEL_CUTOFF and ct.model_size(ct.model_plan()) == "4 GB"
+    # a folder: an ONNX file, a tokenizer and no torch weights
+    small = tmp_path / "small"
+    small.mkdir()
+    for name, size in (("model.int8.onnx", 214_000_000), ("tokenizer.json", 17_000_000), ("config.json", 900)):
+        with open(small / name, "wb") as f:
+            f.truncate(size)
+    plan = ct.model_plan(str(small))
+    assert plan == {"kind": "onnx", "file": "model.int8.onnx", "bytes": 231_000_000} and ct.model_size(plan) == "400 MB"
+    both = tmp_path / "both"            # torch weights beside it: read the usual way
+    both.mkdir()
+    for name in ("model.safetensors", "model.onnx", "tokenizer.json"):
+        (both / name).write_bytes(b"x")
+    assert ct.model_plan(str(both))["kind"] == "torch"
+    # a repo is looked up once, with the files Hugging Face lists, and remembered on disk
+    asked = []
+    monkeypatch.setattr(ct, "_hub_files", lambda name: asked.append(name) or {"model.onnx": 5, "tokenizer.json": 1, "infer.py": 1})
+    assert ct.model_plan("someone/a-model") == {"kind": "onnx", "file": "model.onnx", "bytes": 6}
+    ct._PLANS.clear()
+    assert ct.model_plan("someone/a-model")["kind"] == "onnx" and asked == ["someone/a-model"]
+    # chosen, it sets what is installed, what counts as sure, and what `model` says
+    assert ct.main(["model", "use", "someone/a-model", "--json"]) == 0
+    d = json.loads(capsys.readouterr().out)
+    assert d["kind"] == "onnx" and d["cutoff"] == ct.ONNX_CUTOFF and d["installed"] is False and d["download"] == "200 MB"
+    env = ct.model_env() / "bin"
+    env.mkdir(parents=True)
+    (env / "python").write_text("")
+    if os.name != "nt":
+        assert ct.model_python() is None                      # a folder made for torch can't read it
+        (ct.model_env() / "kinds").write_text("onnx torch")
+        assert ct.model_python() == str(env / "python")
+    # a repo that can't be looked up says why, and cleaning goes on with the rules
+    ct._PLANS.clear()
+    def offline(name):
+        raise RuntimeError(f"couldn't look up {name} on Hugging Face (offline)")
+    monkeypatch.setattr(ct, "_hub_files", offline)
+    monkeypatch.setenv("COMMONTRACES_PII_MODEL", "someone/unseen")
+    assert not ct.model_ready() and ct.model_cutoff() == ct.MODEL_CUTOFF
+    assert ct.main(["model", "--json"]) == 0
+    assert "couldn't look up someone/unseen" in json.loads(capsys.readouterr().out)["error"]
+
+
+def test_tags_from_an_onnx_models_tokens():
+    text = "Mail Maren Halvorsen (maren@northfold.io) about order 4471."
+    def at(word):
+        a = text.index(word)
+        return (a, a + len(word))
+    #        token            chance it's private, likeliest label
+    toks = [(at("Mail"), 0.01, "PERSON"), (at("Mar"), 0.97, "PERSON"), (at("en "), 0.90, "PERSON"), (at("Halvor"), 0.99, "PERSON"),
+            (at("sen"), 0.30, "PERSON"), (at("maren"), 0.95, "EMAIL"), (at("@"), 0.90, "EMAIL"), (at("northfold"), 0.93, "EMAIL"),
+            (at(".io"), 0.60, "EMAIL"), (at("about"), 0.02, "ID"), (at("44"), 0.35, "ID"), (at("71"), 0.10, "ID")]
+    places, chance, labels = zip(*toks)
+    sure = ct._onnx_tags(text, places, chance, labels, 0.5)
+    # neighbours with one label are one tag; a tag takes the whole word even when its last piece scored low
+    assert [(text[s["start"]:s["end"]], s["label"], s["score"]) for s in sure] == [
+        ("Maren Halvorsen", "PERSON", 0.99), ("maren@northfold.io", "EMAIL", 0.95)]
+    low = ct._onnx_tags(text, places, chance, labels, 0.2)
+    assert [text[s["start"]:s["end"]] for s in low][-1] == "4471" and low[-1]["score"] == 0.35
+
+
+def test_what_a_model_tags_and_the_cli_leaves_in(monkeypatch):
+    text = "Wen Oduya at Northfold Logistics, Duluth, on 2026-03-04 via https://intra.northfold.io, senior engineer"
+    tag = lambda word, label, score: {"start": text.index(word), "end": text.index(word) + len(word), "label": label, "score": score}
+    spans = [tag("Wen Oduya", "PERSON", 0.9), tag("Northfold Logistics", "ORG", 0.99), tag("Duluth", "LOCATION", 0.3),
+             tag("2026-03-04", "DATETIME", 0.99), tag("https://intra.northfold.io", "URL", 0.8), tag("senior engineer", "MISC", 0.99)]
+    sure, unsure = ct.model_findings(text, spans, 0.5)
+    assert sure == [("Wen Oduya", "PERSON")]                               # the only one replaced on the model's word
+    assert [(u["text"], u["label"]) for u in unsure] == [("Northfold Logistics", "COMPANY"), ("https://intra.northfold.io", "URL")]
+    assert "company" in unsure[0]["why"] and "take it out if this one is private" in unsure[0]["why"]
+    assert ct.model_kept("Northfold Logistics", "COMPANY", raw="ORG") and not ct.model_kept("Northfold Logistics", "COMPANY")
+    # openai/privacy-filter's own label for a link is still replaced
+    assert ct.model_findings(text, [tag("https://intra.northfold.io", "private_url", 0.9)], 0.85)[0] == [("https://intra.northfold.io", "URL")]
+    for raw, label in (("USERNAME", "USER"), ("GOV_ID", "GOV_ID"), ("FINANCIAL", "ACCOUNT"), ("DOB", "BIRTHDATE"), ("ID", "ID"),
+                       ("IP", "IP"), ("ORG", "COMPANY"), ("PERSON", "PERSON")):
+        assert ct.placeholder_label(raw) == label, raw
