@@ -620,7 +620,7 @@ def test_for_search_engines():
             ) in html.unescape(anon.get("/faq").text)
     # the model paragraph names the model the cli installs, and links to it
     assert f'<a href="https://huggingface.co/{ct.DEFAULT_MODEL}">{ct.DEFAULT_MODEL}</a>) made for coding agent traces' in anon.get("/faq").text and "Everything published here is CC0" in front
-    assert "<h1>Contribute the logs sitting on your computer to accelerate open-source LLM development.</h1>" in front
+    assert "<h1>Contribute your agent logs to accelerate open-source LLM development.</h1>" in front
     assert '<a href="/download-data">download and use</a>' in front and "the open-weight labs have almost none" in front
     assert "The <a href=\"/faq\">FAQ</a> has more on how we protect your privacy.</p>" in front
     assert "source</a>" not in front and "The code for" not in front  # only once the repository is public

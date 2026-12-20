@@ -1,6 +1,6 @@
 <h1><a href="https://commontraces.org"><picture><source media="(prefers-color-scheme: dark)" srcset="server/static/logo-dark.svg"><img src="server/static/logo.svg" width="24" height="24" align="absmiddle" alt=""></picture></a> commontraces</h1>
 
-**Contribute the logs sitting on your computer to accelerate open-source LLM development.**<br>
+**Contribute your agent logs to accelerate open-source LLM development.**<br>
 [commontraces.org](https://commontraces.org)
 
 <br>

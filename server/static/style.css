@@ -1,9 +1,9 @@
-:root { --fg: #111; --dim: #777; --line: #e4e4e4; --bg: #fff; --soft: #f6f6f4; --accent: #2d6a4f; --bad: #b3261e; }
+:root { --fg: #111; --dim: #777; --line: #e4e4e4; --bg: #fff; --soft: #edf4ef; --accent: #2d6a4f; --bad: #b3261e; }
 * { box-sizing: border-box; }
 body { margin: 0 auto; max-width: 860px; padding: 0 12px; font: 14px/1.45 Verdana, Geneva, sans-serif; color: var(--fg); background: var(--bg); }
 a { color: inherit; }
 a:visited { color: var(--dim); }
-header { display: flex; gap: 12px; align-items: baseline; padding: 10px 0 6px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+header { display: flex; gap: 18px; align-items: baseline; padding: 10px 0 6px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
 header a { text-decoration: none; }
 header .name { font-weight: bold; color: var(--accent); }
 header .name::before { content: ""; display: inline-block; width: .8em; height: .8em; margin-right: .45em; border-radius: 50%; background: currentColor; vertical-align: middle; }
@@ -62,7 +62,7 @@ input, select, textarea { font: inherit; background: var(--bg); color: var(--fg)
 .faq ol { margin: 4px 0 10px; padding-left: 22px; max-width: 658px; } .faq li { margin: 4px 0; }
 .faq .code { margin: 6px 0 10px; } .faq .code pre { background: var(--soft); border-color: var(--soft); }
 form.search { margin: 0 0 14px; }
-.contribute { background: var(--soft); padding: 4px 14px 8px; margin: 0 0 16px; }
+.contribute { background: var(--soft); padding: 4px 14px 8px; margin: 0 0 16px; max-width: 708px; }
 .contribute h2 { margin-top: 10px; }
 .steps { padding-left: 22px; margin: 6px 0; }
 .steps li { margin: 6px 0; }
