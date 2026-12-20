@@ -5178,6 +5178,14 @@ def update_now(site: str, by_hand: bool = False) -> dict:
             return dict(out, why=f"version {new} doesn't run under this Python ({sys.version.split()[0]})")
         os.chmod(tmp, os.stat(me).st_mode & 0o777)
         os.replace(tmp, me)
+        # Python keeps a compiled copy beside an installed module and trusts it while the
+        # source's size and second of change match. A new file can match both, so it goes.
+        for stale in glob.glob(os.path.join(os.path.dirname(me), "__pycache__",
+                                            os.path.splitext(os.path.basename(me))[0] + ".*.pyc")):
+            try:
+                os.unlink(stale)
+            except OSError:
+                pass
     finally:
         try:
             os.unlink(tmp)

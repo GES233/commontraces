@@ -765,8 +765,16 @@ def copy(home, monkeypatch, tmp_path):
 
 def test_the_cli_replaces_itself_with_a_newer_one(copy, capsys):
     mine, site = copy
+    # installed as a module, Python has a compiled copy of it, which it would go on trusting
+    # if the new file had the same size and second of change. It's cleared with the update.
+    (mine.parent / "__pycache__").mkdir()
+    for name in ("commontraces.cpython-312.pyc", "commontraces.cpython-39.pyc", "another.cpython-312.pyc"):
+        (mine.parent / "__pycache__" / name).write_bytes(b"compiled from the old one")
     res = ct.update_now("https://ct.example")
     assert res == {"from": ct.__version__, "to": "99.0.1", "updated": True} and site["asked"] == ["/api/cli"]
+    assert os.listdir(mine.parent / "__pycache__") == ["another.cpython-312.pyc"]
+    (mine.parent / "__pycache__" / "another.cpython-312.pyc").unlink()
+    (mine.parent / "__pycache__").rmdir()
     assert '__version__ = "99.0.1"' in mine.read_text() and os.listdir(mine.parent) == ["commontraces.py"]   # nothing left beside it
     out = subprocess.run([sys.executable, str(mine), "--version"], capture_output=True, text=True).stdout
     assert out == "commontraces 99.0.1\n"
