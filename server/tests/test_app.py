@@ -628,7 +628,8 @@ def test_for_search_engines():
     assert '<meta name="description" content="It worked on the second try.">' in page
     front = anon.get("/").text
     assert "<title>commontraces: real coding-agent traces in the public domain</title>" in front
-    assert "level the playing field and accelerate open-source LLM research.</p>" in front
+    assert ("have almost none of these real sessions. The goal of commontraces is to give everyone access to that data "
+            "to accelerate open-source LLM research.</p>") in front
     assert "<p><b>Privacy.</b> Our upload CLI redacts keys and personal details locally, on your device." in front
     assert ("<p>Commontraces is a place to share your agent traces, such as your full log of a session with Claude Code, Codex or "
             "another coding agent. Open models need real data to get better, and there is a lot of it sitting on people's laptops.</p>"

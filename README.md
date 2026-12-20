@@ -7,7 +7,7 @@
 
 commontraces is a crowdsourced collection of real coding agent traces. The uploaded traces are CC0 (public domain), free for any person or organization to [download and use](https://commontraces.org/download-data).
 
-Current closed-source AI labs see an enormous number of real sessions through their own products, and can mine them for training data. The open-source community and the open-weight labs have almost none. The goal of commontraces is to give them that data to level the playing field and accelerate open-source LLM research.
+Current closed-source AI labs see an enormous number of real sessions through their own products, and can mine them for training data. The open-source community and the open-weight labs have almost none of these real sessions. The goal of commontraces is to give everyone access to that data to accelerate open-source LLM research.
 
 **Privacy.** Our upload CLI redacts keys and personal details locally, on your device. You can also flag sessions that shouldn't be uploaded at all using your own coding agent. You don't need an email to start contributing, and you can publish anonymously, in which case we don't store who the author was at all.
 
