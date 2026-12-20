@@ -234,6 +234,10 @@ def test_install_files():
     said = re.search(r'^description = "(.*)"$', (A.ROOT.parent / "cli" / "pyproject.toml").read_text(), re.M).group(1)
     assert f"Summary: {said}\n" in z.read(next(n for n in names if n.endswith("METADATA"))).decode()
     assert "Contribute your own traces" in c.get("/").text
+    # what a cli asks once a day to keep itself current: the version served here, and the hash of that file
+    import hashlib
+    told = c.get("/api/cli").json()
+    assert told == {"version": ct.__version__, "sha256": hashlib.sha256(c.get("/commontraces.py").content).hexdigest()}
 
 
 def old(name, days=2):
@@ -423,11 +427,17 @@ def test_publish_anonymously():
     # it's public, and nothing ties it to anna: not her page, her counts, the download, or "yours"
     assert "anonymous one" in b.get("/").text and b.get(f"/item/{iid}").status_code == 200
     mine = a.get("/user/anna").text
-    assert "anonymous one" not in mine and "0 traces" in mine
+    # ... except a bare count: she shared one. Its turns and tokens aren't added to hers,
+    # or the totals could be matched against the public traces to find it
+    assert "anonymous one" not in mine and "1 trace, 1 of them anonymously" in mine and "0 turns and about 0 tokens" in mine
     assert "yours" not in a.get(f"/item/{iid}").text and "yours" not in a.get("/").text
     line = [json.loads(l) for l in b.get("/data/index.jsonl").text.splitlines() if "anonymous one" in l][0]
     assert "author" not in line and "anna" not in json.dumps(line)
-    assert a.get("/api/me").json()["traces"] == 0
+    me = a.get("/api/me").json()
+    assert (me["traces"], me["anonymous"], me["turns"], me["tokens"]) == (1, 1, 0, 0)
+    with A.db() as c:
+        kept = c.execute("select prompts, auto from items where id=?", (iid,)).fetchone()
+    assert kept["prompts"] is None and kept["auto"] == 0
     # so she can't delete it; an admin can
     assert a.post(f"/item/{iid}/delete", data={"csrf": ca}, follow_redirects=False).status_code == 404
     assert b.get(f"/item/{iid}").status_code == 200
@@ -470,7 +480,14 @@ def test_the_cli_publishes_anonymously():
     with A.db() as c:
         owners = [c.execute("select user_id from items where id=?", (i,)).fetchone()["user_id"] for i in (marked, plain, named)]
     assert owners[0] is None and owners[1] is None and owners[2] is not None
-    assert api.get("/api/me", headers=h).json()["traces"] == 1
+    me = api.get("/api/me", headers=h).json()
+    assert (me["traces"], me["anonymous"], me["turns"]) == (3, 2, 1) and me["tokens"] > 0   # turns and tokens: the named one only
+    # the cli deletes a trace of its account's, and can't delete one that went up anonymously
+    assert api.post(f"/api/item/{marked}/delete", headers=h).status_code == 404
+    assert api.post(f"/api/item/{named}/delete", headers=h).json() == {"id": named, "deleted": True, "was": "published"}
+    assert api.get(f"/item/{named}").status_code == 404 and api.get(f"/item/{marked}").status_code == 200
+    me = api.get("/api/me", headers=h).json()
+    assert (me["traces"], me["anonymous"], me["turns"], me["tokens"]) == (2, 2, 0, 0)
 
 
 def test_an_older_database_lets_traces_lose_their_account(tmp_path):
@@ -526,6 +543,11 @@ def test_a_copy_is_refused_before_it_is_sent(monkeypatch):
         for _ in range(70):
             assert e.post("/api/upload", json=ask, headers={"X-CSRF": ce}).status_code == 409
         assert e.post("/api/upload", json={"bytes": 10}, headers={"X-CSRF": ce}).status_code == 200
+        # a draft the cli sends by itself is refused here too when drafts are going unread, before its file travels
+        monkeypatch.setattr(A, "AUTO_WAITING", 1)
+        r = e.post("/api/upload", json={"bytes": 10, "auto": True}, headers={"X-CSRF": ce})
+        assert r.status_code == 423 and "1 drafts are waiting" not in r.json()["error"] and "1 draft is waiting for you" in r.json()["error"]
+        assert e.post("/api/upload", json={"bytes": 10}, headers={"X-CSRF": ce}).status_code == 200   # one sent by hand isn't
 
 
 def test_the_prompt_for_agents():
@@ -625,3 +647,102 @@ def test_pictures_come_with_a_trace_and_its_owner_can_leave_them_out():
     assert a.post(f"/item/{iid}/pictures", data={"csrf": ca, "n": "all"}).status_code == 404           # published: it stays as it is
     # the text has its own limit, whatever the pictures weigh
     assert "25 MB" in A.TOO_BIG and A.MAX_BYTES == 25 * 2 ** 20 and ct.MAX_TEXT == 10 * 2 ** 20
+
+
+def long_trace(tag, asks=4):
+    rows = []
+    for i in range(asks):
+        rows.append({"type": "user", "sessionId": "s", "uuid": f"u{i}", "cwd": "/Users/jane/p",
+                     "message": {"role": "user", "content": f"ask {i} about {tag}: " + ("please look at the parser again " * (30 if i == 1 else 1))}})
+        rows.append({"type": "assistant", "sessionId": "s", "uuid": f"a{i}",
+                     "message": {"id": f"m{i}", "model": "claude-x", "role": "assistant", "content": [{"type": "text", "text": f"done {i}"}]}})
+    return "\n".join(json.dumps(r) for r in rows)
+
+
+def test_a_draft_shows_what_you_asked_and_lasts_a_week():
+    a, ca = client("dora")
+    b, cb = client("eli")
+    h = {"X-CSRF": ca}
+    iid = a.post("/api/draft", json={"title": "four asks", "content": long_trace("drafts view")}, headers=h).json()["id"]
+    page = a.get("/user/dora").text
+    # her own page lists the draft with the first three things she asked, and says how long it has
+    assert '<h2 id="drafts">Drafts</h2>' in page and "ask 0 about drafts view" in page and "ask 2 about drafts view" in page
+    assert "ask 3 about drafts view" not in page and "and 1 more" in page and "deleted in 6 days" in page
+    assert "Nothing published yet." in page and "by itself" not in page
+    assert "ask 0 about drafts view" not in b.get("/user/dora").text    # nobody else sees any of it
+    # a draft named after its first request, as the cli names them, doesn't show that request twice
+    named = a.post("/api/draft", json={"title": "Ask 0 about its own name: please look at the parser again",
+                                       "content": long_trace("its own name")}, headers=h).json()["id"]
+    page = a.get("/user/dora").text
+    assert page.count("sk 0 about its own name") == 1 and "ask 3 about its own name" in page and "ask 0 about drafts view" in page
+    assert a.post(f"/api/item/{named}/delete", headers=h).json() == {"id": named, "deleted": True, "was": "draft"}
+    # the draft's own page has all four, each a link to its step, and a long one is cut at a word
+    draft = a.get(f"/item/{iid}").text
+    assert "What you asked in this session (4)" in draft and '<a href="#s7">ask 3 about drafts view:' in draft
+    cut = re.search(r'<a href="#s3">(ask 1 about drafts view: [^<]*)</a>', draft).group(1)
+    assert cut.endswith(" …") and len(cut) <= 302 and "It's deleted in 6 days" in draft
+    with A.db() as c:
+        row = c.execute("select prompts, n_turns, n_tokens from items where id=?", (iid,)).fetchone()
+    assert [n for n, _ in json.loads(row["prompts"])] == [1, 3, 5, 7] and row["n_turns"] == 4 and row["n_tokens"] > 100
+    # a draft lasts seven days, not one
+    with A.db() as c:
+        c.execute("update items set created=? where id=?", (A.time.time() - 6.5 * 86400, iid))
+        A.cleanup(c)
+        assert c.execute("select 1 from items where id=?", (iid,)).fetchone()
+        c.execute("update items set created=? where id=?", (A.time.time() - 7.1 * 86400, iid))
+        A.cleanup(c)
+        assert not c.execute("select 1 from items where id=?", (iid,)).fetchone()
+    # published under her name: its turns and tokens are hers, the prompts aren't kept, and she can delete it from her page
+    i2 = a.post("/api/draft", json={"title": "kept and then deleted", "content": long_trace("published")}, headers=h).json()["id"]
+    a.post(f"/item/{i2}/publish", data={"csrf": ca, "ack": "yes"}, follow_redirects=False)
+    page = a.get("/user/dora").text
+    assert "1 trace<" in page and "4 turns and about" in page and f'action="/item/{i2}/delete"' in page and "Drafts</h2>" not in page
+    with A.db() as c:
+        assert c.execute("select prompts from items where id=?", (i2,)).fetchone()["prompts"] is None
+    assert b.post(f"/item/{i2}/delete", data={"csrf": cb}, follow_redirects=False).status_code == 404   # not his
+    assert a.post(f"/item/{i2}/delete", data={"csrf": ca}, follow_redirects=False).status_code == 303
+    assert b.get(f"/item/{i2}").status_code == 404 and "0 traces" in a.get("/user/dora").text
+    # a trace saved before these were kept gets its counts at the next start
+    i3 = a.post("/api/draft", json={"title": "from an older release", "content": long_trace("older", asks=3)}, headers=h).json()["id"]
+    with A.db() as c:
+        c.execute("update items set n_turns=null, n_tokens=null, prompts=null where id=?", (i3,))
+        assert A.backfill(c) >= 1
+        row = c.execute("select prompts, n_turns, n_tokens from items where id=?", (i3,)).fetchone()
+    assert row["n_turns"] == 3 and row["n_tokens"] > 50 and len(json.loads(row["prompts"])) == 3
+
+
+def test_drafts_uploaded_by_themselves_stop_when_nobody_reads_them(monkeypatch):
+    a, ca = client("fern")
+    h = {"X-CSRF": ca}
+    monkeypatch.setattr(A, "AUTO_WAITING", 3)
+    ids = [a.post("/api/draft", json={"title": f"auto {i}", "content": long_trace(f"auto {i}"), "auto": True}, headers=h).json()["id"]
+           for i in range(3)]
+    with A.db() as c:
+        assert c.execute("select count(*) from items where auto=1 and id in (?,?,?)", ids).fetchone()[0] == 3
+        since = c.execute("select auto_from from users where name='fern'").fetchone()["auto_from"]
+    assert since and A.time.time() - since < 60
+    # three are waiting: the next one sent by a machine is refused with 423, and one she sends herself isn't
+    r = a.post("/api/draft", json={"title": "auto 3", "content": long_trace("auto 3"), "auto": True}, headers=h)
+    assert r.status_code == 423 and "3 drafts are waiting for you at http://testserver/user/fern" in r.json()["error"]
+    assert a.post("/api/draft", json={"title": "by hand", "content": long_trace("by hand")}, headers=h).status_code == 200
+    # her page says which ones arrived by themselves; the draft's page does too
+    assert a.get("/user/fern").text.count("by itself") == 3 and "The cli uploaded this one by itself" in a.get(f"/item/{ids[0]}").text
+    # opening her drafts counts as reading them
+    with A.db() as c:
+        assert c.execute("select auto_from from users where name='fern'").fetchone()["auto_from"] is None
+    # two weeks of them unopened: refused, until she opens her page
+    for i in ids[1:]:
+        a.post(f"/item/{i}/delete", data={"csrf": ca})
+    with A.db() as c:
+        c.execute("update users set auto_from=? where name='fern'", (A.time.time() - 15 * 86400,))
+    r = a.post("/api/draft", json={"title": "auto 4", "content": long_trace("auto 4"), "auto": True}, headers=h)
+    assert r.status_code == 423 and "you haven't opened your drafts in two weeks, so automatic uploads are paused" in r.json()["error"]
+    a.get("/user/fern")
+    assert a.post("/api/draft", json={"title": "auto 4", "content": long_trace("auto 4"), "auto": True}, headers=h).status_code == 200
+    # what's waiting counts against the bytes an account may park here
+    with A.db() as c:
+        c.execute("update items set created=? where user_id=(select id from users where name='fern')", (A.time.time() - 2 * 86400,))
+        waiting = c.execute("select sum(bytes) from items where user_id=(select id from users where name='fern')").fetchone()[0]
+    monkeypatch.setattr(A, "DAILY_BYTES", waiting + 100)   # room for today's upload by itself, but not on top of what waits
+    r = a.post("/api/draft", json={"title": "one too many", "content": long_trace("one too many")}, headers=h)
+    assert r.status_code == 429 and "of drafts waiting" in r.json()["error"]

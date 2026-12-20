@@ -57,7 +57,9 @@ MAX_BYTES = ct.MAX_UPLOAD  # a whole trace, pictures included: the same number t
 TOO_BIG = "a trace is capped at 25 MB with its pictures, and 10 MB without them"
 ARTIFACT_BYTES = 2 ** 20  # a diff or some notes; nothing that isn't a session needs more
 DAILY_BYTES = 200 * 2 ** 20  # what one account may upload in a day, drafts included
-DRAFT_TTL = 24 * 3600
+DRAFT_TTL = ct.DRAFT_DAYS * 86400  # a draft nobody publishes is deleted after this
+AUTO_WAITING = 20  # drafts waiting for their owner: at this many, a machine that uploads by itself is told to stop
+AUTO_IDLE = 14 * 86400  # and it's told to stop when its drafts have gone this long without their owner opening one
 FLAGS_TO_HIDE = 3
 
 @contextlib.asynccontextmanager
@@ -195,6 +197,16 @@ def ago(t: float) -> str:
     return "just now"
 
 
+def until(t: float) -> str:
+    """How long until time t, in the largest unit that fits: "6 days", "3 hours"."""
+    s = int(t - time.time())
+    for n, u in ((86400, "day"), (3600, "hour"), (60, "minute")):
+        if s >= n:
+            k = s // n
+            return f"{k} {u}{'s' if k > 1 else ''}"
+    return "a minute"
+
+
 def _static_version() -> str:
     h = hashlib.sha256()
     for p in sorted((ROOT / "static").iterdir()):
@@ -211,7 +223,7 @@ STATIC_V = _static_version()
 def render(request: Request, name: str, c, **ctx):
     u = current_user(request, c)
     ctx.setdefault("steps", None)
-    ctx.update(request=request, me=u, site=SITE_NAME, ago=ago, source_url=SOURCE_URL if SOURCE_OK else "",
+    ctx.update(request=request, me=u, site=SITE_NAME, ago=ago, until=until, draft_ttl=DRAFT_TTL, source_url=SOURCE_URL if SOURCE_OK else "",
                site_url=site_url(request), v=STATIC_V, csrf=csrf_for(request.cookies.get("s", "")) if u else "",
                turnstile=TURNSTILE_SITEKEY, agent_prompt=agent_prompt(request),
                path=request.url.path)
@@ -241,10 +253,44 @@ def source_is_public() -> bool:
 
 
 def contributions(c, uid: int) -> dict:
-    t = c.execute("select count(*), coalesce(sum(n_msgs),0) from items where user_id=? and published is not null and dead=0", (uid,)).fetchone()
+    """What an account has shared, for its owner's eyes. A trace published anonymously
+    has no account on it, so all the account keeps is how many there were (anonymous).
+    Turns and tokens count only the traces still under the account: sums that took in the
+    anonymous ones could be matched against the public traces to tell which they were."""
+    # each column is named: Postgres calls every coalesce() "coalesce", and a row is kept by name
+    t = c.execute("""select count(*) as n, coalesce(sum(n_msgs),0) as steps, coalesce(sum(n_turns),0) as turns,
+        coalesce(sum(n_tokens),0) as tokens from items where user_id=? and published is not null and dead=0""", (uid,)).fetchone()
+    anon = c.execute("select anon_traces from users where id=?", (uid,)).fetchone()
+    anon = int(anon[0] or 0) if anon else 0
     fb = c.execute("""select count(*) from comments c join items i on i.id=c.item_id
         where c.user_id=? and (i.user_id is null or i.user_id!=?) and c.dead=0""", (uid, uid)).fetchone()[0]
-    return {"traces": t[0], "steps": t[1], "feedback": fb}
+    return {"traces": t["n"] + anon, "anonymous": anon, "steps": int(t["steps"]), "turns": int(t["turns"]),
+            "tokens": int(t["tokens"]), "feedback": fb}
+
+
+def measure(content: str, msgs: list) -> tuple[int, int]:
+    """(turns, tokens) of a trace, counted the way the cli's thank-you line counts them: a
+    turn is one thing the person asked, and tokens are a quarter of the bytes that aren't pictures."""
+    words = len(content.encode()) - sum(len(a.get("data") or "") for a in ct.attachments(msgs))
+    return sum(1 for m in msgs if m.get("role") == "user"), max(words, 0) // 4
+
+
+def backfill(c, limit: int = 200) -> int:
+    """Traces saved before turns, tokens and prompts were kept get them now, a few at a start."""
+    rows = c.execute("""select id, blob_key, published from items where kind='trace' and n_turns is null
+        order by id desc limit ?""", (limit,)).fetchall()
+    for r in rows:
+        turns, tokens, asked = 0, 0, None
+        try:
+            content = storage.get_text(store, r["blob_key"])
+            msgs = ct.detect_and_convert(content)[2]
+            turns, tokens = measure(content, msgs)
+            if r["published"] is None:  # prompts are kept with a draft, for its owner
+                asked = json.dumps(ct.asked(msgs), ensure_ascii=False).replace("\x00", "")
+        except Exception:  # a file that's gone or unreadable: counted as nothing, and not tried again
+            pass
+        c.execute("update items set n_turns=?, n_tokens=?, prompts=coalesce(prompts, ?) where id=?", (turns, tokens, asked, r["id"]))
+    return len(rows)
 
 
 def item_row_sql(where: str) -> str:
@@ -325,7 +371,7 @@ def search(request: Request, q: str = "", p: int = 1):
 
 def load_item(c, iid: int, request: Request):
     it = c.execute(item_row_sql("i.id=?").replace(
-        "i.dead, i.user_id", "i.dead, i.user_id, i.notes, i.blob_key, i.cli_privacy, i.anonymous, i.n_images, "
+        "i.dead, i.user_id", "i.dead, i.user_id, i.notes, i.blob_key, i.cli_privacy, i.anonymous, i.n_images, i.prompts, i.auto, "
         "substr(i.search_text, 1, 300) as excerpt"), (iid,)).fetchone()
     if not it:
         raise HTTPException(404)
@@ -354,8 +400,10 @@ def item(request: Request, iid: int):
         from_cli = bool(privacy) and it["cli_privacy"] in levels and levels.index(it["cli_privacy"]) > levels.index(privacy["level"])
         if from_cli:
             privacy = dict(privacy, level=it["cli_privacy"])
+        if draft and owner:
+            looked(c, me)
         return render(request, "item.html", c, it=it, src=trace_src(it), comments=comments, owner=owner,
-                      draft=draft, privacy=privacy, from_cli=from_cli)
+                      draft=draft, privacy=privacy, from_cli=from_cli, asked=asked_of(it) if draft and owner else [])
 
 
 @app.get("/item/{iid:int}.jsonl")
@@ -440,7 +488,7 @@ _export_due = threading.Event()
 
 def _housekeeping():
     """Runs in the background of a live server, once at start and then every hour.
-    Drafts past their 24 hours are deleted, so that promise doesn't wait for the next
+    Drafts past their seven days are deleted, so that promise doesn't wait for the next
     upload, and so are uploads that never became a draft. With a public bucket, the
     index is rewritten daily, and a few minutes after a trace is published, deleted or
     hidden, so a takedown reaches it too."""
@@ -450,6 +498,13 @@ def _housekeeping():
         store.delete("exports/all.jsonl.gz")
     except Exception:
         pass
+    try:
+        with db() as c:
+            n = backfill(c)
+        if n:
+            print(f"counted turns and tokens for {n} earlier traces", file=sys.stderr, flush=True)
+    except Exception as e:
+        print(f"counting earlier traces failed: {e!r}", file=sys.stderr, flush=True)
     while True:
         SOURCE_OK = SOURCE_OK or source_is_public()
         try:
@@ -458,7 +513,7 @@ def _housekeeping():
             if hasattr(store, "sweep"):
                 # Uploads that were sent to the bucket and never saved as a draft. A lifecycle
                 # rule on the bucket does the same; this doesn't depend on someone having set it.
-                gone = store.sweep("incoming/", DRAFT_TTL)
+                gone = store.sweep("incoming/", 86400)
                 if gone:
                     print(f"removed {gone} abandoned uploads", file=sys.stderr, flush=True)
         except Exception as e:  # the next round tries again
@@ -483,8 +538,12 @@ def user(request: Request, name: str):
         me = current_user(request, c)
         own = bool(me and me["id"] == u["id"])
         # What someone has shared is theirs to see and nobody else's. There's no setting for it.
-        items = c.execute(item_row_sql("i.user_id=? and i.dead=0") + " order by i.created desc limit 200",
-                          (u["id"],)).fetchall() if own else []
+        items = c.execute(item_row_sql("i.user_id=? and i.dead=0").replace("i.dead, i.user_id", "i.dead, i.user_id, i.prompts, i.auto")
+                          + " order by i.created desc limit 200", (u["id"],)).fetchall() if own else []
+        drafts = [dict(it, asked=asked_below(it)) for it in items if it["published"] is None]
+        items = [it for it in items if it["published"] is not None]
+        if own:
+            looked(c, u)
         stats = contributions(c, u["id"]) if own else None
         tokens = c.execute("select id, label, created, last_used from tokens where user_id=? order by created desc",
                            (u["id"],)).fetchall() if own else []
@@ -492,9 +551,35 @@ def user(request: Request, name: str):
             tokens = list(tokens) + [{"id": 0, "label": "token made before devices", "created": u["created"], "last_used": None}]
         flagged = c.execute(item_row_sql("i.dead=1 or i.flags>0") + " order by i.dead, i.flags desc, i.id desc limit 200"
                             ).fetchall() if own and u["is_admin"] else None
-        return render(request, "user.html", c, u=u, items=items, stats=stats, own=own, tokens=tokens, flagged=flagged,
+        if stats:
+            stats["tokens_about"] = ct.how_big(stats["tokens"])
+        return render(request, "user.html", c, u=u, items=items, drafts=drafts, stats=stats, own=own, tokens=tokens, flagged=flagged,
                       steps=start_steps(c, u) if own else None,
                       changed=own and request.query_params.get("changed") == "password")
+
+
+def asked_of(it) -> list:
+    """What the person asked for in a trace, as [step, words] (see ct.asked), kept with a draft."""
+    try:
+        rows = json.loads(it["prompts"] or "[]")
+    except ValueError:
+        return []
+    return [r for r in rows if isinstance(r, list) and len(r) == 2] if isinstance(rows, list) else []
+
+
+def asked_below(it) -> list:
+    """The same, for the list of drafts, where each one's title is right above. A draft named
+    after its first request doesn't show that request a second time."""
+    rows = asked_of(it)
+    title = re.sub(r"\s+", " ", it["title"] or "").rstrip(" .…").lower()
+    return rows[1:] if rows and title and rows[0][1].lower().startswith(title) else rows
+
+
+def looked(c, u):
+    """The owner has opened their drafts. A machine that uploads drafts by itself is
+    stopped when that hasn't happened in two weeks (see auto_room), and this starts it again."""
+    if u["auto_from"]:
+        c.execute("update users set auto_from=null where id=?", (u["id"],))
 
 
 def start_steps(c, u) -> dict:
@@ -600,9 +685,22 @@ def rules():
     return JSONResponse(ct.rules_json())
 
 
+# The cli as it was when the site started, which is the copy `ct` was imported from. It's
+# served from memory so that the version, the hash and the file a cli downloads always agree.
+CLI_BYTES = (ROOT.parent / "cli" / "commontraces.py").read_bytes()
+CLI_SHA = hashlib.sha256(CLI_BYTES).hexdigest()
+
+
 @app.get("/commontraces.py")
 def cli_file():
-    return FileResponse(ROOT.parent / "cli" / "commontraces.py", media_type="text/x-python")
+    return Response(CLI_BYTES, media_type="text/x-python", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/cli")
+def api_cli():
+    """What the cli asks once a day to keep itself current: the version served at
+    /commontraces.py, and its hash, which the cli checks its download against."""
+    return {"version": ct.__version__, "sha256": CLI_SHA}
 
 
 # ---------------------------------------------------------------------------
@@ -814,7 +912,7 @@ def build_wheel() -> tuple[str, bytes]:
     ver = ct.__version__
     dist = f"commontraces-{ver}.dist-info"
     files = {
-        "commontraces.py": (ROOT.parent / "cli" / "commontraces.py").read_bytes(),
+        "commontraces.py": CLI_BYTES,
         f"{dist}/METADATA": (f"Metadata-Version: 2.1\nName: commontraces\nVersion: {ver}\n"
                              "Summary: Clean your coding-agent sessions on your own machine and share them on commontraces.org.\n"
                              "License: MIT\nRequires-Python: >=3.9\n").encode(),
@@ -888,7 +986,7 @@ UPLOAD_TYPE = "application/x-ndjson"
 def room_for(c, u, n: int):
     """Refuse an upload that would take an account past its bytes for the day. The site
     is free and public, so it mustn't be worth using as storage: a draft is gone in a
-    day, and this bounds how much one account can park here in the meantime."""
+    week, and this bounds how much one account can park here in the meantime."""
     if u["is_admin"]:
         return
     used = c.execute("select coalesce(sum(bytes), 0) from items where user_id=? and created > ?",
@@ -896,6 +994,26 @@ def room_for(c, u, n: int):
     if used + n > DAILY_BYTES:
         raise HTTPException(429, f"you've uploaded {used / 2 ** 20:.0f} MB in the last day, and the limit is "
                                  f"{DAILY_BYTES // 2 ** 20} MB. Try again tomorrow.")
+    waiting = c.execute("select coalesce(sum(bytes), 0) from items where user_id=? and published is null",
+                        (u["id"],)).fetchone()[0]
+    if waiting + n > DAILY_BYTES:  # a draft lasts a week, and this keeps a week of them from adding up
+        raise HTTPException(429, f"you have {waiting / 2 ** 20:.0f} MB of drafts waiting, and the limit is "
+                                 f"{DAILY_BYTES // 2 ** 20} MB. Publish or delete some first.")
+
+
+def auto_room(c, u, request: Request):
+    """Refuse a draft that a machine uploads by itself (`commontraces auto on`) when nobody
+    is reading them: at 20 drafts waiting, or when such drafts have been arriving for two
+    weeks and their owner hasn't opened one. Opening your page starts it again. The
+    status is 423, which the cli takes to mean "stop for now", not "that one failed"."""
+    page = f"{site_url(request)}/user/{u['name']}"
+    waiting = c.execute("select count(*) from items where user_id=? and published is null", (u["id"],)).fetchone()[0]
+    if waiting >= AUTO_WAITING:
+        raise HTTPException(423, f"{waiting} draft{' is' if waiting == 1 else 's are'} waiting for you at {page}, so automatic "
+                                 "uploads are paused. Publish or delete some and they start again.")
+    if u["auto_from"] and time.time() - u["auto_from"] > AUTO_IDLE:
+        raise HTTPException(423, f"you haven't opened your drafts in two weeks, so automatic uploads are paused. "
+                                 f"Open {page} and they start again.")
 
 
 @app.post("/api/upload")
@@ -927,6 +1045,8 @@ async def api_upload(request: Request):
         with db() as c:
             refuse_copy(c, u, sha, request)
     with db() as c:
+        if d.get("auto") is True:  # a draft nobody chose: refused here, before the file travels
+            auto_room(c, u, request)
         room_for(c, u, n)
     if limited(f"upload:{u['id']}", 60, 3600):
         raise HTTPException(429, "slow down a little: 60 uploads an hour")
@@ -981,6 +1101,9 @@ async def api_draft(request: Request):
         title = (d.get("title") or "").strip()[:120]
         if len(title) < 4:
             raise HTTPException(400, "give it a title")
+        auto = d.get("auto") is True  # the cli sent it by itself: nobody chose this session
+        if auto:
+            auto_room(c, u, request)
         if not d.get("key") and limited(f"upload:{u['id']}", 60, 3600):  # sent here and not to the bucket: the same limit
             raise HTTPException(429, "slow down a little: 60 uploads an hour")
         content = take_upload(u, str(d["key"])) if d.get("key") else d.get("content")
@@ -995,8 +1118,8 @@ async def api_draft(request: Request):
         if leftover:
             lines = sorted({h["line"] for h in leftover})[:10]
             raise HTTPException(422, f"this still looks like it has secrets ({', '.join(sorted({h['rule'] for h in leftover}))}) on lines {lines}. Redact them and try again.")
-        harness = model = None
-        n_msgs = n_tools = n_images = 0
+        harness = model = prompts = None
+        n_msgs = n_tools = n_images = n_turns = n_tokens = 0
         search_text = content[:100_000]
         sha = hashlib.sha256(content.encode()).hexdigest()  # what makes two uploads the same one
         if kind == "trace":
@@ -1016,6 +1139,8 @@ async def api_draft(request: Request):
             content = ct.to_sts(harness, model, msgs, title)
             pics = ct.attachments(msgs)  # checked for what they are, and capped, by detect_and_convert
             n_images = len(pics)
+            prompts = json.dumps(ct.asked(msgs), ensure_ascii=False).replace("\x00", "")
+            n_turns, n_tokens = measure(content, msgs)
             if len(content.encode()) - sum(len(a.get("data") or "") for a in pics) > ct.MAX_TEXT:
                 raise HTTPException(413, TOO_BIG)
             search_text = "\n".join(m.get("content") or "" for m in msgs if m["role"] in ("user", "assistant"))[:100_000]
@@ -1032,10 +1157,13 @@ async def api_draft(request: Request):
         # A draft always belongs to an account, or nobody could read it. One marked anonymous
         # loses the account when it's published (see do_publish).
         iid = c.execute("""insert into items(user_id, kind, title, notes, outcome, harness, model, blob_key, bytes, search_text,
-            n_msgs, n_tools, sha, created, cli_privacy, anonymous, n_images) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) returning id""",
+            n_msgs, n_tools, sha, created, cli_privacy, anonymous, n_images, prompts, auto, n_turns, n_tokens)
+            values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) returning id""",
             (u["id"], kind, title, str(d.get("notes") or "")[:4000], outcome, harness, model, key, len(content.encode()),
              search_text.replace("\x00", ""), n_msgs, n_tools, sha, time.time(), cli_privacy,
-             int(d.get("anonymous") is True), n_images)).fetchone()["id"]
+             int(d.get("anonymous") is True), n_images, prompts, int(auto), n_turns, n_tokens)).fetchone()["id"]
+        if auto and not u["auto_from"]:
+            c.execute("update users set auto_from=? where id=?", (time.time(), u["id"]))
         return {"id": iid, "review_url": f"/item/{iid}"}
 
 
@@ -1067,8 +1195,9 @@ def leave_pictures_out(request: Request, iid: int, csrf: str = Form(""), n: str 
         if c.execute("select 1 from items where sha=? and id<>?", (sha, iid)).fetchone():
             raise HTTPException(409, "without that picture, this is the same as a trace that's already here")
         storage.put_text(store, it["blob_key"], new)
-        c.execute("update items set sha=?, bytes=?, n_images=? where id=?",
-                  (sha, len(new.encode()), len(ct.attachments(msgs)), iid))
+        c.execute("update items set sha=?, bytes=?, n_images=?, prompts=?, n_tokens=? where id=?",
+                  (sha, len(new.encode()), len(ct.attachments(msgs)), json.dumps(ct.asked(msgs), ensure_ascii=False),
+                   measure(new, msgs)[1], iid))
     return RedirectResponse(f"/item/{iid}", 303)
 
 
@@ -1132,31 +1261,47 @@ def do_publish(c, u, iid: int, anonymous: bool | None = None) -> bool:
         # Times are kept to the hour, so they can't be matched to the second against
         # when an account's device was last used.
         hour = now - now % 3600
-        c.execute("update items set published=?, created=?, blob_key=?, cli_privacy=null, anonymous=1, user_id=null where id=?",
-                  (hour, hour, key, iid))
+        c.execute("""update items set published=?, created=?, blob_key=?, cli_privacy=null, anonymous=1, user_id=null,
+            prompts=null, auto=0 where id=?""", (hour, hour, key, iid))
+        c.execute("update users set anon_traces=coalesce(anon_traces, 0)+1 where id=?", (u["id"],))
         _hits[f"anon:{u['id']}"] = mine + [now]
     else:
-        c.execute("update items set published=?, blob_key=?, cli_privacy=null, anonymous=0 where id=?", (now, key, iid))
+        c.execute("update items set published=?, blob_key=?, cli_privacy=null, anonymous=0, prompts=null where id=?", (now, key, iid))
     if it["blob_key"] != key:
         store.delete(it["blob_key"])
     _export_due.set()  # into the index in a few minutes
     return anon
 
 
+def do_delete(c, u, iid: int) -> dict:
+    """Delete a draft or a published trace, with its file. Its owner can, and an admin.
+    A trace published anonymously has no owner on it, so only an admin can delete that."""
+    it = c.execute("select * from items where id=?", (iid,)).fetchone()
+    if not it or (it["user_id"] != u["id"] and not u["is_admin"]):
+        raise HTTPException(404, "no trace of yours with that number")
+    c.execute("delete from comments where item_id=?", (iid,))
+    c.execute("delete from flags where item_id=?", (iid,))
+    c.execute("delete from items where id=?", (iid,))
+    store.delete(it["blob_key"])
+    if it["published"] is not None:
+        _export_due.set()  # take it out of the index too
+    return it
+
+
 @app.post("/item/{iid}/delete")
 def delete(request: Request, iid: int, csrf: str = Form("")):
     with db() as c:
         u = require_user(request, c, csrf)
-        it = c.execute("select * from items where id=?", (iid,)).fetchone()
-        if not it or (it["user_id"] != u["id"] and not u["is_admin"]):
-            raise HTTPException(404)
-        c.execute("delete from comments where item_id=?", (iid,))
-        c.execute("delete from flags where item_id=?", (iid,))
-        c.execute("delete from items where id=?", (iid,))
-        store.delete(it["blob_key"])
-        if it["published"] is not None:
-            _export_due.set()  # take it out of the index too
+        do_delete(c, u, iid)
         return RedirectResponse(f"/user/{u['name']}", 303)
+
+
+@app.post("/api/item/{iid}/delete")
+async def api_delete(request: Request, iid: int):
+    """Delete one of your traces from the cli: a draft, or one you published under your account."""
+    with db() as c:
+        it = do_delete(c, require_user(request, c), iid)
+    return {"id": iid, "deleted": True, "was": "draft" if it["published"] is None else "published"}
 
 
 @app.post("/comment/{cid}/delete")

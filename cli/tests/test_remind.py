@@ -599,3 +599,267 @@ def test_a_cache_it_cannot_write_is_not_an_error(home):
         p = subprocess.run([sys.executable, os.path.join(HERE, "commontraces.py"), "remind", "--for", shape],
                            capture_output=True, text=True, env=env, timeout=60, stdin=subprocess.DEVNULL)
         assert (p.returncode, p.stdout, p.stderr) == (0, quiet, "")
+
+
+# --- automatic drafts: `commontraces auto on` --------------------------------------
+
+SPAWNED = []  # the processes a hook would have started
+
+
+@pytest.fixture
+def auto(home, monkeypatch):
+    """Logged in with automatic drafts on. Nothing is really started or sent."""
+    del SPAWNED[:]
+    monkeypatch.setattr(ct, "_spawn", lambda args: SPAWNED.append(args) or True)
+    ct.save_config({"site": "https://ct.example", "token": "ct_test", "auto": {"since": 1, "hooks": []}})
+    return home
+
+
+def test_auto_on_takes_a_login_and_a_yes(home, capsys):
+    (home / ".claude").mkdir()
+    with pytest.raises(SystemExit) as e:
+        ct.main(["auto", "on", "--yes"])
+    assert "Log in first" in str(e.value)
+    ct.save_config({"site": "https://ct.example", "token": "ct_test"})
+    with pytest.raises(SystemExit) as e:   # an agent, or a script: it has to be told the user said yes
+        ct.main(["auto", "on"])
+    assert "Pass --yes" in str(e.value) and "auto" not in ct.load_config()
+    assert "Automatic drafts: off" in cli(capsys, "auto")[1]
+    code, out, _ = cli(capsys, "auto", "on", "--yes")
+    assert code == 0 and "Claude Code: on" in out and "Automatic drafts: on" in out
+    assert "Nothing is published" in out and "deleted after 7 days" in out and "The privacy model isn't installed" in out
+    assert "Claude Code, Codex or Antigravity" in out and "at most five per start" in out and "pauses it" in out
+    assert "Nothing is uploaded until you do that yourself" not in out   # the reminder's own closing words don't apply
+    assert ct.load_config()["auto"]["hooks"] == ["claude-code"]
+    assert cli(capsys, "auto", "status")[1] == "Automatic drafts: on\nYour drafts: https://ct.example/account#drafts\n"
+    cli(capsys, "remind", "off")     # the hook taken out from under it: status says nothing is being uploaded
+    assert "no agent has its hook any more" in cli(capsys, "auto", "status")[1]
+    cli(capsys, "auto", "on", "--yes")
+    assert ct.load_config()["auto"]["hooks"] == ["claude-code"] and "no agent has its hook" not in cli(capsys, "auto", "status")[1]
+    # off takes out the hook it added
+    out = cli(capsys, "auto", "off")[1]
+    assert "Automatic drafts: off" in out and "Claude Code: off" in out and "auto" not in ct.load_config()
+    assert cli(capsys, "remind", "status")[1].splitlines()[0] == "Claude Code: off"
+    # a reminder that was on before stays on afterwards
+    cli(capsys, "remind", "on")
+    cli(capsys, "auto", "on", "-y")
+    assert ct.load_config()["auto"]["hooks"] == []
+    assert "stays on" in cli(capsys, "auto", "off")[1]
+    assert cli(capsys, "remind", "status")[1].splitlines()[0] == "Claude Code: on"
+    assert cli(capsys, "auto", "off")[1] == "Automatic drafts were off already.\n"
+
+
+def test_with_auto_on_the_hook_queues_what_looks_safe_and_asks_nobody(auto, capsys):
+    a, b = session(auto, "one"), session(auto, "two")
+    session(auto, "short", turns=2)
+    session(auto, "at-work", cwd="/home/jane/acme-internal/api")
+    session(auto, "still-going", age=20 * 60)
+    assert cli(capsys, "remind", "--for", "claude-code") == (0, "", "")   # no line asking: the uploader is started
+    assert SPAWNED == [["auto", "run"]] and sorted(state(auto)["auto"]["queue"]) == sorted([a, b])
+    # with it off, the same sessions get the reminder's line, and nothing is started
+    del SPAWNED[:]
+    ct.save_config({"site": "https://ct.example", "token": "ct_test"})
+    (auto / ".cache" / "commontraces" / "remind.json").unlink()
+    assert "2 finished sessions look safe to share" in cli(capsys, "remind")[1] and SPAWNED == []
+    # and turning it on after that line still queues them: being mentioned once isn't a no
+    ct.save_config({"site": "https://ct.example", "token": "ct_test", "auto": {"since": 1, "hooks": []}})
+    doc = state(auto)
+    doc["next"] = 0
+    (auto / ".cache" / "commontraces" / "remind.json").write_text(json.dumps(doc))
+    assert cli(capsys, "remind") == (0, "", "") and sorted(state(auto)["auto"]["queue"]) == sorted([a, b]) and SPAWNED == [["auto", "run"]]
+
+
+def test_the_uploader_takes_a_few_at_a_run_and_says_so_once_a_day(auto, capsys, monkeypatch):
+    paths = [session(auto, f"s{i}", age=(2 + i) * 3600) for i in range(7)]
+    assert line() == "" and len(state(auto)["auto"]["queue"]) == 7
+    done = []
+
+    def one(path):   # the third isn't rated low after a full look, and the rest upload
+        done.append(path)
+        return {"stopped": "the privacy check says medium"} if path == paths[2] else {"uploaded": True, "id": 100 + len(done)}
+    monkeypatch.setattr(ct, "_auto_one", one)
+    os.utime(paths[0], None)   # picked up again a moment ago: it waits, and isn't given up on
+    assert ct.auto_run() == 0 and done == paths[1:5] and paths[0] not in state(auto)["auto"]["tried"]
+    del done[:]
+    os.utime(paths[0], (T0 - 2 * 3600, T0 - 2 * 3600))
+    doc = state(auto)
+    doc["auto"].update(queue=list(paths), tried={}, news=[])
+    (auto / ".cache" / "commontraces" / "remind.json").write_text(json.dumps(doc))
+    assert ct.auto_run() == 0
+    au = state(auto)["auto"]
+    assert done == paths[:5] and len(au["news"]) == 4 and sorted(au["tried"]) == sorted(paths[:5]) and au["queue"] == paths[5:]
+    # the next start says what happened, with where to read them, and starts the uploader for the rest
+    said = line(T0 + 3600)
+    assert said == ("commontraces: 4 finished sessions were cleaned and uploaded as private drafts. Only you can see them "
+                    "until you publish them: https://ct.example/account#drafts (`commontraces auto off` stops this).")
+    assert ct._AUTO_GO and state(auto)["auto"]["queue"] == paths[5:]   # the one that was left isn't queued again
+    ct.auto_run()
+    assert done == paths[:5] + paths[5:] and line(T0 + 2 * 3600) == ""   # two more drafts, but a line showed today
+    assert "2 finished sessions were cleaned" in line(T0 + DAY + 3 * 3600)
+    assert line(T0 + 2 * DAY) == ""   # nothing new, nothing said
+
+
+def test_the_uploader_stops_when_the_site_says_drafts_go_unread(auto, monkeypatch):
+    paths = [session(auto, f"s{i}", age=(2 + i) * 3600) for i in range(3)]
+    line()
+    asked = []
+    why = "20 drafts are waiting for you at https://ct.example/user/jane, so automatic uploads are paused. Publish or delete some and they start again."
+    monkeypatch.setattr(ct, "_auto_one", lambda p: asked.append(p) or {"error": why, "status": 423})
+    ct.auto_run()
+    au = state(auto)["auto"]
+    assert asked == paths[:1] and au["queue"] == paths and au["tried"] == {} and au["paused"] == why   # the first no is enough
+    assert line(T0 + 3600) == "commontraces: " + why and not ct._AUTO_GO    # said once, and nothing is started for a day
+    assert line(T0 + 7200) == "" and not ct._AUTO_GO
+    # a day later it tries again, and when the site takes one the stop is forgotten
+    assert line(T0 + DAY + 7200) == "" and ct._AUTO_GO
+    monkeypatch.setattr(ct, "_auto_one", lambda p: {"uploaded": True, "id": 5})
+    ct.auto_run()
+    assert state(auto)["auto"]["paused"] == "" and len(state(auto)["auto"]["news"]) == 3
+    # the network being down isn't a reason to give a session up
+    extra = session(auto, "later", at=T0 + 3 * DAY)
+    assert line(T0 + 3 * DAY)
+    monkeypatch.setattr(ct, "_auto_one", lambda p: {"error": "couldn't reach the site", "status": 0})
+    ct.auto_run()
+    au = state(auto)["auto"]
+    assert au["queue"] == [extra] and extra not in au["tried"] and au["paused"] == ""
+
+
+def test_only_a_session_rated_low_is_uploaded_unwatched(home, monkeypatch):
+    sent = []
+    monkeypatch.setattr(ct, "upload_draft", lambda *x, **k: sent.append(k) or {"id": 9, "review_url": "u"})
+    fine, work = session(home, "fine"), session(home, "work", cwd="/home/jane/acme-internal/api")
+    res = ct.upload_one("http://127.0.0.1:9", "tok", work, yes=True, interactive=False, out=lambda *x: None, only_low=True, auto=True)
+    assert not res["uploaded"] and "only sessions it rates low are uploaded without you" in res["stopped"] and not sent
+    res = ct.upload_one("http://127.0.0.1:9", "tok", fine, yes=True, interactive=False, out=lambda *x: None, only_low=True, auto=True)
+    assert res["uploaded"] and sent[0]["auto"] is True and sent[0]["privacy"] == "low"
+    assert res["title"].startswith("please fix test number 0")   # nobody was there to name it: its first request does
+
+
+# --- the cli keeps itself current ---------------------------------------------------
+
+@pytest.fixture
+def copy(home, monkeypatch, tmp_path):
+    """A copy of the cli in a folder of its own, standing in for an installed one, and a
+    site that serves a newer version."""
+    import hashlib
+    here = tmp_path / "installed"
+    here.mkdir()
+    mine = here / "commontraces.py"
+    mine.write_text(open(ct.__file__, encoding="utf-8").read())
+    newer = open(ct.__file__, encoding="utf-8").read().replace(f'__version__ = "{ct.__version__}"', '__version__ = "99.0.1"')
+    site = {"version": "99.0.1", "body": newer.encode(), "asked": []}
+    site["sha256"] = hashlib.sha256(site["body"]).hexdigest()
+
+    class Reply:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self): return site["body"]
+    monkeypatch.setattr(ct, "__file__", str(mine))
+    monkeypatch.setattr(ct, "call", lambda s, m, path, *a, **k: site["asked"].append(path) or {"version": site["version"], "sha256": site["sha256"]})
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=0: Reply())
+    monkeypatch.delenv("COMMONTRACES_NO_UPDATE")
+    del SPAWNED[:]
+    monkeypatch.setattr(ct, "_spawn", lambda args: SPAWNED.append(args) or True)
+    return mine, site
+
+
+def test_the_cli_replaces_itself_with_a_newer_one(copy, capsys):
+    mine, site = copy
+    res = ct.update_now("https://ct.example")
+    assert res == {"from": ct.__version__, "to": "99.0.1", "updated": True} and site["asked"] == ["/api/cli"]
+    assert '__version__ = "99.0.1"' in mine.read_text() and os.listdir(mine.parent) == ["commontraces.py"]   # nothing left beside it
+    out = subprocess.run([sys.executable, str(mine), "--version"], capture_output=True, text=True).stdout
+    assert out == "commontraces 99.0.1\n"
+    # the next command says so, once
+    assert ct.update_said() == f"commontraces updated itself from {ct.__version__} to 99.0.1. `commontraces update off` stops that."
+    assert ct.update_said() == ""
+
+
+def test_it_keeps_the_copy_it_has_unless_the_new_one_is_right(copy, monkeypatch):
+    mine, site = copy
+    before = mine.read_text()
+    site["version"] = ct.__version__                      # nothing newer
+    assert ct.update_now("https://ct.example")["updated"] is False and mine.read_text() == before
+    site["version"] = "99.0.1"
+    good = site["body"]
+    site["body"] = good + b"\n# changed on the way\n"     # not the file the site said it serves
+    res = ct.update_now("https://ct.example")
+    assert not res["updated"] and "isn't the file the site said" in res["why"] and mine.read_text() == before
+    site["body"] = b"import nothing_like_this\n"          # it doesn't run here
+    site["sha256"] = __import__("hashlib").sha256(site["body"]).hexdigest()
+    res = ct.update_now("https://ct.example")
+    assert not res["updated"] and "doesn't run under this Python" in res["why"] and mine.read_text() == before
+    assert os.listdir(mine.parent) == ["commontraces.py"]
+    # only from an https site, or this machine
+    assert "isn't an https address" in ct.update_now("http://ct.example")["why"]
+
+
+def test_when_it_does_not_update_itself(copy, monkeypatch, capsys):
+    mine, site = copy
+    assert ct.update_blocked() == ""
+    monkeypatch.setenv("COMMONTRACES_NO_UPDATE", "1")
+    assert "COMMONTRACES_NO_UPDATE" in ct.update_blocked()
+    monkeypatch.delenv("COMMONTRACES_NO_UPDATE")
+    (mine.parent / ".git").mkdir()                        # someone's checkout isn't ours to rewrite
+    assert "git checkout" in ct.update_blocked()
+    (mine.parent / ".git").rmdir()
+    os.chmod(mine, 0o444)
+    os.chmod(mine.parent, 0o555)
+    try:
+        if os.geteuid() != 0:
+            assert "isn't yours to change" in ct.update_blocked()
+    finally:
+        os.chmod(mine.parent, 0o755)
+        os.chmod(mine, 0o644)
+    # `update off` stops the daily check, and nothing is asked of the site; `update` by hand still works
+    assert "no longer updates itself" in cli(capsys, "update", "off")[1] and ct.load_config()["update"] is False
+    ct.update_later()
+    assert SPAWNED == [] and "turned off" in ct.update_blocked()
+    assert "It doesn't update itself: it's turned off" in cli(capsys, "update", "status")[1]
+    code, out, _ = cli(capsys, "update")
+    assert code == 0 and out == f"Updated commontraces from {ct.__version__} to 99.0.1.\n"
+    assert "updates itself again" in cli(capsys, "update", "on")[1] and "update" not in ct.load_config()
+
+
+def test_the_check_runs_once_a_day_in_a_process_of_its_own(copy, capsys, monkeypatch):
+    ct.update_later()
+    ct.update_later()
+    assert SPAWNED == [["update", "--quiet"]]              # once: the time is noted before it's started
+    notes = ct._update_file()
+    doc = json.loads(notes.read_text())
+    doc["checked"] -= 2 * DAY
+    notes.write_text(json.dumps(doc))
+    ct.save_config({"site": "https://ct.example", "token": "ct_test"})
+    monkeypatch.setattr(ct, "remind_setup", lambda *a, **k: 0)
+    assert cli(capsys, "remind", "status")[0] == 0         # any command that finishes starts it when it's due
+    assert SPAWNED == [["update", "--quiet"]] * 2
+    del SPAWNED[:]
+    doc["checked"] -= 2 * DAY
+    notes.write_text(json.dumps(doc))
+    assert cli(capsys, "remind") == (0, "", "") and SPAWNED == [["update", "--quiet"]]   # and so does the hook
+
+
+def test_delete_asks_the_site_and_takes_a_yes(home, capsys, monkeypatch):
+    ct.save_config({"site": "https://ct.example", "token": "ct_test"})
+    asked = []
+
+    def call(site, method, path, body=None, token=None, timeout=60):
+        asked.append((method, path, token))
+        if path.endswith("/13/delete"):
+            raise ct.SiteError(404, "no trace of yours with that number")
+        return {"id": 12, "deleted": True, "was": "published"}
+    monkeypatch.setattr(ct, "call", call)
+    code, out, _ = cli(capsys, "delete", "12", "--json")   # an agent has to be told the user said yes
+    assert code == 1 and "pass --yes" in json.loads(out)["error"] and not asked
+    code, out, _ = cli(capsys, "delete", "https://ct.example/item/12", "--yes")
+    assert code == 0 and out == "Deleted trace 12.\n" and asked == [("POST", "/api/item/12/delete", "ct_test")]
+    code, out, _ = cli(capsys, "delete", "12", "13", "--yes", "--json")
+    assert code == 1 and json.loads(out) == [{"id": 12, "deleted": True, "was": "published"},
+                                            {"id": 13, "deleted": False, "error": "no trace of yours with that number"}]
+    # at the keyboard it asks first, and a draft, which was never public, gets a plainer question
+    asks = []
+    monkeypatch.setattr(ct, "_ask", lambda q, *a: asks.append(q) or "no")
+    monkeypatch.setattr(ct, "call", lambda site, method, path, *a, **k: {"drafts": [{"id": 12}]} if path == "/api/me" else call(site, method, path, *a, **k))
+    del asked[:]
+    assert cli(capsys, "delete", "12") == (1, "Not deleted.\n", "") and asks == ["Delete draft 12? Type yes: "]
+    assert cli(capsys, "delete", "12", "14")[0] == 1 and "Copies people have downloaded stay out there" in asks[-1] and not asked

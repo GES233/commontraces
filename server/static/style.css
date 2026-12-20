@@ -70,3 +70,9 @@ pre.prompt { background: var(--bg); border: 1px solid var(--line); padding: 8px 
 footer p { margin: 4px 0 6px; }
 #held ul { margin: 6px 0; padding-left: 22px; }
 #held code { background: var(--bg); padding: 0 3px; }
+
+/* what the person asked in a session, beside its draft */
+.asked { margin: 4px 0; padding-left: 18px; font-size: 13px; color: var(--fg); }
+.asked li { margin: 2px 0; color: var(--fg); overflow-wrap: anywhere; }
+.asked a { color: var(--fg); text-decoration: none; }
+.asked a:hover { text-decoration: underline; }

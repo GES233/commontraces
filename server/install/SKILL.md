@@ -68,7 +68,7 @@ Only after the user says yes:
 
 Keep the title and notes free of private names. If it stops because the privacy check says high or the folder is excluded, tell the user why. Add `--force` only if they then say to upload it anyway.
 
-It prints the draft's `review_url`. Give that to the user: the draft is private until they publish it, and it's deleted after 24 hours if they don't.
+It prints the draft's `review_url`. Give that to the user: the draft is private until they publish it, and it's deleted after 7 days if they don't.
 
 If the user asks for several sessions ("everything from this week", "all the low ones"), list them with the filters above and do steps 3 to 5 for each one. Don't hand the filters to `upload` to skip reading the files. Tell the user at the end which ones you uploaded, which you skipped, and why.
 
@@ -83,5 +83,13 @@ Publishing makes the trace public and can't be undone. Run `commontraces publish
 ## Reminders
 
 `commontraces remind on` shows the user one line when a session starts in Claude Code, Codex or Antigravity, at most once a day, when finished sessions look safe to share. `commontraces remind off` removes it and `commontraces remind status` says where it's on. Turn it on only if the user asks. If the user mentions that line, list the candidates with `commontraces list --privacy low --since 14d --json` and carry on from step 2.
+
+## Automatic drafts
+
+`commontraces auto on --yes` makes the cli upload finished sessions that the privacy check rates "low" as private drafts in the background, each time Claude Code, Codex or Antigravity starts. It publishes nothing. Turn it on only if the user asks for automatic uploads: a session can then be uploaded before the user has read it. `commontraces auto status` says whether it's on and what's queued, and `commontraces auto off` turns it off. If the user reports a draft they didn't upload, explain how automatic drafts work and show them how to turn it off.
+
+## Deleting
+
+`commontraces delete <id> --yes --json` deletes a draft, or a trace the user published under their account. Run it only when the user asks. It can't delete a trace that was published anonymously, and it can't recall copies people have downloaded.
 
 If the commontraces MCP server is connected, its tools (`list_sessions`, `prepare_session`, `upload_draft`, `publish_draft`, `folders`, `account`, `login`) do the same steps, take the same filters, and the same rules apply.

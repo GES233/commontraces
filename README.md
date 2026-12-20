@@ -13,16 +13,18 @@ commontraces login     # approve a code in any browser
 commontraces           # pick sessions with the keyboard and upload them as private drafts
 ```
 
-The installer uses [uv](https://docs.astral.sh/uv/) if you have it, and plain Python 3.9+ otherwise. With uv you can also run it without installing: `uvx --from https://commontraces.org/dl/commontraces-0.3.0-py3-none-any.whl commontraces`. You can also skip the cli and upload a file in the browser, where the same rules run on your computer before anything is sent.
+The installer uses [uv](https://docs.astral.sh/uv/) if you have it, and plain Python 3.9+ otherwise. With uv you can also run it without installing: `uvx --from https://commontraces.org/dl/commontraces-0.4.0-py3-none-any.whl commontraces`. You can also skip the cli and upload a file in the browser, where the same rules run on your computer before anything is sent.
+
+The cli updates itself, because an old copy has older rules for finding secrets. Once a day it asks the site which version it serves. If there's a newer one, it downloads the file and checks it against the hash from the site. It runs the new file once with the same Python before it replaces the old copy, in the background. A copy in a git checkout, or one you can't write to, doesn't update itself. `commontraces update off` stops it, and `commontraces update` does it when you say.
 
 ## What happens to a session
 
 1. **It's cleaned on your machine.** Rules replace keys, tokens, emails and the like. If you install the privacy model, it runs next, also on your machine, and replaces the names and addresses it's sure of. No session is sent to us or to any other service to be cleaned or checked.
 2. **You review it, or your agent does.** The cli writes the cleaned file, and beside it a short file that says what was replaced and what the model wasn't sure about. Pictures are saved as files to look at too.
-3. **It's uploaded as a private draft.** Only you can see it. Drafts are deleted after 24 hours.
+3. **It's uploaded as a private draft.** Only you can see it. Your drafts page shows the first requests you typed in each session, so you can tell them apart. A draft you don't publish is deleted after 7 days.
 4. **You publish it.** From then on it's public domain, and copies people have downloaded can't be pulled back. It's never shown with your name, and you can publish it with no record that it was yours.
 
-Nothing is ever uploaded or published by itself.
+Nothing is ever published by itself. Nothing is uploaded by itself either, unless you turn on [automatic drafts](#automatic-drafts).
 
 ## Let your agent do it
 
@@ -48,11 +50,14 @@ The agent shows you which sessions it would share and waits. For each one you ap
 | `commontraces upload 3` | clean, check and upload session 3 as a private draft |
 | `commontraces upload --since 7d` | upload several at once, by date, folder, agent or rating |
 | `commontraces publish 12` | make draft 12 public |
+| `commontraces delete 12` | delete a draft, or a trace you published under your account |
 | `commontraces log` | what this machine has uploaded |
 | `commontraces model install` | add the privacy model (see Cleaning) |
 | `commontraces include ~/oss` | only share sessions from these folders |
 | `commontraces exclude ~/work` | never share sessions from these folders |
 | `commontraces remind on` | one line when you start an agent if finished sessions look safe to share |
+| `commontraces auto on` | upload finished sessions rated low as private drafts, without asking each time |
+| `commontraces update off` | stop the cli from updating itself |
 | `commontraces setup` | add the skill and MCP server to Claude Code and Codex |
 | `commontraces mcp` | the MCP server, for any other agent (stdio) |
 
@@ -107,11 +112,28 @@ In the TUI, `f` narrows the list to the folder of the session you're on, and `*`
 
 `commontraces remind on` adds a note to Claude Code, Codex and Antigravity. When you start a session and some finished ones look safe to share, you see one line saying how many. It shows at most once a day, and less often each time you ignore it. It only tells you: nothing is uploaded. It's off until you turn it on, and `commontraces remind off` takes it out again.
 
+## Automatic drafts
+
+Automatic uploads are off by default. `commontraces auto on` turns them on. From then on the cli can upload a private draft without asking you to pick that session. Nothing is published: only you can see a draft, and you publish the ones you choose.
+
+Each time you start Claude Code, Codex or Antigravity, finished sessions from the last two weeks that the privacy check rates "low", its safest rating, are queued. The cli cleans them on your machine in the background, with the rules and with the privacy model if you've installed it, and uploads at most five per start. What it takes and what it leaves:
+
+- sessions rated "low", finished for at least an hour, with at least three requests in them
+- no session with pictures, since nothing reads a picture for you
+- nothing from a folder you've excluded, and nothing that still matches a secret rule after cleaning
+- nothing that takes more than ten minutes to clean, which is left for you to upload by hand
+
+A session you pick up again after it was uploaded isn't uploaded a second time.
+
+The site pauses automatic uploads when 20 drafts are waiting, or when you haven't opened your drafts in two weeks. Publish or delete some, or open your drafts, and they start again. At most once a day, one line tells you that drafts were uploaded. `commontraces auto status` says what's queued, and `commontraces auto off` turns it off.
+
 ## Anonymous traces
 
-A trace is never shown with your name. Your account still records which traces are yours, so that you can find them and delete them.
+A trace is never shown with your username. Your account still records which traces are yours, so that you can find them and delete them.
 
-To leave no record, publish anonymously: tick the box on the draft's page, or use `commontraces upload 3 --anonymous` or `commontraces publish 12 --anonymous`. The draft still belongs to your account, because only you may read it. When it goes public, the site removes your account from it. After that it isn't in your list or your counts, and you can't delete it. Only an admin can.
+To leave no link to your account, publish anonymously: tick the box on the draft's page, or pass `--anonymous` to `commontraces upload` or `commontraces publish`. An upload is still a private draft, and the draft still belongs to your account, because only you may read it. When it goes public, the site removes your account from it. After that it isn't in your list, and you can't delete it. Only an admin can.
+
+Your page counts what you've shared, for you alone: the number of traces, and the turns and tokens in the ones under your account. An anonymous trace adds one to the number of traces and nothing else. If its turns and tokens were added too, the totals could be matched against the public traces to work out which one was yours.
 
 ## The privacy check
 

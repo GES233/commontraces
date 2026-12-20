@@ -9,7 +9,9 @@
 <table class="kv">
 <tr><td>user</td><td>{{ u.name }}</td></tr>
 <tr><td>joined</td><td>{{ ago(u.created) }}</td></tr>
-{% if stats %}<tr><td>shared</td><td>{{ stats.traces }} trace{{ '' if stats.traces == 1 else 's' }}, {{ '{:,}'.format(stats.steps) }} steps</td></tr>
+{% if stats %}<tr><td>shared</td><td>{{ stats.traces }} trace{{ '' if stats.traces == 1 else 's' }}{% if stats.anonymous %}, {{ stats.anonymous }} of them anonymously{% endif %}</td></tr>
+<tr><td>under your account</td><td>{{ '{:,}'.format(stats.turns) }} turn{{ '' if stats.turns == 1 else 's' }} and about {{ stats.tokens_about }} tokens{% if stats.anonymous %}
+  <div class="dim">The count of traces includes the ones you published anonymously. Their turns and tokens are left out here, so these totals can't give away which traces were yours.</div>{% endif %}</td></tr>
 <tr><td>feedback</td><td>{{ stats.feedback }} note{{ '' if stats.feedback == 1 else 's' }} on other people's traces</td></tr>{% endif %}
 <tr><td>about</td><td>{% if own %}<form method="post" action="/user/about"><input type="hidden" name="csrf" value="{{ csrf }}"><textarea name="about" rows="2" cols="50">{{ u.about }}</textarea> <button>save</button></form>{% else %}{{ u.about }}{% endif %}</td></tr>
 {% if own %}<tr><td>devices</td><td>{% for t in tokens %}<div>{{ t.label }} <span class="dim">added {{ ago(t.created) }}{% if t.last_used %}, last used {{ ago(t.last_used) }}{% endif %} |</span>
@@ -33,13 +35,29 @@
 </ol>
 {% endif %}
 {% if own %}
+{% if drafts %}
+<h2 id="drafts">Drafts</h2>
+<p class="dim">Only you can see these. Read each draft before you publish it. A draft is deleted {{ draft_ttl // 86400 }} days after it was uploaded.</p>
+<ol class="items">
+{% for it in drafts %}
+<li><a href="/item/{{ it.id }}">{{ it.title }}</a>
+  <div class="meta">uploaded {{ ago(it.created) }}{{ ' by itself' if it.auto else '' }} | deleted in {{ until(it.created + draft_ttl) }}</div>
+  {% if it.asked %}<ul class="asked">
+    {% for step, words in it.asked[:3] %}<li>{{ words }}</li>{% endfor %}
+    {% if it.asked | length > 3 %}<li class="dim">and {{ it.asked | length - 3 }} more</li>{% endif %}
+  </ul>{% endif %}
+  <form class="inline" method="post" action="/item/{{ it.id }}/delete"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">delete</button></form></li>
+{% endfor %}
+</ol>
+{% endif %}
 <h2>Your traces</h2>
-<p class="dim">Only you see this list and the counts above.</p>
+<p class="dim">Only you see this list and the counts above. Deleting a trace takes it off the site and out of the index, but not out of copies people have downloaded.</p>
 <ol class="items">
 {% for it in items %}
-<li><a href="/item/{{ it.id }}">{{ it.title }}</a>{% if not it.published %} <b>draft</b>{% endif %}
-  <div class="meta">{{ ago(it.published or it.created) }} | {{ it.n_comments }} feedback</div></li>
-{% else %}<p class="dim">Nothing yet. <a href="/submit">Share one</a>.</p>
+<li><a href="/item/{{ it.id }}">{{ it.title }}</a>
+  <div class="meta">{{ ago(it.published) }} | {{ it.n_comments }} feedback |
+    <form class="inline" method="post" action="/item/{{ it.id }}/delete" onsubmit="return confirm('Delete this trace from the site? Copies others downloaded stay out there.')"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">delete</button></form></div></li>
+{% else %}<p class="dim">{% if drafts %}Nothing published yet.{% else %}Nothing yet. <a href="/submit">Share one</a>.{% endif %}</p>
 {% endfor %}
 </ol>
 {% endif %}

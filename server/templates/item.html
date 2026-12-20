@@ -5,7 +5,9 @@
 {% block main %}
 {% if draft %}
 <div class="draft">
-  <p><b>This is a draft, and only you can see it.</b> Read it as if you were a stranger. Once it's published, anyone can read and download it, and you can't pull back copies people already have. Drafts disappear after 24 hours.</p>
+  <p><b>This is a draft, and only you can see it.</b> Read it as if you were a stranger. Once it's published, anyone can read and download it, and you can't pull back copies people already have. {% if it.auto %}The cli uploaded this one by itself, because automatic drafts are on (<code>commontraces auto off</code> turns them off). {% endif %}It's deleted in {{ until(it.created + draft_ttl) }} if you don't publish it.</p>
+  {% if asked %}<details{{ ' open' if asked | length <= 5 else '' }}><summary>What you asked in this session ({{ asked | length }})</summary>
+  <ol class="asked">{% for step, words in asked %}<li><a href="#s{{ step }}">{{ words }}</a></li>{% endfor %}</ol></details>{% endif %}
   {% if privacy %}<p>Privacy check: <b class="{{ 'err' if privacy.level == 'high' else '' }}">{{ privacy.level }}</b>{% if from_cli %}. The cli gave it this rating on your machine, where it can see the folder and repo the session ran in. Run <code>commontraces check</code> there for the reasons.{% if privacy.reasons %} Here, look for:{% endif %}{% elif privacy.reasons %}. Look for:{% else %}. Nothing stood out, but read it anyway.{% endif %}</p>
   {% if privacy.reasons %}<ul>{% for r in privacy.reasons %}<li>{{ r.why }}</li>{% endfor %}</ul>{% endif %}{% endif %}
   {% if it.n_images %}<form method="post" action="/item/{{ it.id }}/pictures"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="n" value="all">

@@ -13,6 +13,7 @@ def _a_machine_of_its_own(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(home / "cache"))
     for name in ("COMMONTRACES_PII_MODEL", "COMMONTRACES_PII_CUTOFF"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("COMMONTRACES_NO_UPDATE", "1")  # no test starts the daily check for a newer cli
 
     def nowhere(name):
         raise RuntimeError(f"couldn't look up {name} on Hugging Face (tests don't use the network)")

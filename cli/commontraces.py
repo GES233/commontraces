@@ -11,9 +11,13 @@
   commontraces exclude ~/work never show or share sessions from a folder
   commontraces setup          let Claude Code or Codex do all of this for you
   commontraces remind on      one line when you start an agent, if finished sessions look safe to share
+  commontraces auto on        upload finished sessions that rate low as private drafts, by itself
+  commontraces delete 12      delete one of your traces from the site
+  commontraces update off     stop the cli from updating itself once a day
 
-Nothing leaves your machine until `upload`, and that only saves a private
-draft you review on the site. Stdlib only. A privacy model also reads each
+Nothing leaves your machine until `upload`, or by itself once you've turned
+`auto` on. Either way it's only a private draft, which you read on the site
+before you publish it. Stdlib only. A privacy model also reads each
 session, on this machine, once `commontraces model install` has added it.
 """
 from __future__ import annotations
@@ -35,7 +39,7 @@ import urllib.error
 import urllib.request
 import zlib
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 # ---------------------------------------------------------------------------
 # Redaction rules. The server serves these as /rules.json and the browser
@@ -1032,6 +1036,7 @@ MAX_IMAGES = 20  # pictures in one trace: what a person can look through, and wh
 MAX_IMAGE = 5 * 2 ** 20  # one picture, in bytes
 MAX_TEXT = 10 * 2 ** 20  # everything in a trace that isn't a picture
 MAX_UPLOAD = 25 * 2 ** 20  # a whole trace, pictures included. The site checks the same numbers.
+DRAFT_DAYS = 7  # how long the site keeps a draft that nobody publishes
 MARKER = re.compile(r"\[image (\d+)\]")
 LEFT_OUT = re.compile(r"\[(?:image|file) left out: [^\]\n]*\]")
 
@@ -1770,6 +1775,24 @@ def to_sts(harness: str, model: str | None, msgs: list[dict], name: str = "") ->
     lines = [json.dumps(head, ensure_ascii=False)]
     lines += [json.dumps({"type": "message", "message": m}, ensure_ascii=False) for m in msgs]
     return "\n".join(lines) + "\n"
+
+
+def asked(msgs: list, limit: int = 40, width: int = 300) -> list:
+    """What the person asked for in a session, in order, as [step, words]: each of their
+    messages on one line and cut to width. A draft's owner sees these beside it, to
+    remember what the session was. step counts messages from 1, as the trace's page does."""
+    out = []
+    for n, m in enumerate(msgs, 1):
+        said = m.get("content") if isinstance(m, dict) and m.get("role") == "user" else None
+        said = re.sub(r"\s+", " ", said).strip() if isinstance(said, str) else ""
+        if not said:
+            continue
+        if len(said) > width:  # cut at a word, not through one
+            said = said[:width].rsplit(" ", 1)[0].rstrip(" ,;:.-") + " …"
+        out.append([n, said])
+        if len(out) == limit:
+            break
+    return out
 
 
 def msgs_sha(msgs: list[dict]) -> str:
@@ -3304,18 +3327,22 @@ def need_token(site: str, arg: str | None) -> str:
 
 
 def upload_draft(site: str, token: str, content: str, title: str, notes: str = "", outcome: str = "unsure",
-                 privacy: str | None = None, anonymous: bool = False) -> dict:
+                 privacy: str | None = None, anonymous: bool = False, auto: bool = False) -> dict:
     """Save a private draft. With a bucket, the file goes straight to it and only the
     metadata goes to the site. privacy is the check's rating, one word, so the draft's
     page shows the same one; the reasons name folders and repos and aren't sent.
-    anonymous marks the draft to be published without your account on it."""
+    anonymous marks the draft to be published without your account on it. auto says
+    nobody chose this session (`commontraces auto on`): the draft's page says so, and
+    the site refuses it when earlier ones are going unread."""
     meta = {"title": title, "notes": notes, "outcome": outcome, "kind": "trace"}
+    if auto:
+        meta["auto"] = True
     if privacy:
         meta["privacy"] = privacy
     if anonymous:
         meta["anonymous"] = True
     data = content.encode("utf-8")
-    ask = {"bytes": len(data)}
+    ask = {"bytes": len(data), **({"auto": True} if auto else {})}
     try:  # so the site can say "already here" before the file is sent
         ask["sha"] = msgs_sha(detect_and_convert(content)[2])
     except (ValueError, KeyError, TypeError):
@@ -3756,7 +3783,7 @@ def mcp_call(name: str, args: dict) -> str:
         if not res["uploaded"]:
             return "Not uploaded: " + res["stopped"].replace("run again with --force", "call again with force")
         return (f"Saved as private draft {res['id']}. The user can read it and publish it at {res['review_url']}, "
-                f"or tell you to publish it. A draft that isn't published is deleted after 24 hours."
+                f"or tell you to publish it. A draft that isn't published is deleted after {DRAFT_DAYS} days."
                 + (" It's set to be published anonymously." if res.get("anonymous") else ""))
     if name == "publish_draft":
         res = publish_draft(site, tok, int(args["id"]), bool(args.get("anonymous")))
@@ -3822,8 +3849,12 @@ def print_sessions(rows: list[dict]) -> None:
 
 def upload_one(site: str, tok: str, target: str, *, title: str | None = None, notes: str = "", outcome: str = "unsure",
                yes: bool = False, force: bool = False, model: bool | None = None, include_sub: bool = False,
-               interactive: bool = True, out=print, anonymous: bool = False) -> dict:
+               interactive: bool = True, out=print, anonymous: bool = False, only_low: bool = False,
+               auto: bool = False) -> dict:
     """Clean, check and upload one session as a private draft. Returns a result dict.
+
+    only_low is for uploads nobody is watching (`commontraces auto on`): anything the
+    privacy check doesn't rate low is left for the person, and so is a session with pictures.
 
     At the keyboard it asks more the riskier the session looks: nothing for low,
     Y/n for medium, a typed yes for high. Scripts and agents must pass yes, and
@@ -3868,6 +3899,10 @@ def upload_one(site: str, tok: str, target: str, *, title: str | None = None, no
         excluded = any(folder_matches(folder, x) for x in load_config().get("exclude") or [])
         return stop(f"{short_dir(folder)} " + ("is excluded by" if excluded else "isn't one of the folders you included in")
                     + " your folder settings (use --force to upload anyway)")
+    if only_low and pv["level"] != "low":
+        return stop(f"the privacy check says {pv['level']}, and only sessions it rates low are uploaded without you")
+    if only_low and r["images"]:
+        return stop("it has pictures, and nothing reads a picture for you")
     if not interactive:
         if pv["level"] == "high" and not force:
             return stop("the privacy check says high. Read the file and take out what's private; "
@@ -3884,7 +3919,8 @@ def upload_one(site: str, tok: str, target: str, *, title: str | None = None, no
     title = title or (_ask(f"Title [{r['suggested_title']}]: ", r["suggested_title"]) if interactive else r["suggested_title"])
     if len((title or "").strip()) < 4:
         return stop("give it a title of a few words with --title")
-    d = upload_draft(site, tok, r["text"], title.strip()[:120], notes, outcome, privacy=pv["level"], anonymous=anonymous)
+    d = upload_draft(site, tok, r["text"], title.strip()[:120], notes, outcome, privacy=pv["level"], anonymous=anonymous,
+                     **({"auto": True} if auto else {}))
     remind_uploaded(r["source"])
     res.update(uploaded=True, id=d["id"], review_url=d["review_url"], title=title.strip()[:120], anonymous=anonymous,
                turns=r["turns"], tokens=r["tokens"])
@@ -4001,8 +4037,10 @@ def upload_batch(site: str, tok: str, rows: list[dict], *, interactive: bool, ye
         except SiteError:
             cap = None
         if cap and len(todo) > cap:
-            print(f"Your account can publish {cap} traces a day for now, and a draft lasts 24 hours, "
-                  f"so only {cap} of these can go public before the rest expire.")
+            room = cap * DRAFT_DAYS
+            print(f"Your account can publish {cap} traces a day for now, and a draft lasts {DRAFT_DAYS} days, so "
+                  + (f"only {room} of these can go public before the rest expire." if len(todo) > room
+                     else f"these will take {-(-len(todo) // cap)} days to publish."))
         if not yes:
             what = "this one as a private draft" if len(todo) == 1 else f"these {len(todo)} as private drafts"
             if anonymous:
@@ -4039,7 +4077,7 @@ def upload_batch(site: str, tok: str, rows: list[dict], *, interactive: bool, ye
         one = len(done) == 1
         say(f"\n{thanks(results)}\n{'It is a private draft' if one else 'They are private drafts'} for now. Publish "
             f"{'it from its link' if one else 'them from their links'}, or with `commontraces publish "
-            f"{' '.join(done[:3])}{' ...' if len(done) > 3 else ''}`. A draft that isn't published is deleted after 24 hours.")
+            f"{' '.join(done[:3])}{' ...' if len(done) > 3 else ''}`. A draft that isn't published is deleted after {DRAFT_DAYS} days.")
     return results
 
 
@@ -4435,15 +4473,17 @@ def _remind_line(now: float) -> tuple[str, list]:
     cfg, cache = cfg if isinstance(cfg, dict) else {}, cache if isinstance(cache, dict) else {}
     told, uploaded, seen = st["told"], st["uploaded"], st["seen"]
     memo = {"repos": dict(cache["repos"]) if isinstance(cache.get("repos"), dict) else {}}
-    worth, cold, live = [], [], set()
+    auto = bool(cfg.get("auto"))
+    worth, cold, live, maybe = [], [], set(), []
     for _h, p, size, mtime in discover(with_time=True):
         if mtime < now - REMIND_WINDOW:
             break  # newest first
         live.add(p)
-        if mtime > now - REMIND_QUIET or p in told or p in uploaded:
+        if mtime > now - REMIND_QUIET or p in uploaded or (p in told and not auto):
             continue
         stamp = _remind_stamp(p, size, mtime)
         full = cache.get(p) if isinstance(cache.get(p), dict) else {}
+        need = None
         if stamp and full.get("stamp") == stamp and isinstance(full.get("privacy"), dict) and "turns" in full:
             # A normal run rated it, and that run could ask about its repo.
             folder = full.get("folder")
@@ -4464,16 +4504,32 @@ def _remind_line(now: float) -> tuple[str, list]:
                 seen[p] = _remind_rate(p, memo, cfg, read=False)
                 _put_json(str(_remind_file()), st)
                 mine = seen[p] = _remind_rate(p, memo, cfg)
-            folder, ok = mine.get("folder"), mine.get("ok")
+            folder, ok, need = mine.get("folder"), mine.get("ok"), mine.get("need")
         if ok and folder_allowed(folder, cfg):
             worth.append(p)
+        elif auto and ok is None and need and need != ["?"] and folder_allowed(folder, cfg):
+            maybe.append(p)  # it hangs on whether a repo is public. The uploader may ask the network that; this hook may not
     for p in [p for p in seen if p not in live]:
         del seen[p]
     for d in (told, uploaded):  # long enough that a session isn't brought up twice, and the file stays small
         for p in [p for p, t in d.items() if not isinstance(t, (int, float)) or now - t > 90 * 86400]:
             del d[p]
     line = ""
-    if worth and cold and hasattr(os, "fork"):
+    if auto:
+        # Nobody is asked: what looks safe is queued for the uploader, and the line says what it did.
+        global _AUTO_GO
+        au = _auto_state(st)
+        for p in [p for p, t in au["tried"].items() if not isinstance(t, (int, float)) or now - t > 90 * 86400]:
+            del au["tried"][p]
+        au["queue"] = [p for p in worth + maybe if p not in au["tried"]][:50]
+        _AUTO_GO = bool(au["queue"]) and now >= au["retry"]
+        if au["news"] and now - au["said"] >= AUTO_SAY:
+            line, au["news"], au["said"] = auto_words(len(au["news"]), site_of() + "/account#drafts"), [], now
+        elif au["paused"] and not au["told_paused"]:
+            line, au["told_paused"] = f"commontraces: {au['paused']}", now
+        if not cold:
+            st["next"] = now + 15 * 60
+    elif worth and cold and hasattr(os, "fork"):
         pass  # more are about to be rated: wait for them, and say it all in one line
     elif worth:
         for p in worth:
@@ -4555,6 +4611,8 @@ def remind_shape(line: str, shape: str | None) -> str:
 
 
 def remind_hook(shape: str | None = None) -> int:
+    global _AUTO_GO
+    _AUTO_GO = False
     line, cold = "", []
     try:
         line, cold = remind_line()
@@ -4564,6 +4622,9 @@ def remind_hook(shape: str | None = None) -> int:
         out = remind_shape(line, shape)
         if out:
             print(out, flush=True)
+        if _AUTO_GO:
+            _spawn(["auto", "run"])
+        update_later()
         if cold:
             _later(lambda: remind_catch_up(cold))
     except BaseException:
@@ -4684,8 +4745,9 @@ def _codex_toml_hooks(hooks_json: str) -> tuple[bool, bool]:
     return bool(re.search(r"^[ \t]*\[\[?[ \t]*hooks[ \t]*[.\]]", text, re.M)), " remind --for codex" in text
 
 
-def remind_setup(action: str, names: list[str]) -> int:
-    """`remind on`, `remind off` and `remind status`."""
+def remind_setup(action: str, names: list[str], tail: bool = True) -> int:
+    """`remind on`, `remind off` and `remind status`. tail is the closing paragraph about
+    what the reminder does, which `auto on` replaces with its own."""
     import time
     want = []
     for n in names:
@@ -4758,7 +4820,7 @@ def remind_setup(action: str, names: list[str]) -> int:
     if not did:
         print("Nothing was changed.")
         return 1
-    if action == "on":
+    if action == "on" and tail:
         print("\nFrom now on, when you start a session you may see one line saying that finished sessions look safe "
               "to share. It shows at most once a day, and less often when you don't act on it. Nothing is uploaded "
               "until you do that yourself. `commontraces remind off` takes it out again.")
@@ -4790,6 +4852,401 @@ def remind_offer(yes: bool) -> None:
     elif _ask("\nWhen you start a session, show one line, at most once a day, when finished sessions look safe to "
               "share? Nothing is uploaded. [y/N] ", "n").lower() in ("y", "yes"):
         remind_setup("on", off)
+
+
+def remind_agents_on() -> list[str]:
+    """The agents on this machine whose session-start hook is ours."""
+    on = []
+    for agent in REMIND_AGENTS:
+        path, here = _remind_where(agent)
+        if not here:
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                doc = json.load(f)
+        except (OSError, ValueError):
+            doc = {}
+        if (isinstance(doc, dict) and _remind_on(agent, doc)) or (agent == "codex" and _codex_toml_hooks(path)[1]):
+            on.append(agent)
+    return on
+
+
+def _spawn(args: list[str]) -> bool:
+    """Start `commontraces <args>` as a process of its own: it outlives this one and holds
+    none of its output, so an agent's hook or your shell isn't kept waiting for it."""
+    import subprocess
+    try:
+        kw = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "close_fds": True}
+        if os.name == "nt":
+            kw["creationflags"] = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        else:
+            kw["start_new_session"] = True
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), *args], **kw)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Automatic drafts: `commontraces auto on`. The session-start hook that shows the
+# reminder already knows which finished sessions look safe to share. With this
+# on it doesn't ask: a process of its own cleans those and uploads them as
+# private drafts. Nothing is ever published this way.
+#
+# It is as careful as an upload can be with nobody watching. Only sessions the
+# privacy check rates low after a full look, which may ask whether a repo is
+# public (the hook's own look may not). Never one with a picture, one from a
+# folder you don't share from, or one that still matches a secret rule. The
+# site stops it when 20 drafts are waiting or two weeks of them went unopened,
+# and then one line says so.
+# ---------------------------------------------------------------------------
+AUTO_BATCH = 5    # sessions one run uploads. The next time an agent starts, the next ones go
+AUTO_TIME = 600   # seconds one session may take to clean and upload before it's left for you
+AUTO_SAY = 86400  # at most one line a day about what was uploaded
+_AUTO_GO = False  # set by the hook's look: there are sessions queued, and the uploader may start
+
+
+def _auto_state(st: dict) -> dict:
+    """What automatic drafts remember, kept with the reminder's notes: the sessions queued
+    for the uploader (queue), the ones it is done with, uploaded or not (tried), the drafts
+    it made that no line has mentioned yet (news), when the last such line showed (said),
+    why the site stopped it (paused, and told_paused once a line has said so), and when it
+    may try again (retry)."""
+    au = st.get("auto") if isinstance(st.get("auto"), dict) else {}
+    st["auto"] = au
+    for k, kind in (("queue", list), ("news", list), ("tried", dict), ("paused", str)):
+        if not isinstance(au.get(k), kind):
+            au[k] = kind()
+    for k in ("said", "retry", "told_paused"):
+        if not isinstance(au.get(k), (int, float)):
+            au[k] = 0
+    return au
+
+
+def auto_words(n: int, where: str) -> str:
+    if n == 1:
+        return ("commontraces: 1 finished session was cleaned and uploaded as a private draft. Only you can see it until "
+                f"you publish it: {where} (`commontraces auto off` stops this).")
+    return (f"commontraces: {n} finished sessions were cleaned and uploaded as private drafts. Only you can see them until "
+            f"you publish them: {where} (`commontraces auto off` stops this).")
+
+
+def _auto_one(path: str) -> dict:
+    """Upload one session in a process of its own, so a slow privacy model can be stopped.
+    Returns what `auto one` printed: {"uploaded": True, "id"}, {"stopped": why}, or
+    {"error", "status"} when the site said no."""
+    import subprocess
+    kw = {"start_new_session": True} if os.name != "nt" else {}
+    try:
+        child = subprocess.Popen([sys.executable, os.path.abspath(__file__), "auto", "one", path], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, **kw)
+    except OSError as e:
+        return {"error": str(e), "status": 0}
+    try:
+        out, _ = child.communicate(timeout=AUTO_TIME)
+    except subprocess.TimeoutExpired:
+        try:  # the model runs in a process under it, so the whole group goes
+            os.killpg(child.pid, 9) if os.name != "nt" else child.kill()
+        except OSError:
+            pass
+        child.communicate()
+        return {"stopped": "it took too long to clean"}
+    try:
+        res = json.loads(out.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return {"stopped": "the upload didn't say what happened"}
+    return res if isinstance(res, dict) else {"stopped": "the upload didn't say what happened"}
+
+
+def auto_run() -> int:
+    """What the hook starts: clean and upload the queued sessions, a few at a run."""
+    import time
+    busy = _remind_lock(False, "auto.busy")
+    if busy is None:
+        return 0  # an earlier run is still at it
+    try:
+        if not load_config().get("auto"):
+            return 0
+        try:
+            os.nice(10)  # the privacy model is heavy, and this is nobody's foreground work
+        except (OSError, AttributeError):
+            pass
+
+        def state(change):
+            lock = _remind_lock(True)
+            try:
+                st = _remind_load()  # as it is now: a hook may have run in the meantime
+                out = change(_auto_state(st))
+                _put_json(str(_remind_file()), st)
+                return out
+            finally:
+                lock.close()
+
+        def wait(stop) -> bool:  # the site or the network said "not now": the session is tried again later
+            return stop in (0, 401, 423, 429) or (isinstance(stop, int) and stop >= 500)
+        for p in state(lambda au: list(au["queue"]))[:AUTO_BATCH]:
+            try:  # picked up again since the hook queued it: it's still going, and the hook will queue it when it's done
+                if os.path.getmtime(p) > time.time() - REMIND_QUIET:
+                    continue
+            except OSError:
+                pass
+            res, now = _auto_one(p), time.time()
+            stop = None if res.get("uploaded") else res.get("status") if "error" in res else "left"
+
+            def note(au, p=p, res=res, now=now, stop=stop):
+                if stop is None:
+                    au["news"].append(res.get("id"))
+                    au["paused"], au["told_paused"] = "", 0
+                elif stop == 423:  # drafts are going unread, in the site's words
+                    if au["paused"] != res["error"]:
+                        au["paused"], au["told_paused"] = str(res["error"]), 0
+                    au["retry"] = now + 86400
+                elif stop == 401:
+                    why = "this machine isn't logged in any more, so automatic uploads are paused. Run `commontraces login`."
+                    if au["paused"] != why:
+                        au["paused"], au["told_paused"] = why, 0
+                    au["retry"] = now + 86400
+                elif wait(stop):
+                    au["retry"] = now + 3600
+                if not wait(stop):  # uploaded, or left for you: not rated low after all, a secret left, too slow
+                    au["tried"][p] = now
+                    if p in au["queue"]:
+                        au["queue"].remove(p)
+            state(note)
+            if wait(stop):
+                break
+    finally:
+        busy.close()
+    return 0
+
+
+def auto_about(site: str) -> str:
+    text = ("With this on, each time you start Claude Code, Codex or Antigravity, finished sessions from the last two weeks "
+            'that the privacy check rates "low", its safest rating, are cleaned on this machine and uploaded as private '
+            "drafts in the background, at most five per start.\n"
+            f"Nothing is published. Only you can see a draft: you read it at {site}/account#drafts and publish it if you "
+            f"choose, and a draft you leave is deleted after {DRAFT_DAYS} days.\n"
+            "Sessions with pictures and sessions from folders you've excluded are never sent this way, and neither is one "
+            "that still matches a secret rule. The site pauses it when 20 drafts are waiting, or when you haven't opened "
+            "your drafts in two weeks. It starts again when you publish or delete some, or open them.")
+    if not model_ready():
+        text += ("\nThe privacy model isn't installed, so the rules alone will clean them, and names and addresses stay "
+                 "in. `commontraces model install` adds it.")
+    return text
+
+
+def auto_setup(action: str, site: str, yes: bool = False) -> int:
+    """`auto on`, `auto off` and `auto status`."""
+    import time
+    cfg = load_config()
+    on = bool(cfg.get("auto"))
+    if action == "status":
+        au = _auto_state(_remind_load())
+        print("Automatic drafts: " + ("on" if on else "off. `commontraces auto on` turns them on."))
+        if on and au["paused"]:
+            print("Paused: " + au["paused"])
+        if on and not remind_agents_on():
+            print("But no agent has its hook any more, so nothing is being uploaded. `commontraces auto on` puts it back.")
+        if on and au["queue"]:
+            n = len(au["queue"])
+            print(f"{n} finished session{' is' if n == 1 else 's are'} queued for the next time an agent starts.")
+        if on:
+            print(f"Your drafts: {site}/account#drafts")
+        return 0
+    if action == "off":
+        added = cfg["auto"].get("hooks") if isinstance(cfg.get("auto"), dict) else None
+        cfg.pop("auto", None)
+        save_config(cfg)
+        print("Automatic drafts: off. Nothing more is uploaded by itself." if on else "Automatic drafts were off already.")
+        if on and added:  # the hooks this added go with it
+            remind_setup("off", [a for a in added if a in REMIND_AGENTS])
+        elif on:
+            print("The one-line reminder was on before, and stays on. `commontraces remind off` takes it out.")
+        return 0
+    if not token_of(site):
+        sys.exit("Log in first with `commontraces login`: the drafts go to your account.")
+    print(auto_about(site))
+    if not yes:
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            sys.exit("This uploads sessions without asking each time. Pass --yes once the user has said to turn it on.")
+        if _ask("\nTurn it on? [y/N] ", "n").lower() not in ("y", "yes"):
+            print("Left off.")
+            return 1
+    before = set(remind_agents_on())
+    print()
+    remind_setup("on", [], tail=False)
+    hooks = remind_agents_on()
+    if not hooks:
+        print("It works through Claude Code, Codex or Antigravity, and none of them could be set up here, so it's left off.")
+        return 1
+    cfg = load_config()
+    kept = cfg["auto"].get("hooks") if isinstance(cfg.get("auto"), dict) else []
+    cfg["auto"] = {"since": int(time.time()), "hooks": sorted(set(hooks) - before | set(kept or []))}
+    save_config(cfg)
+    lock = _remind_lock(True)
+    try:
+        st = _remind_load()
+        au = _auto_state(st)
+        st["next"], au["retry"], au["paused"], au["told_paused"] = 0, 0, "", 0  # look at the next start, whatever came before
+        _put_json(str(_remind_file()), st)
+    finally:
+        lock.close()
+    print("\nAutomatic drafts: on. `commontraces auto off` turns them off, and `commontraces auto status` says what's queued.")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Keeping itself current. Once a day, after a command or in the hook, a process
+# of its own asks the site which version it serves. When that's newer it
+# fetches the one file, checks it against the hash the site gave, runs it once
+# under this Python, and swaps it in for this copy. The rules that find secrets
+# and the readers for each agent change often, and an old copy cleans worse.
+# `commontraces update off` stops it, and so does COMMONTRACES_NO_UPDATE=1.
+# ---------------------------------------------------------------------------
+UPDATE_EVERY = 86400
+
+
+def _update_file() -> pathlib.Path:
+    return cache_dir() / "update.json"
+
+
+def _update_notes() -> dict:
+    try:
+        st = json.loads(_update_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        st = {}
+    return st if isinstance(st, dict) else {}
+
+
+def _version_key(v: str) -> tuple:
+    return tuple(int(x) for x in re.findall(r"\d+", str(v))[:4])
+
+
+def update_blocked(by_hand: bool = False) -> str:
+    """Why this copy won't replace itself, or "" when it may. Nothing here asks the network.
+    by_hand is `commontraces update`: turning the daily check off doesn't stop that."""
+    if not by_hand and os.environ.get("COMMONTRACES_NO_UPDATE"):
+        return "COMMONTRACES_NO_UPDATE is set"
+    if not by_hand and load_config().get("update") is False:
+        return "it's turned off (`commontraces update on` turns it back on)"
+    me = os.path.realpath(__file__)
+    d = os.path.dirname(me)
+    for _ in range(3):
+        if os.path.exists(os.path.join(d, ".git")):
+            return "this copy is in a git checkout"
+        d = os.path.dirname(d)
+    if not os.access(me, os.W_OK) or not os.access(os.path.dirname(me), os.W_OK):
+        return f"{short_dir(me)} isn't yours to change. Update it the way you installed it"
+    return ""
+
+
+def update_now(site: str, by_hand: bool = False) -> dict:
+    """Replace this file with the site's copy of the cli when that one is newer.
+    Returns {"from", "to", "updated"}, with "why" when it could have and didn't."""
+    import hashlib, subprocess, time
+    out = {"from": __version__, "to": __version__, "updated": False}
+    why = update_blocked(by_hand)
+    host = urllib.parse.urlparse(site).hostname or ""
+    if not why and not site.startswith("https://") and host not in ("127.0.0.1", "localhost", "::1"):
+        why = f"{site} isn't an https address"
+    if why:
+        return dict(out, why=why)
+    info = call(site, "GET", "/api/cli", timeout=20)
+    new = out["to"] = str(info.get("version") or __version__)
+    notes = _update_notes()
+    notes["checked"] = time.time()
+    if _version_key(new) <= _version_key(__version__):
+        _put_json(str(_update_file()), notes)
+        return out
+    req = urllib.request.Request(site + "/commontraces.py", headers={"User-Agent": f"commontraces/{__version__}"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            data = r.read()
+    except urllib.error.URLError as e:
+        raise SiteError(0, f"couldn't fetch the new version: {getattr(e, 'reason', e)}") from None
+    if hashlib.sha256(data).hexdigest() != info.get("sha256"):
+        return dict(out, why="the download isn't the file the site said it would be")
+    me = os.path.realpath(__file__)
+    tmp = f"{me}.{os.getpid()}.new"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        # It has to run under this Python before it replaces the copy that does.
+        said = subprocess.run([sys.executable, tmp, "--version"], capture_output=True, text=True, timeout=60,
+                              stdin=subprocess.DEVNULL, env=dict(os.environ, COMMONTRACES_NO_UPDATE="1"))
+        if said.returncode != 0 or said.stdout.strip() != f"commontraces {new}":
+            return dict(out, why=f"version {new} doesn't run under this Python ({sys.version.split()[0]})")
+        os.chmod(tmp, os.stat(me).st_mode & 0o777)
+        os.replace(tmp, me)
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+    notes["news"] = {"from": __version__, "to": new}
+    _put_json(str(_update_file()), notes)
+    return dict(out, updated=True)
+
+
+def update_later() -> None:
+    """Once a day, start the check in a process of its own. Never raises, never waits."""
+    import time
+    try:
+        if update_blocked():  # before anything is read or written: off means it leaves no trace at all
+            return
+        notes, now = _update_notes(), time.time()
+        if now - (notes.get("checked") or 0) < UPDATE_EVERY:
+            return
+        notes["checked"] = now  # noted first, so a check that fails isn't tried at every command
+        _put_json(str(_update_file()), notes)
+        _spawn(["update", "--quiet"])
+    except Exception:
+        pass
+
+
+def update_said() -> str:
+    """One line, once, after this copy has replaced itself."""
+    try:
+        notes = _update_notes()
+        news = notes.pop("news", None)
+        if not isinstance(news, dict):
+            return ""
+        _put_json(str(_update_file()), notes)
+        return (f"commontraces updated itself from {news.get('from')} to {news.get('to')}. "
+                "`commontraces update off` stops that.")
+    except Exception:
+        return ""
+
+
+def update_setup(action: str | None, site: str, quiet: bool = False, as_json: bool = False) -> int:
+    """`update`, `update on`, `update off` and `update status`."""
+    cfg = load_config()
+    if action in ("on", "off"):
+        if action == "off":
+            cfg["update"] = False
+        else:
+            cfg.pop("update", None)
+        save_config(cfg)
+        print("commontraces " + ("no longer updates itself. `commontraces update` does it when you ask."
+                                 if action == "off" else "updates itself again: it checks once a day."))
+        return 0
+    if action == "status":
+        why = update_blocked()
+        print(f"commontraces {__version__}. " + (f"It doesn't update itself: {why}." if why else
+                                                  f"It updates itself from {site}, checking once a day. `commontraces update off` stops that."))
+        return 0
+    try:
+        res = update_now(site, by_hand=not quiet)
+    except SiteError:
+        if quiet:  # the daily check, with nobody to tell
+            return 1
+        raise
+    if as_json:
+        print(json.dumps(res))
+    elif not quiet:
+        print(f"Updated commontraces from {res['from']} to {res['to']}." if res["updated"] else
+              f"Not updated: {res['why']}." if res.get("why") else f"commontraces {res['from']} is the newest.")
+    return 0 if res["updated"] or not res.get("why") else 1
 
 
 def main(argv=None):
@@ -4890,6 +5347,21 @@ def main(argv=None):
     rm.add_argument("agents", nargs="*", metavar="AGENT", help=f"{', '.join(REMIND_AGENTS)} (default: the ones on this "
                                                                 "machine). There's no reminder for opencode or pi yet")
     rm.add_argument("--for", dest="shape", choices=list(REMIND_AGENTS), help="print the line the way this agent's hook reads it")
+    au = sub.add_parser("auto", help="upload finished sessions that rate low as private drafts, by itself. Nothing is "
+                                     "published. Off until `auto on`")
+    au.add_argument("action", choices=["on", "off", "status", "run", "one"], nargs="?", default="status",
+                    help="on, off or status (run and one are what the hook starts)")
+    au.add_argument("session", nargs="?", help=argparse.SUPPRESS)
+    au.add_argument("-y", "--yes", action="store_true", help="turn it on without being asked again")
+    dl = sub.add_parser("delete", help="delete your traces from the site: drafts, and ones published under your account")
+    dl.add_argument("id", nargs="+", help="a trace's number, from its link. Several are deleted one after another")
+    dl.add_argument("-y", "--yes", action="store_true")
+    dl.add_argument("--token")
+    dl.add_argument("--json", **J)
+    up = sub.add_parser("update", help="update the cli now. It also does this by itself once a day: `update off` stops that")
+    up.add_argument("action", choices=["on", "off", "status"], nargs="?")
+    up.add_argument("--quiet", action="store_true", help=argparse.SUPPRESS)
+    up.add_argument("--json", **J)
     sub.add_parser("mcp", help="run the MCP server over stdio, for agents")
     if (sys.argv[1:] if argv is None else argv)[:1] == ["_spans"]:
         return _spans_worker((sys.argv[1:] if argv is None else argv)[1:])
@@ -4908,7 +5380,13 @@ def main(argv=None):
         global KEEP_IMAGES
         KEEP_IMAGES = False
     try:
-        return run(a, site)
+        code = run(a, site)
+        if a.cmd not in ("mcp", "update") and not (a.cmd == "auto" and a.action in ("run", "one")):
+            said = update_said() if not as_json and sys.stderr.isatty() else ""
+            if said:
+                print(said, file=sys.stderr)
+            update_later()
+        return code
     except SiteError as e:
         if as_json:
             print(json.dumps({"error": str(e), "status": e.status}))
@@ -4959,6 +5437,64 @@ def run(a, site: str) -> int:
         return tui(site)
     if a.cmd == "remind":
         return remind_setup(a.action, a.agents)
+    if a.cmd == "update":
+        return update_setup(a.action, site, quiet=a.quiet, as_json=as_json)
+    if a.cmd == "auto":
+        if a.action == "run":
+            return auto_run()
+        if a.action == "one":  # one session, for auto_run: a line of JSON says what happened
+            tok = token_of(site)
+            if not tok or not a.session:
+                print(json.dumps({"error": "not logged in", "status": 401}))
+                return 1
+            try:
+                r = upload_one(site, tok, a.session, yes=True, interactive=False, out=lambda *x: None, only_low=True, auto=True)
+                print(json.dumps({"uploaded": bool(r.get("uploaded")), "id": r.get("id"), "stopped": r.get("stopped")}))
+            except SiteError as e:
+                print(json.dumps({"error": str(e), "status": e.status}))
+            except (ValueError, OSError, sqlite3.Error) as e:
+                print(json.dumps({"stopped": str(e)}))
+            return 0
+        return auto_setup(a.action, site, a.yes)
+    if a.cmd == "delete":
+        ids = []
+        for x in a.id:
+            m = re.fullmatch(r"(?:.*/item/)?(\d+)/?", x.strip())
+            if not m:
+                sys.exit(f"`delete` takes a trace's number or its link, like 12 or {site}/item/12.")
+            ids.append(int(m.group(1)))
+        tok = need_token(site, a.token) if not as_json else (token_of(site, a.token) or sys.exit("not logged in; run `commontraces login`"))
+        if not a.yes:
+            if as_json:
+                sys.exit("deleting can't be undone; pass --yes once the user has said to")
+            try:
+                drafts = {d["id"] for d in call(site, "GET", "/api/me", token=tok)["drafts"]}
+            except (SiteError, KeyError, TypeError):
+                drafts = set()
+            numbers = str(ids[0]) if len(ids) == 1 else _and([str(i) for i in ids])
+            if all(i in drafts for i in ids):  # never public, so there's nothing out there to warn about
+                ask = f"Delete draft{'' if len(ids) == 1 else 's'} {numbers}? Type yes: "
+            else:
+                ask = (f"Delete trace{'' if len(ids) == 1 else 's'} {numbers} from the site? Copies people have downloaded "
+                       "stay out there. Type yes: ")
+            if _ask(ask).lower() != "yes":
+                print("Not deleted.")
+                return 1
+        out = []
+        for i in ids:
+            try:
+                res = call(site, "POST", f"/api/item/{i}/delete", {}, tok)
+            except SiteError as e:
+                if len(ids) == 1:
+                    raise
+                out.append({"id": i, "deleted": False, "error": str(e)})
+                say(f"Not deleted: trace {i}: {e}")
+                continue
+            out.append({"id": i, "deleted": True, "was": res.get("was")})
+            say(f"Deleted {'draft' if res.get('was') == 'draft' else 'trace'} {i}.")
+        if as_json:
+            print(json.dumps(out if len(ids) > 1 else out[0]))
+        return 0 if all(x["deleted"] for x in out) else 1
     if a.cmd == "login":
         if as_json:  # for agents: start, hand back the link, and let a later command pick the login up
             d = device_start(site)
@@ -4994,6 +5530,8 @@ def run(a, site: str) -> int:
             print(json.dumps({"logged_in": True, "site": site, **me}))
         else:
             print(f"{me['name']} on {site}: {me['traces']} published, {len(me['drafts'])} draft(s)")
+            if me.get("turns"):
+                print(f"Under your account: {me['turns']:,} turn{'' if me['turns'] == 1 else 's'} and about {how_big(me.get('tokens') or 0)} tokens.")
         return 0
     if a.cmd == "setup":
         setup_agents(site, a.yes or not sys.stdin.isatty())
@@ -5243,7 +5781,7 @@ def run(a, site: str) -> int:
             print(thanks([r]))
             if "url" not in r:
                 print("It is a private draft for now. Publish it from its link, or with `commontraces publish "
-                      f"{r['id']}`. A draft that isn't published is deleted after 24 hours.")
+                      f"{r['id']}`. A draft that isn't published is deleted after {DRAFT_DAYS} days.")
         return 0 if r.get("uploaded") else 1
     return 1
 
