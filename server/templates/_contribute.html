@@ -13,7 +13,7 @@
     {{ code("commontraces login") }}</li>
   <li class="{{ 'done' if steps and steps.publish else '' }}"><span class="t">Contribute</span>
     <p>You can ask your agent by pasting this into Claude Code, Codex, Pi, or any other:</p>
-    {{ code("Help me share my coding-agent sessions on " ~ site_url ~ ", using the installed commontraces CLI. Read " ~ site_url ~ "/skill.md first. Pick sessions that are safe to share, with nothing personal, confidential or otherwise sensitive in them, and wait for my OK on your list before you upload anything.", "prompt") }}
+    {{ code(agent_prompt, "prompt") }}
     <p>Or upload manually by running the TUI</p>
     {{ code("commontraces") }}
     <p>where you can pick the sessions you want to contribute. Each session you select is redacted on your machine, then saved on our servers as a private draft. After you review and publish, the trace will be in the public domain.</p></li>

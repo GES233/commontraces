@@ -18,7 +18,7 @@
   python3 eval/flag_review.py --serve --bind "$(tailscale ip -4)"   # or to your own devices
 
 Each session is cleaned with the rules, then the privacy model the cli is set to
-use (jonathanli/pii-trace-redactor-l6, unless `commontraces model use` changed it) reads the
+use (jonathanli/commontraces-redactor, unless `commontraces model use` changed it) reads the
 result exactly as the cli does: field by field, as text. The page
 shows the session with every piece of text the model tagged, its label and its
 score, and every place the cli would put a placeholder. Mark the false flags as

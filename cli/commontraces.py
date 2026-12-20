@@ -9,7 +9,6 @@
   commontraces check 3        why session 3 looks private, and each value that gets replaced
   commontraces publish 12     make draft 12 public (--anonymous: with no account on it)
   commontraces exclude ~/work never show or share sessions from a folder
-  commontraces setup          let Claude Code or Codex do all of this for you
   commontraces remind on      one line when you start an agent, if finished sessions look safe to share
   commontraces auto on        upload finished sessions that rate low as private drafts, by itself
   commontraces delete 12      delete one of your traces from the site
@@ -39,7 +38,7 @@ import urllib.error
 import urllib.request
 import zlib
 
-__version__ = "0.4.2"
+__version__ = "0.4.3"
 
 # ---------------------------------------------------------------------------
 # Redaction rules. The server serves these as /rules.json and the browser
@@ -413,7 +412,7 @@ def scan_secrets(text: str) -> list[dict]:
 
 # ---------------------------------------------------------------------------
 # The privacy model. It runs on this machine: a session is never sent anywhere to
-# be cleaned. jonathanli/pii-trace-redactor-l6, trained for coding-agent traces, unless
+# be cleaned. jonathanli/commontraces-redactor, trained for coding-agent traces, unless
 # another is chosen.
 # ---------------------------------------------------------------------------
 MODEL_LABELS = {
@@ -617,15 +616,16 @@ def model_values(text: str, threshold: float | None = None, chunk: int = 6000) -
 # There are two kinds. One is a token classifier saved as ONNX, read with onnxruntime: a
 # few hundred MB all told, and quick on a CPU. Ours is that kind. The other is read with
 # torch and transformers, like openai/privacy-filter: 2.7 GB and about 1 GB of libraries.
-DEFAULT_MODEL = "jonathanli/pii-trace-redactor-l6"
+DEFAULT_MODEL = "jonathanli/commontraces-redactor"
 # Models whose files are known, so nothing has to be looked up to plan for them. Ours is
 # fetched at one commit of its repository: what runs on your machine is the version this
 # release was tested with, and a change to the repository can't swap it for another.
 KNOWN_MODELS = {
     DEFAULT_MODEL: {"kind": "onnx", "file": "model.small.onnx", "bytes": 94_780_617,
-                    "revision": "3ef335b34b0608ef86a0b25ba3c56b6abafbe4d2"},
+                    "revision": "b3b3e72a429c14e78947e14bd5f6d1314a08b7a6"},
     "openai/privacy-filter": {"kind": "torch", "file": None, "bytes": 2_669_000_000},
 }
+KNOWN_MODELS["jonathanli/pii-trace-redactor-l6"] = KNOWN_MODELS[DEFAULT_MODEL]  # the repository's name before it was public
 ONNX_CUTOFF = 0.5   # an ONNX model's tag is replaced from here up: more likely private than not
 ONNX_FLOOR = 0.2    # and from here up it's listed for review
 NEEDS = {"torch": ("transformers", "torch"), "onnx": ("onnxruntime", "tokenizers", "numpy", "huggingface_hub")}
@@ -755,9 +755,18 @@ def _onnx_load():
         name, plan = pii_model(), model_plan()
         folder = name
         if not os.path.isdir(name):
+            # Hugging Face's library warns anyone without a login there. Ours is public and needs none.
+            os.environ.setdefault("HF_HUB_VERBOSITY", "error")
             from huggingface_hub import snapshot_download
-            folder = snapshot_download(name, revision=plan.get("revision"),
-                                       allow_patterns=[plan["file"], "tokenizer.json", "config.json"])
+            want, rev, folder = [plan["file"], "tokenizer.json", "config.json"], plan.get("revision"), None
+            if rev:  # one fixed commit can't change, so a copy on this machine is read without asking the network
+                try:
+                    folder = snapshot_download(name, revision=rev, allow_patterns=want, local_files_only=True)
+                except Exception:
+                    folder = None
+                if folder and not all(os.path.exists(os.path.join(folder, f)) for f in want):
+                    folder = None
+            folder = folder or snapshot_download(name, revision=rev, allow_patterns=want)
         tok = Tokenizer.from_file(os.path.join(folder, "tokenizer.json"))
         if not hasattr(tok, "no_truncation"):  # tokenizers 1.0 no longer says where in the text a token stands
             raise RuntimeError("this needs tokenizers older than 1.0: `commontraces model install` puts it in")
@@ -992,6 +1001,10 @@ def model_install(say=print) -> bool:
     for step in steps:
         if subprocess.run(step).returncode != 0:
             say("That didn't work: " + " ".join(step))
+            if not uv and (not os.path.exists(py) or subprocess.run([py, "-m", "pip", "--version"], capture_output=True).returncode != 0):
+                shutil.rmtree(env, ignore_errors=True)  # a folder with no pip in it would fail the same way next time
+                say("This Python has no pip to install the model's libraries with. Install uv (https://docs.astral.sh/uv), or on "
+                    "Debian and Ubuntu run `sudo apt install python3-venv`. Then run `commontraces model install` again.")
             return False
     try:
         kinds = set((env / "kinds").read_text(encoding="utf-8").split())
@@ -3433,7 +3446,10 @@ def pii_model_of(cleaned: str) -> str | None:
 
 
 def offer_model() -> None:
-    """Once, at the keyboard: offer the privacy model before the first upload."""
+    """Once, at the keyboard, before the first upload: put the privacy model in, for anyone
+    whose install didn't. Ours goes in without a question, as the installer does it. A
+    model of the torch kind is gigabytes, so that one is asked about. It's one try: if it
+    fails or you stop it, the rules run alone until `commontraces model install`."""
     cfg = load_config()
     if model_ready() or cfg.get("model_asked") or not sys.stdin.isatty():
         return
@@ -3443,15 +3459,25 @@ def offer_model() -> None:
         plan = model_plan()
     except RuntimeError:
         return
-    print("The rules catch keys, emails and phone numbers. A privacy model can also read each session,\n"
-          "on this machine, and replace the names and addresses it finds.\n"
-          f"It's a one-time download of about {model_size(plan)} ({pii_model()} and the libraries it runs on)."
-          + ("\nIt's slow without a graphics card: about 25 minutes for a 1 MB session on our test machine."
-             if plan["kind"] == "torch" else ""))
-    if _ask("Install it now? [Y/n] ", "y").lower().startswith("y"):
-        model_install(print)
+    if plan["kind"] == "torch":
+        print("The rules catch keys, emails and phone numbers. A privacy model can also read each session,\n"
+              "on this machine, and replace the names and addresses it finds.\n"
+              f"It's a one-time download of about {model_size(plan)} ({pii_model()} and the libraries it runs on).\n"
+              "It's slow without a graphics card: about 25 minutes for a 1 MB session on our test machine.")
+        if not _ask("Install it now? [Y/n] ", "y").lower().startswith("y"):
+            print("Skipped. `commontraces model install` adds it later.")
+            return
     else:
-        print("Skipped. `commontraces model install` adds it later.")
+        print(f"Installing the privacy model (one time, about {model_size(plan)} on disk).\n"
+              "It runs on this machine and replaces names and addresses, which the pattern rules miss.")
+    try:
+        ok = model_install(print)
+    except KeyboardInterrupt:
+        ok = False
+        print()
+    if not ok:
+        print("Continuing with the pattern rules only, which miss names and addresses.\n"
+              "To add the model later: commontraces model install")
 
 
 def write_review(cleaned: str, text: str, info: dict) -> str:
@@ -3610,55 +3636,6 @@ def _ask(q: str, default: str = "") -> str:
     except EOFError:
         return default
     return a or default
-
-
-def setup_agents(site: str, yes: bool = False) -> None:
-    """Give Claude Code and Codex the commontraces skill and MCP server."""
-    import shutil
-    import subprocess
-    try:
-        req = urllib.request.Request(site + "/skill.md", headers={"User-Agent": f"commontraces/{__version__}"})
-        with urllib.request.urlopen(req, timeout=30) as r:
-            skill = r.read().decode("utf-8")
-    except (urllib.error.URLError, OSError) as e:
-        raise SystemExit(f"couldn't download the skill from {site}/skill.md: {e}")
-    # The full path, since an agent started from a dock or an IDE may not have ~/.local/bin on its PATH.
-    exe = shutil.which("commontraces")
-    if exe and exe.lower().endswith((".cmd", ".bat")):
-        exe = None  # agents on Windows can't start a .cmd as a server; Python and this file work everywhere
-    mcp_cmd = [exe, "mcp"] if exe else [sys.executable, os.path.abspath(__file__), "mcp"]
-    if site != DEFAULT_SITE:
-        mcp_cmd[-1:-1] = ["--site", site]
-    agents = [("Claude Code", os.environ.get("CLAUDE_CONFIG_DIR", os.path.join(HOME, ".claude")), "claude",
-               ["mcp", "add", "--scope", "user", "commontraces", "--"], ["mcp", "remove", "--scope", "user", "commontraces"]),
-              ("Codex", os.environ.get("CODEX_HOME", os.path.join(HOME, ".codex")), "codex", ["mcp", "add", "commontraces", "--"],
-               ["mcp", "remove", "commontraces"])]
-    did = False
-    for name, home, cli, add, remove in agents:
-        if not os.path.isdir(home) and not shutil.which(cli):
-            continue
-        if not yes and _ask(f"Add the commontraces skill and MCP server to {name}? [Y/n] ", "y").lower() not in ("y", "yes"):
-            continue
-        d = pathlib.Path(home) / "skills" / "commontraces"
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "SKILL.md").write_text(skill, encoding="utf-8")
-        print(f"{name}: skill saved to {d / 'SKILL.md'}")
-        if shutil.which(cli):
-            try:
-                run = lambda args: subprocess.run([shutil.which(cli)] + args, capture_output=True, text=True, timeout=60)
-                r = run(add + mcp_cmd)
-                if r.returncode and "already exists" in (r.stderr + r.stdout):  # set up before: point it at this install
-                    run(remove)
-                    r = run(add + mcp_cmd)
-                why = ((r.stderr or r.stdout).strip().splitlines() or [""])[-1][:120]
-                print(f"{name}: MCP server added" if r.returncode == 0 else f"{name}: MCP server not added ({why})")
-            except (OSError, subprocess.SubprocessError) as e:
-                print(f"{name}: MCP server not added ({e})")
-        did = True
-    print("\nFor other agents, add this MCP server (stdio):", " ".join(mcp_cmd))
-    if did:
-        print("Then ask your agent: \"share my last session on commontraces\".")
-    remind_offer(yes)
 
 
 # ---------------------------------------------------------------------------
@@ -4283,7 +4260,7 @@ def tui_plain(site: str, include_sub: bool = False) -> int:
 # ---------------------------------------------------------------------------
 # Reminder: `commontraces remind` is run by an agent's session-start hook and
 # prints one line when finished sessions look safe to share. It is off until
-# `remind on` adds the hook to the agents on this machine (`setup` asks too),
+# `remind on` adds the hook to the agents on this machine,
 # and `remind off` takes it out. It only tells you: it uploads nothing.
 #
 # It is built to stay out of the way. At most one line a day, and less often
@@ -4828,33 +4805,6 @@ def remind_setup(action: str, names: list[str], tail: bool = True) -> int:
     return 0
 
 
-def remind_offer(yes: bool) -> None:
-    """`commontraces setup` asks about the reminder as well. It stays off unless you say
-    yes at the keyboard: -y answers for the skill and the MCP server, not for this."""
-    off = []
-    for agent in REMIND_AGENTS:
-        path, here = _remind_where(agent)
-        if not here:
-            continue
-        try:
-            with open(path, encoding="utf-8") as f:
-                doc = json.load(f)
-        except FileNotFoundError:
-            doc = {}
-        except (OSError, ValueError):
-            continue
-        if isinstance(doc, dict) and not _remind_on(agent, doc) and not (agent == "codex" and _codex_toml_hooks(path)[1]):
-            off.append(agent)
-    if not off:
-        return
-    if yes:
-        print("\n`commontraces remind on` adds one line when you start a session, at most once a day, when finished "
-              "sessions look safe to share.")
-    elif _ask("\nWhen you start a session, show one line, at most once a day, when finished sessions look safe to "
-              "share? Nothing is uploaded. [y/N] ", "n").lower() in ("y", "yes"):
-        remind_setup("on", off)
-
-
 def remind_agents_on() -> list[str]:
     """The agents on this machine whose session-start hook is ours."""
     on = []
@@ -5338,8 +5288,6 @@ def main(argv=None):
         x = sub.add_parser(name, help=what)
         x.add_argument("folders", nargs="+", help="folders, ~ and * work, e.g. ~/work or ~/src/acme-*")
         x.add_argument("--remove", action="store_true", help="take these off the list instead")
-    st = sub.add_parser("setup", help="add the commontraces skill and MCP server to Claude Code and Codex")
-    st.add_argument("-y", "--yes", action="store_true", help="don't ask before each one")
     rd = sub.add_parser("redact", help="replace a string everywhere in a cleaned file, before you upload it")
     rd.add_argument("file", help="a .cleaned.jsonl file from `prep`")
     rd.add_argument("text", nargs="+", help="the exact text to take out. Several are fine")
@@ -5513,7 +5461,7 @@ def run(a, site: str) -> int:
                               "next": "Show the user the url and code. When they've approved it, `commontraces whoami --json` says logged_in."}))
             return 0
         login(site)
-        print("Next: `commontraces` to pick sessions to share, or `commontraces setup` to let your agent do it.")
+        print("Next: `commontraces` to pick sessions to share.")
         return 0
     if a.cmd == "logout":
         cfg = load_config()
@@ -5543,9 +5491,6 @@ def run(a, site: str) -> int:
             print(f"{me['name']} on {site}: {me['traces']} published, {len(me['drafts'])} draft(s)")
             if me.get("turns"):
                 print(f"Under your account: {me['turns']:,} turn{'' if me['turns'] == 1 else 's'} and about {how_big(me.get('tokens') or 0)} tokens.")
-        return 0
-    if a.cmd == "setup":
-        setup_agents(site, a.yes or not sys.stdin.isatty())
         return 0
     if a.cmd in ("include", "exclude"):
         cfg = load_config()

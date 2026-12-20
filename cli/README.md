@@ -22,6 +22,6 @@ The cli updates itself, because an old copy has older rules for finding secrets.
 
 ## With an agent
 
-`commontraces setup` adds a skill and an MCP server to Claude Code and Codex, so you can ask them to share a session. For any other agent, `commontraces mcp` is the MCP server, and every command takes `--json`.
+Paste the prompt from [commontraces.org](https://commontraces.org) into your agent, and it does the steps above with this cli. Every command takes `--json`, and `commontraces mcp` is an MCP server over stdio for agents that take one.
 
 Sessions from Claude Code, Codex, Antigravity, Cursor, Copilot CLI, Cline, OpenCode, Goose and several other agents are read. The [FAQ](https://commontraces.org/faq) covers the rest, and the code is at [github.com/MonliH/commontraces](https://github.com/MonliH/commontraces).

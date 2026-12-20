@@ -20,7 +20,7 @@ commontraces login     # approve a code in any browser
 commontraces           # pick sessions with the keyboard and upload them as private drafts
 ```
 
-The installer uses [uv](https://docs.astral.sh/uv/) if you have it, and plain Python 3.9+ otherwise. With uv you can also run it without installing: `uvx --from https://commontraces.org/dl/commontraces-0.4.2-py3-none-any.whl commontraces`. You can also skip the cli and upload a file in the browser, where the same rules run on your computer before anything is sent.
+The installer uses [uv](https://docs.astral.sh/uv/) if you have it, and plain Python 3.9+ otherwise. With uv you can also run it without installing: `uvx --from https://commontraces.org/dl/commontraces-0.4.3-py3-none-any.whl commontraces`. You can also skip the cli and upload a file in the browser, where the same rules run on your computer before anything is sent.
 
 The cli updates itself, because an old copy has older rules for finding secrets. Once a day it asks the site which version it serves. If there's a newer one, it downloads the file and checks it against the hash from the site. It runs the new file once with the same Python before it replaces the old copy, in the background. A copy in a git checkout, or one you can't write to, doesn't update itself. `commontraces update off` stops it, and `commontraces update` does it when you say.
 
@@ -38,12 +38,10 @@ Nothing is ever published by itself. Nothing is uploaded by itself either, unles
 Paste this into Claude Code, Codex or any other agent:
 
 ```text
-Help me share my coding-agent sessions on https://commontraces.org. Read https://commontraces.org/skill.md first. Pick sessions that are safe to share, with nothing personal, confidential or otherwise sensitive in them, and wait for my OK on your list before you upload anything.
+Help me share my coding-agent sessions on https://commontraces.org, using the installed commontraces CLI. Read https://commontraces.org/skill.md first. Pick sessions from the last 6 months that are safe to share, with nothing personal, confidential or otherwise sensitive in them, and wait for my OK on your list before you upload anything.
 ```
 
 The agent shows you which sessions it would share and waits. For each one you approve, it reads the cleaned file and takes out private details it spots before saving a private draft. It publishes nothing unless you tell it to.
-
-`commontraces setup` gives Claude Code and Codex the same steps as a skill, plus an MCP server, so you can just ask them to share a session.
 
 ## Commands
 
@@ -59,14 +57,13 @@ The agent shows you which sessions it would share and waits. For each one you ap
 | `commontraces publish 12` | make draft 12 public |
 | `commontraces delete 12` | delete a draft, or a trace you published under your account |
 | `commontraces log` | what this machine has uploaded |
-| `commontraces model install` | add the privacy model (see Cleaning) |
+| `commontraces model install` | add the privacy model, if your install didn't (see Cleaning) |
 | `commontraces include ~/oss` | only share sessions from these folders |
 | `commontraces exclude ~/work` | never share sessions from these folders |
 | `commontraces remind on` | one line when you start an agent if finished sessions look safe to share |
 | `commontraces auto on` | upload finished sessions rated low as private drafts, without asking each time |
 | `commontraces update off` | stop the cli from updating itself |
-| `commontraces setup` | add the skill and MCP server to Claude Code and Codex |
-| `commontraces mcp` | the MCP server, for any other agent (stdio) |
+| `commontraces mcp` | an MCP server over stdio, for agents that take one |
 
 Every command that agents use takes `--json` and then never prompts. `upload` stops without uploading when a secret is left or the trace is too big: 10 MB of text, or 25 MB with its pictures. It also stops when the session's folder is excluded or the privacy check says high, unless you pass `--force`.
 
@@ -76,7 +73,7 @@ Cleaning has two passes, and both run on your computer.
 
 **Rules.** Patterns replace API keys, tokens, private keys, cookies, passwords in URLs, emails, phone numbers, card numbers, public IPs and your username in file paths. Each value gets a placeholder like `[EMAIL_1]`, the same one every time it appears, so the trace still reads right.
 
-**The privacy model.** We trained [jonathanli/pii-trace-redactor-l6](https://huggingface.co/jonathanli/pii-trace-redactor-l6) for coding-agent traces. It reads the session after the rules and replaces personal details it's sure of, such as names and addresses. It isn't installed by default: `commontraces model install` takes about 300 MB of disk, and the cli offers this once before your first upload. It runs on a CPU. A 1 MB session took about 14 seconds on 4 cores of our test machine. The cli fetches one fixed version of the model, so a change to its repository doesn't change what runs on your machine. Without the model you get the rules alone, and the cli says so. `commontraces model use <hugging face repo or folder>` swaps in another token-classification model, saved for torch or as ONNX.
+**The privacy model.** We trained [jonathanli/commontraces-redactor](https://huggingface.co/jonathanli/commontraces-redactor) for coding-agent traces. It reads the session after the rules and replaces personal details it's sure of, such as names and addresses. The installer sets it up by default (set `COMMONTRACES_NO_MODEL=1` to skip). If you installed with `uv tool install` or `pip`, the cli installs it before your first upload. It takes about 300 MB of disk, and you can run `commontraces model install` at any time. It runs on a CPU. A 1 MB session took about 14 seconds on 4 cores of our test machine. The cli fetches one fixed version of the model, so a change to its repository doesn't change what runs on your machine. Without the model you get the rules alone, and the cli says so. `commontraces model use <hugging face repo or folder>` swaps in another token-classification model, saved for torch or as ONNX.
 
 **What it writes.** `commontraces prep 3` leaves these side by side:
 

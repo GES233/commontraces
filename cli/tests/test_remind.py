@@ -2,7 +2,7 @@
 
 Everything runs in a throwaway home with made-up sessions. Nothing here reads or
 changes the real ~/.claude, ~/.codex or ~/.gemini."""
-import json, os, stat, subprocess, sys, time, urllib.request
+import json, os, pathlib, stat, subprocess, sys, time, urllib.request
 import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 import commontraces as ct
@@ -472,32 +472,13 @@ def test_antigravity_round_trip(home, capsys):
     assert json.loads(path.read_text()) == before
 
 
-def test_setup_asks_and_the_answer_defaults_to_no(home, capsys, monkeypatch):
-    import io
-    import shutil
-    (home / ".claude").mkdir()
-    (home / ".codex").mkdir()
-    monkeypatch.setattr(shutil, "which", lambda name: None)  # no real agent is started, and no MCP server added
-    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: io.BytesIO(b"# the skill"))
-    asked = []
-
-    def answers(*replies):
-        replies = list(replies)
-        monkeypatch.setattr(ct, "_ask", lambda q, default="": (asked.append(q), replies.pop(0) or default)[1])
-    hooks = lambda: (os.path.exists(home / ".claude" / "settings.json"), os.path.exists(home / ".codex" / "hooks.json"))
-    answers("y", "y", "")  # yes to the skill twice, then Enter at the reminder's question
-    ct.setup_agents("http://127.0.0.1:9")
-    assert len(asked) == 3 and "at most once a day" in asked[2] and asked[2].endswith("[y/N] ") and hooks() == (False, False)
-    ct.setup_agents("http://127.0.0.1:9", yes=True)  # -y, or an agent running it: it says how, and turns nothing on
-    out = capsys.readouterr().out
-    assert len(asked) == 3 and "`commontraces remind on` adds one line" in out and hooks() == (False, False)
-    answers("n", "n", "yes")
-    ct.setup_agents("http://127.0.0.1:9")
-    out = capsys.readouterr().out
-    assert hooks() == (True, True) and "Claude Code: on" in out and "Codex: on" in out
-    answers("n", "n")  # already on everywhere: it doesn't ask again
-    ct.setup_agents("http://127.0.0.1:9")
-    assert len(asked) == 8 and "remind" not in capsys.readouterr().out
+def test_there_is_no_setup_command(capsys):
+    # An agent gets every step from the prompt on the site and /skill.md, so nothing has to be
+    # installed into it first, and nothing the cli prints sends people to a `setup`.
+    with pytest.raises(SystemExit):
+        ct.main(["setup"])
+    assert "invalid choice" in capsys.readouterr().err
+    assert "commontraces setup" not in pathlib.Path(ct.__file__).read_text(encoding="utf-8")
 
 
 def test_only_agents_on_this_machine(home, capsys):

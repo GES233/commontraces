@@ -5,7 +5,8 @@
 # With uv, it installs commontraces as a uv tool. Without uv, it uses Python
 # 3.9+ and installs one file, commontraces.py, plus a `commontraces` command in
 # ~/.local/bin. With neither, it installs uv first (https://docs.astral.sh/uv).
-# Then it offers to log you in. COMMONTRACES_NO_LOGIN=1 skips that.
+# Then it installs the privacy model (about 300 MB) and offers to log you in.
+# COMMONTRACES_NO_MODEL=1 and COMMONTRACES_NO_LOGIN=1 skip those.
 set -eu
 
 SITE="${COMMONTRACES_SITE:-__SITE__}"
@@ -86,14 +87,28 @@ case ":$PATH:" in
      fi ;;
 esac
 
+# The privacy model reads sessions on this machine. Without it, only the pattern rules run.
+if [ -z "${COMMONTRACES_NO_MODEL:-}" ]; then
+  say "Installing the privacy model (about 300 MB, runs on your machine)..."
+  if ! OUT="$("$CT" model install 2>&1)"; then
+    say "$OUT"
+    say "The privacy model install failed. Only the pattern rules will run, and they miss names and addresses."
+    say "Retry with: $RUN model install"
+  fi
+fi
+
 SITE_ARG=""
 [ "$SITE" = "https://commontraces.org" ] || SITE_ARG=" --site $SITE"
+SAID=""
 if [ -z "${COMMONTRACES_NO_LOGIN:-}" ] && [ -t 1 ] && ! "$CT" --site "$SITE" whoami >/dev/null 2>&1; then
   say ""
-  "$CT" --site "$SITE" login || say "You can log in later with: $RUN$SITE_ARG login"
+  if "$CT" --site "$SITE" login; then SAID=1; else say "You can log in later with: $RUN$SITE_ARG login"; fi
 elif ! "$CT" --site "$SITE" whoami >/dev/null 2>&1; then
   say "Log in next:             $RUN$SITE_ARG login"
 fi
-say ""
-say "Share a session:         $RUN"
-say "Or let your agent do it: $RUN setup"
+# A login that just worked has said what to run next. Say it here when it didn't, or when
+# this terminal needs the full path.
+if [ -z "$SAID" ] || [ "$RUN" != commontraces ]; then
+  say ""
+  say "Share a session:         $RUN"
+fi

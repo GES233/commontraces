@@ -4,7 +4,7 @@
 
 Methods (each skipped if its dependency is missing):
   rules           commontraces.py pattern rules
-  privacy_filter  the privacy model the cli is set to use (jonathanli/pii-trace-redactor-l6 by default)
+  privacy_filter  the privacy model the cli is set to use (jonathanli/commontraces-redactor by default)
   rules+pf        both
   gitleaks        gitleaks binary on PATH (secrets only)
   presidio        presidio-analyzer with spaCy

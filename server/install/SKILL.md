@@ -16,7 +16,7 @@ Run `commontraces whoami --json`.
 - If the command isn't found, offer to install it: `curl -fsSL __SITE__/install.sh | sh` on macOS and Linux, or `irm __SITE__/install.ps1 | iex` in Windows PowerShell. It may land in `~/.local/bin`, which isn't always on your PATH.
 - If it says `"logged_in": false`, run `commontraces login --json`. It returns a link and a code at once. Show both to the user and ask them to approve the code in a browser, on any device. The machine you're on doesn't need a browser. When they say they have, run `commontraces whoami --json` again, which finishes the login.
 
-Then run `commontraces model --json`. A privacy model can read each session on this machine and take out people's names and addresses, which the rules can't know. If `"installed"` is false, tell the user it's a one-time install of about 300 MB and ask whether they want it: `commontraces model install`. If they'd rather not, carry on. You are then the only reader for names.
+Then run `commontraces model --json`. If `"installed"` is false, tell the user and run `commontraces model install` (one time, about 300 MB of disk). The model runs on this machine and catches names and addresses, which the pattern rules miss. If the install fails or the user doesn't want it, carry on. You are then the only check for names and addresses.
 
 ## 2. Pick the session
 
@@ -72,7 +72,7 @@ It prints the draft's `review_url`. Give that to the user: the draft is private 
 
 If the user asks for several sessions ("everything from this week", "all the low ones"), list them with the filters above and do steps 3 to 5 for each one. Don't hand the filters to `upload` to skip reading the files. Tell the user at the end which ones you uploaded, which you skipped, and why.
 
-If the user leaves the choice to you ("share what's safe"), start from `commontraces list --privacy low --since 14d --json`. Leave out sessions that are trivially short and ones in folders that look like work. Show the user your list, with each session's folder, age and first message, and wait for their OK before you clean or upload any of them. Then do steps 3 to 5 for each one they agreed to.
+If the user leaves the choice to you ("share what's safe"), start from `commontraces list --privacy low --since 14d --json`, or from the time span they named: `--since 6mo` is the last six months. Leave out sessions that are trivially short and ones in folders that look like work. Show the user your list, with each session's folder, age and first message, and wait for their OK before you clean or upload any of them. Then do steps 3 to 5 for each one they agreed to.
 
 If the user wants a trace to be anonymous, add `--anonymous` to `upload`. The draft is then published without their account on it: the site keeps no record that it's theirs, and they can't delete it afterwards. Say that before you do it, and don't add it unasked.
 

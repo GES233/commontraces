@@ -232,6 +232,12 @@ def test_install_files():
     sh = c.get("/install.sh")
     assert sh.status_code == 200 and "__SITE__" not in sh.text and A.WHEEL_NAME in sh.text
     assert "__WHEEL__" not in c.get("/install.ps1").text
+    # both installers end on how to share a session, and send nobody to a `setup` command
+    for path in ("/install.sh", "/install.ps1"):
+        text = c.get(path).text
+        assert "Share a session:" in text and "setup" not in text.replace("astral-sh/setup-uv", "")
+        # and both put the privacy model in by default, with a way to skip it
+        assert "model install" in text and "COMMONTRACES_NO_MODEL" in text and "Installing the privacy model" in text
     assert "name: commontraces" in c.get("/skill.md").text
     import io, zipfile
     w = c.get("/dl/" + A.WHEEL_NAME)
@@ -563,7 +569,8 @@ def test_the_prompt_for_agents():
     p = c.get("/prompt.txt")
     assert p.status_code == 200 and "__SITE__" not in p.text and "/skill.md" in p.text and "wait for my OK" in p.text
     import html
-    # the FAQ and the upload page show it; the steps on the front page have the one for an installed cli
+    assert "Pick sessions from the last 6 months that are safe to share" in p.text
+    # the FAQ, the upload page and the steps on the front page all show that one prompt
     faq = c.get("/faq").text
     assert p.text.strip() in html.unescape(faq)
     # every question in the FAQ has an address of its own, and links to it
@@ -571,7 +578,7 @@ def test_the_prompt_for_agents():
     assert len(heads) == faq.count("<h2") >= 22 and all(a == b for a, b in heads) and len(set(heads)) == len(heads)
     assert '<h2 id="delete"><a href="#delete">Can I delete a trace?</a></h2>' in faq
     front = html.unescape(c.get("/").text)
-    assert p.text.strip() not in front and "using the installed commontraces CLI" in front and "works over ssh" not in front
+    assert p.text.strip() in front and "using the installed commontraces CLI" in front and "works over ssh" not in front
     # the README carries the same prompt, with the public address
     readme = open(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "README.md")).read()
     want = open(os.path.join(os.path.dirname(os.path.dirname(__file__)), "install", "prompt.txt")).read().replace("__SITE__", "https://commontraces.org").strip()
@@ -637,7 +644,7 @@ def test_for_search_engines():
     assert f'id="tab-uv"><pre>uv tool install http://testserver/dl/{A.WHEEL_NAME}</pre>' in front
     assert 'id="tab-ps"><pre>irm http://testserver/install.ps1 | iex</pre>' in front and "<pre>commontraces login</pre>" in front
     assert ("on http://testserver, using the installed commontraces CLI. Read http://testserver/skill.md first. "
-            "Pick sessions that are safe to share") in front
+            "Pick sessions from the last 6 months that are safe to share, with nothing personal") in front
     # each of those is a block with a copy button in its corner: three ways to install, logging in, the prompt and the TUI
     assert front.count('<button type="button" class="copy"') == 6 and '<script src="/static/copy.js?v=' in front
     assert 'closest("button.copy")' in anon.get("/static/copy.js").text
