@@ -123,6 +123,8 @@ We planted fake secrets and personal details into 40 real Claude Code and Codex 
 
 Rules are precise but don't know what a name is; the model finds names but also flags a lot of harmless text. Neither is perfect, which is why you review every trace before it goes public. The script is in [`eval/`](eval/).
 
+To see what the model flags in your own sessions, run `uv run eval/flag_review.py`. It writes one private page per session: the session as the rules left it, every piece of text the model tagged with its label and score, and each place the cli would put a placeholder. You mark the false flags there and download the list.
+
 ## Run the site
 
 ```sh

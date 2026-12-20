@@ -19,6 +19,7 @@ draft you review on the site. Stdlib only. `--model` also needs
 from __future__ import annotations
 
 import argparse
+import base64
 import glob
 import hashlib
 import json
@@ -224,21 +225,40 @@ class Redactor:
             return json.dumps(walk(rows[1]), ensure_ascii=False)
         return "\n".join(json.dumps(walk(r), ensure_ascii=False) for r in rows) + "\n"
 
+    @staticmethod
+    def unsafe_value(value: str) -> str | None:
+        """Why a string a model flagged isn't replaced, or None when it is."""
+        if len(value) < 3:
+            return "under 3 characters"
+        if '"' in value or "\\" in value:
+            return "has a quote or an escape in it, so replacing it could break the JSON"
+        if PLACEHOLDER.search(value):
+            return "already a placeholder"
+        return None
+
+    @staticmethod
+    def value_rx(value: str):
+        """Finds value as a whole word, so "Ann" doesn't turn "Annotate" into
+        "[PERSON_1]otate". The text is JSON, where a new line is written \\n: a word
+        right after one starts a line, though the character before it is a letter."""
+        return re.compile(r"(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))" + re.escape(value) + r"(?![A-Za-z0-9_])")
+
     def apply_values(self, text: str, values: list[tuple[str, str]], source: str) -> str:
         """Replace exact strings (from a model) everywhere. Skips values that
-        would break JSON escaping or are too short to be safe."""
+        would break JSON escaping or are too short to be safe, and leaves a
+        picture's bytes alone: a short name can turn up in base64 by chance."""
+        parts = PACKED.split(text)  # text at the even places, packed data at the odd ones
         for value, label in sorted(set(values), key=lambda x: -len(x[0])):
             value = value.strip()
-            if len(value) < 3 or '"' in value or "\\" in value or PLACEHOLDER.search(value):
+            if self.unsafe_value(value):
                 continue
-            # whole words only, so "Ann" doesn't turn "Annotate" into "[PERSON_1]otate"
-            rx = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(value) + r"(?![A-Za-z0-9_])")
-            n = len(rx.findall(text))
+            rx = self.value_rx(value)
+            n = sum(len(rx.findall(p)) for p in parts[::2])
             if n:
                 ph = self.placeholder(value, label, times=n)
-                text = rx.sub(lambda _m: ph, text)
+                parts[::2] = [rx.sub(lambda _m: ph, p) for p in parts[::2]]
                 self.findings.append({"rule": source, "kind": "pii", "label": label})
-        return text
+        return "".join(parts)
 
 
 _WHOLE = object()
@@ -255,13 +275,26 @@ def _json_rows(text: str):
         return None
 
 
+def _is_blob(k: str, v: str, o: dict) -> bool:
+    """A picture's bytes. The rules read text; base64 would only cost time and set
+    them off by accident."""
+    if v.startswith("data:image/"):
+        return True
+    if k != "data":
+        return False
+    kind = o.get("type") if k == "data" and "/" in str(o.get("type") or "") else (
+        o.get("media_type") or o.get("mimeType") or o.get("mime_type") or o.get("mime"))
+    return isinstance(kind, str) and kind.startswith("image/")
+
+
 def _map_strings(o, fn):
     if isinstance(o, str):
         return fn(o)
     if isinstance(o, list):
         return [_map_strings(x, fn) for x in o]
     if isinstance(o, dict):  # a string value is read with its key, as `key=value`
-        return {fn(k): fn(v, prefix=k + "=") if isinstance(v, str) else _map_strings(v, fn) for k, v in o.items()}
+        return {fn(k): (v if _is_blob(k, v, o) else fn(v, prefix=k + "=")) if isinstance(v, str) else _map_strings(v, fn)
+                for k, v in o.items()}
     return o
 
 
@@ -275,7 +308,8 @@ def _strings(o):
         for k, v in o.items():
             yield k
             if isinstance(v, str):
-                yield f"{k}={v}"
+                if not _is_blob(k, v, o):
+                    yield f"{k}={v}"
             else:
                 yield from _strings(v)
 
@@ -310,19 +344,72 @@ MODEL_LABELS = {
 }
 
 
-def model_values(text: str, threshold: float = 0.85, chunk: int = 6000) -> list[tuple[str, str]]:
-    from transformers import pipeline  # optional dependency
+MODEL_CUTOFF = 0.85  # a flag scored under this is left alone
+# A picture's base64, or any other long run with no break in it. The model doesn't
+# read these and nothing is replaced inside them.
+PACKED = re.compile(r"([A-Za-z0-9+/=_-]{512,})")
+_CLF = None
 
-    clf = pipeline("token-classification", model="openai/privacy-filter",
-                   aggregation_strategy="simple", device="cpu")
-    vals = []
+
+def _join_tags(tokens: list[dict]) -> list[dict]:
+    """The model's token tags as whole entities: [{"start", "end", "label", "score"}].
+
+    It tags each token B-, I-, E- or S- (begins, inside, ends, single). The pipeline's
+    own grouping only knows B- and I-, so it cut every entity before its last token:
+    "Maren Halvorsen" came back as "Maren Halvors" and "en", and since only whole
+    words are replaced, neither piece ever was. The score is the tokens' mean."""
+    spans, cur = [], None
+    for t in tokens:
+        tag, _, name = t["entity"].partition("-")
+        if not name:
+            continue
+        if cur and cur["label"] == name and tag in ("I", "E") and t["index"] == cur["last"] + 1:
+            cur["end"], cur["last"] = t["end"], t["index"]
+            cur["scores"].append(float(t["score"]))
+        else:
+            if cur:
+                spans.append(cur)
+            cur = {"start": t["start"], "end": t["end"], "label": name, "last": t["index"], "scores": [float(t["score"])]}
+        if tag in ("E", "S"):
+            spans.append(cur)
+            cur = None
+    if cur:
+        spans.append(cur)
+    return [{"start": s["start"], "end": s["end"], "label": s["label"], "score": sum(s["scores"]) / len(s["scores"])}
+            for s in spans]
+
+
+def model_spans(text: str, chunk: int = 6000, progress=None) -> list[dict]:
+    """Everything openai/privacy-filter tags in text, whatever its score, in order:
+    [{"start", "end", "label", "score"}]. label is the model's own (private_person, ...)."""
+    global _CLF
+    if _CLF is None:
+        from transformers import pipeline  # optional dependency
+        _CLF = pipeline("token-classification", model="openai/privacy-filter", aggregation_strategy="none", device="cpu")
+    out, done = [], 0
+    blank = PACKED.sub(lambda m: " " * len(m.group(0)), text)  # same length, so places still match
     for i in range(0, len(text), chunk):
-        part = text[i:i + chunk + 200]
-        for ent in clf(part):
-            label = MODEL_LABELS.get(ent.get("entity_group", ""))
-            if not label or label == "DATE" or ent["score"] < threshold:
-                continue
-            vals.append((part[ent["start"]:ent["end"]], label))
+        part = blank[i:i + chunk + 200]  # chunks overlap, so an entity at a seam is seen whole once
+        for s in _join_tags(_CLF(part) if part.strip() else []):
+            a, b = i + s["start"], i + s["end"]
+            while a < b and text[a].isspace():
+                a += 1
+            while b > a and text[b - 1].isspace():
+                b -= 1
+            if a < b and a >= done:  # not empty, and not the one the chunk before already found
+                out.append({"start": a, "end": b, "label": s["label"], "score": s["score"]})
+                done = b
+        if progress:
+            progress(min(i + chunk, len(text)), len(text))
+    return out
+
+
+def model_values(text: str, threshold: float = MODEL_CUTOFF, chunk: int = 6000) -> list[tuple[str, str]]:
+    vals = []
+    for s in model_spans(text, chunk):
+        label = MODEL_LABELS.get(s["label"])
+        if label and label != "DATE" and s["score"] >= threshold:
+            vals.append((text[s["start"]:s["end"]], label))
     return vals
 
 
@@ -332,7 +419,63 @@ def model_values(text: str, threshold: float = 0.85, chunk: int = 6000) -> list[
 # Metadata such as cwd, git branch and original session ids is dropped.
 # ---------------------------------------------------------------------------
 
-def _text_of(content) -> str:
+# Pictures. Agents keep the pictures a session used inside their logs: a screenshot a
+# tool took, one the person pasted. A trace keeps them too, each on the message it came
+# with, as  "attachments": [{"type": "image/png", "data": "<base64>"}],  and the text
+# says where each one stood: "[image 3]", numbered through the trace. Anything that
+# reads only the text still reads a whole trace.
+IMG = "\ue000"  # stands where a picture was, until finish() gives it its number
+IMAGE_TYPES = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
+MAX_IMAGES = 20  # pictures in one trace: what a person can look through, and what one check can read
+MAX_IMAGE = 5 * 2 ** 20  # one picture, in bytes
+MAX_TEXT = 10 * 2 ** 20  # everything in a trace that isn't a picture
+MAX_UPLOAD = 25 * 2 ** 20  # a whole trace, pictures included. The site checks the same numbers.
+MARKER = re.compile(r"\[image (\d+)\]")
+LEFT_OUT = re.compile(r"\[(?:image|file) left out: [^\]\n]*\]")
+
+
+def image_kind(raw: bytes) -> str | None:
+    """What a picture is, going by its first bytes and not by what it's called."""
+    if raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if raw[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if raw[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _blob_of(b: dict) -> tuple[str, str, str] | None:
+    """(type, base64, name) when a content block carries a file's bytes, in any of the
+    shapes agents write. A picture given only by path, link or file id has no bytes here."""
+    name = str(b.get("filename") or b.get("name") or b.get("title") or "")
+    src = b.get("source")
+    if isinstance(src, dict) and isinstance(src.get("data"), str) and src.get("type", "base64") == "base64":  # Anthropic
+        return str(src.get("media_type") or ""), src["data"], name
+    for k in ("image_url", "imageUrl", "url", "uri", "image"):  # OpenAI, Codex, Continue, OpenCode: a data: URL
+        u = b.get(k)
+        u = u.get("url") if isinstance(u, dict) and "url" in u else u
+        if isinstance(u, str) and u.startswith("data:") and ";base64," in u[:120]:
+            return u[5:u.index(";")], u[u.index(",") + 1:], name
+        if isinstance(u, dict) and u.get("__type") == "Uint8Array" and isinstance(u.get("hex"), str):  # Cursor CLI
+            try:
+                return str(b.get("mimeType") or b.get("mediaType") or ""), base64.b64encode(bytes.fromhex(u["hex"])).decode(), name
+            except ValueError:
+                return None
+    inline = b.get("inlineData") or b.get("inline_data")  # Gemini
+    if isinstance(inline, dict) and isinstance(inline.get("data"), str):
+        return str(inline.get("mimeType") or inline.get("mime_type") or ""), inline["data"], name
+    kind = b.get("mimeType") or b.get("mime_type") or b.get("media_type") or b.get("mediaType") or b.get("mime")  # pi, Goose, Cline, MCP tools
+    if isinstance(b.get("data"), str) and isinstance(kind, str) and "/" in kind:
+        return kind, b["data"], name
+    return None
+
+
+def _text_of(content, att: list | None = None) -> str:
+    """The text of a message's content. Given a list, att collects the pictures met on
+    the way, and IMG marks where each stood."""
     if content is None:
         return ""
     if isinstance(content, str):
@@ -343,19 +486,237 @@ def _text_of(content) -> str:
             if isinstance(b, str):
                 parts.append(b)
             elif isinstance(b, dict):
-                t = b.get("type", "")
-                if "image" in t:
+                t = str(b.get("type") or "")
+                blob = _blob_of(b) if att is not None else None
+                if blob:
+                    att.append({"type": blob[0], "data": blob[1], "name": blob[2]})
+                    parts.append(IMG)
+                elif "image" in t:
                     parts.append("[image]")
                 elif "text" in b and isinstance(b["text"], str):
                     parts.append(b["text"])
                 elif "content" in b:
-                    parts.append(_text_of(b["content"]))
+                    parts.append(_text_of(b["content"], att))
                 elif "output" in b:
-                    parts.append(_text_of(b["output"]))
+                    parts.append(_text_of(b["output"], att))
         return "\n".join(p for p in parts if p)
     if isinstance(content, dict):
-        return _text_of(content.get("text") or content.get("content") or content.get("output"))
+        blob = _blob_of(content) if att is not None else None
+        if blob:
+            att.append({"type": blob[0], "data": blob[1], "name": blob[2]})
+            return IMG
+        return _text_of(content.get("text") or content.get("content") or content.get("output"), att)
     return str(content)
+
+
+def finish(msgs: list[dict], images: bool = True) -> list[dict]:
+    """The last step of reading any session: number its pictures through the trace, and
+    leave out what a trace doesn't carry, saying so where each one stood. A picture is
+    kept when it really is a PNG, JPEG, GIF or WebP, it's within MAX_IMAGE, it's among
+    the first MAX_IMAGES, and the whole trace stays within MAX_UPLOAD. Reading a trace
+    that was already through here changes nothing."""
+    slots = []  # every picture in order: [its attachment, why it's left out]
+    for m in msgs:
+        for a in m.get("attachments") or []:
+            slots.append([a, None] if isinstance(a, dict) else [{}, "unreadable"])
+    if not slots and not any(IMG in (m.get("content") or "") for m in msgs):
+        return msgs
+    kept = 0
+    for s in slots:
+        a = s[0]
+        kind, data = str(a.get("type") or ""), a.get("data")
+        if a.get("left_out"):  # its owner took it out (see pictures_in)
+            s[1] = str(a["left_out"])[:80]
+            continue
+        if not images:
+            s[1] = "pictures are turned off"
+            continue
+        if kept >= MAX_IMAGES and (kind.startswith("image/") or "/" not in kind):
+            s[1] = f"a trace carries {MAX_IMAGES}"
+            continue
+        try:
+            raw = base64.b64decode("".join(data.split()), validate=True)
+        except (AttributeError, ValueError):
+            s[1] = "unreadable"
+            continue
+        real = image_kind(raw)
+        if not real:
+            s[1] = ("file", kind if "/" in kind and not kind.startswith("image/") else "not a PNG, JPEG, GIF or WebP")
+        elif len(raw) > MAX_IMAGE:
+            s[1] = f"over {MAX_IMAGE // 2 ** 20} MB"
+        elif kept >= MAX_IMAGES:
+            s[1] = f"a trace carries {MAX_IMAGES}"
+        else:
+            kept += 1
+            s[0] = {"type": real, "data": base64.b64encode(raw).decode()}
+    # The whole trace has a size too. The last pictures go first.
+    text = sum(len((m.get("content") or "").encode()) + len(json.dumps(m.get("toolCalls") or "")) + len(m.get("reasoningContent") or "")
+               for m in msgs)
+    room = MAX_UPLOAD - text - 200 * len(msgs)
+    for s in slots:
+        if s[1] is None:
+            room -= len(s[0]["data"]) + 60
+            if room < 0:
+                s[1] = f"the trace would be over {MAX_UPLOAD // 2 ** 20} MB"
+    n, i = 0, 0
+    for m in msgs:
+        mine = slots[i:i + len(m.get("attachments") or [])]
+        i += len(mine)
+        marks, keep = [], []
+        for a, why in mine:
+            if why is None:
+                n += 1
+                marks.append(f"[image {n}]")
+                keep.append(a)
+            elif isinstance(why, tuple):
+                marks.append(f"[file left out: {why[1]}]")
+            else:
+                marks.append(f"[image left out: {why}]")
+        bits = (m.get("content") or "").split(IMG)
+        out = bits[0]
+        for j, bit in enumerate(bits[1:]):
+            out += (marks[j] if j < len(marks) else "") + bit
+        if len(marks) > len(bits) - 1:  # its place in the text was lost: say it at the end
+            out = "\n".join(x for x in [out] + marks[len(bits) - 1:] if x)
+        m["content"] = out
+        if keep:
+            m["attachments"] = keep
+        else:
+            m.pop("attachments", None)
+    return msgs
+
+
+def attachments(msgs: list[dict]) -> list[dict]:
+    """Every picture in a trace, in the order its numbers go."""
+    return [a for m in msgs for a in m.get("attachments") or []]
+
+
+def without_pictures(msgs: list[dict]) -> list[dict]:
+    """The same messages with the pictures' bytes taken off, for anything that reads text."""
+    return [{k: v for k, v in m.items() if k != "attachments"} for m in msgs]
+
+
+KEEP_IMAGES = True  # --no-images turns this off for one run
+
+
+def pictures_aside(text: str) -> tuple[str, dict]:
+    """(a trace with its pictures' bytes taken off, the bytes). Megabytes of base64 would
+    slow a search down, and a name can turn up in them by chance, so anything that
+    searches or edits a trace's text does it on the first and gives pictures_back the second."""
+    lines, held = text.split("\n"), {}
+    for i, ln in enumerate(lines):
+        if '"attachments"' not in ln:
+            continue
+        try:
+            row = json.loads(ln)
+        except ValueError:
+            continue
+        m = row.get("message") if isinstance(row, dict) else None
+        if isinstance(m, dict) and isinstance(m.get("attachments"), list):
+            held[i] = m["attachments"]
+            m["attachments"] = [{k: v for k, v in a.items() if k != "data"} if isinstance(a, dict) else a for a in held[i]]
+            lines[i] = json.dumps(row, ensure_ascii=False)
+    return "\n".join(lines), held
+
+
+def count_pictures(text: str) -> int:
+    """How many pictures a trace in the shared format carries."""
+    n = 0
+    for ln in text.split("\n"):
+        if '"attachments"' in ln:
+            try:
+                att = (json.loads(ln).get("message") or {}).get("attachments")
+            except (ValueError, AttributeError):
+                continue
+            n += sum(1 for a in att if isinstance(a, dict) and not a.get("left_out")) if isinstance(att, list) else 0
+    return n
+
+
+def pictures_back(text: str, held: dict) -> str:
+    lines = text.split("\n")
+    for i, att in held.items():
+        row = json.loads(lines[i])
+        row["message"]["attachments"] = att
+        lines[i] = json.dumps(row, ensure_ascii=False)
+    return "\n".join(lines)
+
+
+def picture_folder(cleaned: str) -> str:
+    return re.sub(r"\.cleaned\.jsonl$", "", cleaned) + ".images"
+
+
+_PICTURE_FILE = re.compile(r"\d+\.(?:png|jpg|gif|webp)")
+
+
+def pictures_out(text: str, cleaned: str) -> tuple[str, str | None]:
+    """Take a cleaned trace's pictures out into files beside it, 1.png, 2.jpg and so on,
+    by their numbers. The cleaned file stays text a person or an agent can read, and
+    the pictures can be looked at. Deleting one of the files leaves that picture out
+    of the upload. Returns (the text that goes in the file, the folder or None)."""
+    folder = picture_folder(cleaned)
+    if os.path.isdir(folder):
+        for f in os.listdir(folder):
+            if _PICTURE_FILE.fullmatch(f):
+                os.unlink(os.path.join(folder, f))
+    bare, held = pictures_aside(text)
+    if not held:
+        if os.path.isdir(folder) and not os.listdir(folder):
+            os.rmdir(folder)
+        return text, None
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    lines, n = bare.split("\n"), 0
+    for i in sorted(held):
+        row, refs = json.loads(lines[i]), []
+        for a in held[i]:
+            n += 1
+            name = f"{n}.{IMAGE_TYPES[a['type']]}"
+            fd = os.open(os.path.join(folder, name), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(base64.b64decode(a["data"]))
+            refs.append({"type": a["type"], "file": name})
+        row["message"]["attachments"] = refs
+        lines[i] = json.dumps(row, ensure_ascii=False)
+    return "\n".join(lines), folder
+
+
+def pictures_in(text: str, cleaned: str) -> str:
+    """The reverse, for upload: put the pictures' bytes back from their files. A picture
+    whose file is gone is left out, and the rest are numbered again."""
+    folder, lines, any_ = picture_folder(cleaned), text.split("\n"), False
+    for i, ln in enumerate(lines):
+        if '"file"' not in ln or '"attachments"' not in ln:
+            continue
+        try:
+            row = json.loads(ln)
+        except ValueError:
+            continue
+        m = row.get("message") if isinstance(row, dict) else None
+        if not isinstance(m, dict) or not isinstance(m.get("attachments"), list):
+            continue
+        att = []
+        for a in m["attachments"]:
+            name = a.get("file") if isinstance(a, dict) else None
+            if not isinstance(name, str) or "data" in a:
+                att.append(a)
+                continue
+            try:  # only a file this program would have written there, whatever the cleaned file says
+                if not _PICTURE_FILE.fullmatch(name):
+                    raise OSError(name)
+                with open(os.path.join(folder, name), "rb") as f:
+                    att.append({"type": a.get("type"), "data": base64.b64encode(f.read()).decode()})
+            except OSError:
+                att.append({"type": a.get("type"), "left_out": "taken out before upload"})
+        m["attachments"], lines[i], any_ = att, "", True
+        lines[i] = json.dumps(row, ensure_ascii=False)
+    if not any_:
+        return text
+    rows = _lines("\n".join(lines))
+    head = next((r for r in rows or [] if isinstance(r, dict) and r.get("type") == "session"), None)
+    if not rows or not head:
+        return text
+    msgs = finish(from_pi_or_sts(rows)[0])
+    return "\n".join([json.dumps(head, ensure_ascii=False)]
+                     + [json.dumps({"type": "message", "message": m}, ensure_ascii=False) for m in msgs]) + "\n"
 
 
 # Blocks harnesses inject into user turns: instructions files, memory, environment
@@ -421,11 +782,13 @@ def _add_anthropic(msgs, role, content, model=None, merge=False):
     plain = []
     for b in blocks:
         if isinstance(b, dict) and b.get("type") == "tool_result":
-            msgs.append(_msg("tool", _text_of(b.get("content")), toolCallId=b.get("tool_use_id")))
+            att = []
+            msgs.append(_msg("tool", _text_of(b.get("content"), att), toolCallId=b.get("tool_use_id"), attachments=att))
         else:
             plain.append(b)
     if plain:
-        m = _msg("user", _text_of(plain))
+        att = []
+        m = _msg("user", _text_of(plain, att), attachments=att)
         if m["content"]:
             msgs.append(m)
 
@@ -434,6 +797,14 @@ def from_claude_code(rows):
     msgs, model, last_id = [], None, None
     for r in rows:
         t, m = r.get("type"), r.get("message") or {}
+        if t == "user" and r.get("isMeta") and msgs and isinstance(m.get("content"), list):
+            # The harness's own rows are left out, except what it shows the model there: the
+            # pages of a PDF a tool read arrive as pictures in the row after the tool's result.
+            att = []
+            marks = _text_of([b for b in m["content"] if isinstance(b, dict) and _blob_of(b)], att)
+            if att:
+                msgs[-1]["content"] = "\n".join(x for x in [msgs[-1].get("content") or "", marks] if x)
+                msgs[-1]["attachments"] = (msgs[-1].get("attachments") or []) + att
         if t not in ("user", "assistant") or r.get("isMeta"):
             continue
         if t == "assistant":
@@ -456,7 +827,7 @@ def from_anthropic_messages(items):
 
 def _gemini_parts(msgs, role, parts, model=None):
     """Gemini API Content parts (Qwen Code records)."""
-    text, think, calls = [], [], []
+    text, think, calls, att = [], [], [], []
     for p in parts or []:
         if not isinstance(p, dict):
             continue
@@ -467,16 +838,22 @@ def _gemini_parts(msgs, role, parts, model=None):
             fr = p["functionResponse"] or {}
             resp = fr.get("response")
             out = resp.get("output", resp) if isinstance(resp, dict) else resp
-            msgs.append(_msg("tool", out if isinstance(out, str) else _args(out), toolCallId=fr.get("id")))
+            seen = []  # what the tool showed: pictures ride inside the response
+            marks = _text_of(fr.get("parts"), seen)
+            msgs.append(_msg("tool", "\n".join(x for x in [out if isinstance(out, str) else _args(out), marks] if x),
+                             toolCallId=fr.get("id"), attachments=seen))
         elif p.get("thought"):
             think.append(p.get("text", ""))
         elif "text" in p:
             text.append(p["text"])
+        elif _blob_of(p):
+            text.append(_text_of(p, att))
     if role in ("model", "assistant"):
         if text or think or calls:
-            msgs.append(_msg("assistant", "\n".join(text), reasoningContent="\n".join(think), toolCalls=calls, model=model))
+            msgs.append(_msg("assistant", "\n".join(text), reasoningContent="\n".join(think), toolCalls=calls, model=model,
+                             attachments=att))
     elif text:
-        m = _msg("user", "\n".join(text))
+        m = _msg("user", "\n".join(text), attachments=att)
         if m["content"]:
             msgs.append(m)
 
@@ -496,10 +873,27 @@ def from_qwen(rows):
 
 def from_copilot(rows):
     msgs, model = [], None
+    assets = {(r.get("data") or {}).get("assetId"): r["data"] for r in rows
+              if r.get("type") == "session.binary_asset" and isinstance(r.get("data"), dict)}
+
+    def held(items, att):  # the pictures among a message's attachments or a tool's results
+        marks, had = [], {a["data"] for a in att}
+        for x in items or []:
+            if not isinstance(x, dict):
+                continue
+            x = {**x, **{k: v for k, v in (assets.get(x.get("assetId")) or {}).items() if k in ("data", "mimeType")}}
+            blob = _blob_of(x)
+            if blob and blob[1] not in had:
+                had.add(blob[1])
+                att.append({"type": blob[0], "data": blob[1], "name": blob[2]})
+                marks.append(IMG)
+        return "\n".join(marks)
     for r in rows:
         t, d = r.get("type"), r.get("data") or {}
         if t == "user.message":
-            m = _msg("user", _text_of(d.get("content")))
+            att = []
+            marks = held(d.get("attachments"), att)
+            m = _msg("user", "\n".join(x for x in [_text_of(d.get("content")), marks] if x), attachments=att)
             if m["content"]:
                 msgs.append(m)
         elif t == "assistant.message":
@@ -510,10 +904,14 @@ def from_copilot(rows):
                              toolCalls=calls, model=d.get("model")))
         elif t == "tool.execution_complete":
             res = d.get("result") or {}
+            att = []
             out = _text_of(res.get("content") or res.get("detailedContent")) if isinstance(res, dict) else _text_of(res)
+            if isinstance(res, dict):
+                marks = held((res.get("contents") or []) + (res.get("binaryResultsForLlm") or []), att)
+                out = "\n".join(x for x in [out, marks] if x)
             if not out and d.get("error"):
                 out = "error: " + _text_of((d.get("error") or {}).get("message"))
-            msgs.append(_msg("tool", out, toolCallId=d.get("toolCallId")))
+            msgs.append(_msg("tool", out, toolCallId=d.get("toolCallId"), attachments=att))
     return msgs, model
 
 
@@ -531,7 +929,9 @@ def from_continue(obj):
             calls = [{"id": c.get("id"), "function": {"name": (c.get("function") or {}).get("name"),
                                                       "arguments": _args((c.get("function") or {}).get("arguments", ""))}}
                      for c in m.get("toolCalls") or []]
-            msg = _msg(role, _text_of(m.get("content")), reasoningContent=think if role == "assistant" else "", toolCalls=calls)
+            att = []
+            msg = _msg(role, _text_of(m.get("content"), att), reasoningContent=think if role == "assistant" else "",
+                       toolCalls=calls, attachments=att)
             if msg["content"] or calls or role == "assistant":
                 msgs.append(msg)
             think = ""
@@ -567,11 +967,15 @@ def from_codex(rows):
         if r.get("type") in ("event_msg", "session_meta", "compacted") or not isinstance(p, dict):
             continue
         t = p.get("type")
+        # With rollout_image_blobs on, Codex keeps pictures in a database of its own and leaves
+        # a stand-in picture here, with a line-level "images" list. A stand-in isn't uploaded.
+        aside = isinstance(r.get("images"), list) and bool(r["images"])
         if t == "message":
             role = p.get("role", "user")
             if role in ("developer", "system"):
                 continue  # harness system prompt, not part of the task
-            m = _msg(role, _text_of(p.get("content")))
+            att = None if aside else []
+            m = _msg(role, _text_of(p.get("content"), att), attachments=att)
             if m["content"]:
                 msgs.append(m)
         elif t == "reasoning":
@@ -590,8 +994,11 @@ def from_codex(rows):
         elif t in ("function_call_output", "custom_tool_call_output", "local_shell_call_output"):
             out = p.get("output")
             if isinstance(out, dict):
-                out = out.get("content") or out.get("output")
-            msgs.append(_msg("tool", _text_of(out), toolCallId=p.get("call_id")))
+                out = out.get("content_items") or out.get("content") or out.get("output")
+            att = None if aside else []
+            msgs.append(_msg("tool", _text_of(out, att), toolCallId=p.get("call_id"), attachments=att))
+        elif t == "image_generation_call" and isinstance(p.get("result"), str) and p["result"]:
+            msgs.append(_msg("assistant", IMG, attachments=[{"type": "image/png", "data": p["result"], "name": ""}]))
     return msgs, model
 
 
@@ -601,23 +1008,37 @@ def from_gemini(obj):
         t = m.get("type")
         model = m.get("model") or model
         if t == "user":
-            msgs.append(_msg("user", _text_of(m.get("content"))))
+            att = []
+            msgs.append(_msg("user", _text_of(m.get("content"), att), attachments=att))
         elif t in ("gemini", "model", "assistant"):
             think = "\n".join(f"{x.get('subject', '')}: {x.get('description', '')}" for x in m.get("thoughts") or [])
             calls, results = [], []
             for c in m.get("toolCalls") or []:
                 calls.append({"id": c.get("id"), "function": {"name": c.get("name"), "arguments": _args(c.get("args", {}))}})
-                res = c.get("result")
-                if isinstance(res, list):
-                    res = "\n".join(_text_of(((x.get("functionResponse") or {}).get("response") or {}).get("output")) or _text_of(x) for x in res if isinstance(x, dict))
-                results.append(_msg("tool", _text_of(res) if not isinstance(res, str) else res, toolCallId=c.get("id")))
-            msgs.append(_msg("assistant", _text_of(m.get("content")), reasoningContent=think, toolCalls=calls, model=m.get("model")))
+                res, att = c.get("result"), []
+                if isinstance(res, list):  # a picture is inside the function's response, or the part after it
+                    bits = []
+                    for x in res:
+                        if not isinstance(x, dict):
+                            continue
+                        fr = x.get("functionResponse")
+                        if isinstance(fr, dict):
+                            bits += [_text_of((fr.get("response") or {}).get("output")), _text_of(fr.get("parts"), att)]
+                        else:
+                            bits.append(_text_of(x, att))
+                    res = "\n".join(b for b in bits if b)
+                results.append(_msg("tool", _text_of(res, att) if not isinstance(res, str) else res, toolCallId=c.get("id"),
+                                    attachments=att))
+            att = []
+            msgs.append(_msg("assistant", _text_of(m.get("content"), att), reasoningContent=think, toolCalls=calls,
+                             model=m.get("model"), attachments=att))
             msgs.extend(results)
     return msgs, model
 
 
 def from_pi_or_sts(rows):
     msgs, model, harness = [], None, None
+    seen = 0  # pictures so far: the next one's marker says seen + 1
     for r in rows:
         if r.get("type") == "session":
             harness = r.get("harness")
@@ -628,10 +1049,16 @@ def from_pi_or_sts(rows):
             continue
         role = m.get("role")
         model = m.get("model") or model
-        if role in ("toolResult", "tool"):
-            msgs.append(_msg("tool", _text_of(m.get("content")), toolCallId=m.get("toolCallId")))
-            continue
+        # A trace in the shared format has its pictures beside the text, already numbered.
+        att = [a for a in m.get("attachments") or [] if isinstance(a, dict)] if isinstance(m.get("attachments"), list) else []
         content = m.get("content")
+        if att and isinstance(content, str):
+            for j in range(len(att)):
+                content = content.replace(f"[image {seen + j + 1}]", IMG, 1)
+        seen += len(att)
+        if role in ("toolResult", "tool"):
+            msgs.append(_msg("tool", _text_of(content, att), toolCallId=m.get("toolCallId"), attachments=att))
+            continue
         text, think, calls = [], [m.get("reasoningContent") or ""], list(m.get("toolCalls") or [])
         if isinstance(content, list):
             for b in content:
@@ -641,11 +1068,12 @@ def from_pi_or_sts(rows):
                 elif bt == "thinking":
                     think.append(b.get("thinking", ""))
                 else:
-                    text.append(_text_of([b]))
+                    text.append(_text_of([b], att))
         else:
-            text.append(_text_of(content))
+            text.append(_text_of(content, att))
         msgs.append(_msg(role if role in ("user", "assistant", "system") else "user", "\n".join(x for x in text if x),
-                         reasoningContent="\n".join(x for x in think if x), toolCalls=calls, model=m.get("model")))
+                         reasoningContent="\n".join(x for x in think if x), toolCalls=calls, model=m.get("model"),
+                         attachments=att))
     return msgs, model, harness
 
 
@@ -657,9 +1085,10 @@ def from_openai_messages(items):
             role = "tool"
         calls = [{"id": c.get("id"), "function": {"name": (c.get("function") or {}).get("name"), "arguments": _args((c.get("function") or {}).get("arguments", ""))}}
                  for c in m.get("tool_calls") or []]
-        msgs.append(_msg(role if role in ("user", "assistant", "system", "tool") else "user", _text_of(m.get("content")),
+        att = []
+        msgs.append(_msg(role if role in ("user", "assistant", "system", "tool") else "user", _text_of(m.get("content"), att),
                          reasoningContent=m.get("reasoning_content") or m.get("reasoning"), toolCalls=calls,
-                         toolCallId=m.get("tool_call_id")))
+                         toolCallId=m.get("tool_call_id"), attachments=att))
     return msgs, model
 
 
@@ -667,8 +1096,14 @@ def _swap(t):
     return (t[1], t[0])
 
 
-def detect_and_convert(raw: str):
-    """Return (harness, model, messages). Raises ValueError if unrecognised."""
+def detect_and_convert(raw: str, images: bool = True):
+    """Return (harness, model, messages). Raises ValueError if unrecognised.
+    images=False leaves every picture out."""
+    harness, model, msgs = _detect(raw)
+    return harness, model, finish(msgs, images)
+
+
+def _detect(raw: str):
     rows = _lines(raw, lenient=True)  # a session that's still running can end mid-line
     if rows and all(isinstance(r, dict) for r in rows):
         types = {r.get("type") for r in rows}
@@ -844,17 +1279,20 @@ def opencode_sessions(path: str, include_sub: bool = False):
     return out
 
 
-def _oc_content(c) -> str:
+def _oc_content(c, att: list | None = None) -> str:
+    """A file part with its bytes in it (a data: URL) is kept; one that only names a file is named."""
     if isinstance(c, list):
-        c = [{"type": "text", "text": f"[file: {b.get('name') or b.get('mime') or ''}]"}
-             if isinstance(b, dict) and b.get("type") == "file" else b for b in c]
-    return _text_of(c)
+        c = [{"type": "text", "text": f"[file: {b.get('name') or b.get('filename') or b.get('mime') or ''}]"}
+             if isinstance(b, dict) and b.get("type") == "file" and not (att is not None and _blob_of(b)) else b for b in c]
+    return _text_of(c, att)
 
 
-def _oc_tool_output(state: dict) -> str:
+def _oc_tool_output(state: dict, att: list | None = None) -> str:
     st = state.get("status")
     if st == "completed":
-        return _text_of(state.get("output")) if "output" in state else _oc_content(state.get("content"))
+        out = _text_of(state.get("output")) if "output" in state else _oc_content(state.get("content"), att)
+        more = _oc_content(state.get("attachments"), att) if isinstance(state.get("attachments"), list) else ""
+        return "\n".join(x for x in [out, more] if x)
     if st == "error":
         err = state.get("error")
         return "Error: " + (err.get("message", "") if isinstance(err, dict) else str(err or ""))
@@ -872,18 +1310,18 @@ def from_opencode_v1(db, sid):
         info = _j(data) or {}
         ps = parts.get(mid, [])
         if info.get("role") == "user":
-            text = []
+            text, att = [], []
             for p in ps:
                 pt = p.get("type")
                 if pt == "text" and not p.get("ignored"):
                     text.append(p.get("text", ""))
                 elif pt == "file":
-                    text.append(f"[file: {p.get('filename') or p.get('mime') or ''}]")
+                    text.append(_oc_content([p], att))
                 elif pt == "agent":
                     text.append("@" + str(p.get("name", "")))
                 elif pt == "subtask":
                     text.append(p.get("prompt", ""))
-            m = _msg("user", "\n".join(x for x in text if x))
+            m = _msg("user", "\n".join(x for x in text if x), attachments=att)
             if m["content"]:
                 msgs.append(m)
             continue
@@ -912,7 +1350,8 @@ def from_opencode_v1(db, sid):
             elif pt == "tool":
                 st = p.get("state") or {}
                 cur["calls"].append({"id": p.get("callID"), "function": {"name": p.get("tool"), "arguments": _args(st.get("input", {}))}})
-                cur["results"].append(_msg("tool", _oc_tool_output(st), toolCallId=p.get("callID")))
+                att = []
+                cur["results"].append(_msg("tool", _oc_tool_output(st, att), toolCallId=p.get("callID"), attachments=att))
         flush()
     return msgs, model
 
@@ -923,9 +1362,9 @@ def from_opencode_v2(db, sid, has_parts):
     for mid, typ, data in rows:
         d = _j(data) or {}
         if typ == "user":
-            text = [d.get("text") or ""] + [f"[file: {f.get('name') or f.get('mime') or ''}]"
-                                           for f in d.get("files") or [] if isinstance(f, dict)]
-            m = _msg("user", "\n".join(x for x in text if x))
+            att = []
+            text = [d.get("text") or ""] + [_oc_content([{**f, "type": "file"}], att) for f in d.get("files") or [] if isinstance(f, dict)]
+            m = _msg("user", "\n".join(x for x in text if x), attachments=att)
             if m["content"]:
                 msgs.append(m)
         elif typ in ("synthetic", "skill") and d.get("text"):
@@ -954,7 +1393,8 @@ def from_opencode_v2(db, sid, has_parts):
                 elif c.get("type") == "tool":
                     st = c.get("state") or {}
                     calls.append({"id": c.get("id"), "function": {"name": c.get("name"), "arguments": _args(st.get("input", {}))}})
-                    results.append(_msg("tool", _oc_tool_output(st), toolCallId=c.get("id")))
+                    att = []
+                    results.append(_msg("tool", _oc_tool_output(st, att), toolCallId=c.get("id"), attachments=att))
             if text or think or calls:
                 msgs.append(_msg("assistant", "\n".join(text), reasoningContent="\n".join(think), toolCalls=calls, model=mod))
                 msgs.extend(results)
@@ -985,13 +1425,13 @@ def goose_sessions(path: str, include_sub: bool = False):
     return out
 
 
-def _goose_result(r) -> str:
+def _goose_result(r, att: list | None = None) -> str:
     if not isinstance(r, dict):
-        return _text_of(r)
+        return _text_of(r, att)
     if r.get("status") == "error":
         return "Error: " + _text_of(r.get("error"))
     v = r.get("value")
-    return _text_of(v.get("content") if isinstance(v, dict) else v)
+    return _text_of(v.get("content") if isinstance(v, dict) else v, att)
 
 
 def from_goose(path: str, sid: str):
@@ -1007,7 +1447,7 @@ def from_goose(path: str, sid: str):
     for role, cj, meta in rows:
         if (_j(meta) or {}).get("agentVisible") is False:  # shown in the app, never sent to the model
             continue
-        text, think, calls = [], [], []
+        text, think, calls, att = [], [], [], []
         for b in _j(cj) or []:
             bt = b.get("type") if isinstance(b, dict) else None
             if bt == "text":
@@ -1017,7 +1457,7 @@ def from_goose(path: str, sid: str):
             elif bt == "redactedThinking":
                 think.append("[redacted thinking]")
             elif bt == "image":
-                text.append("[image]")
+                text.append(_text_of([b], att))
             elif bt == "document":
                 text.append(f"[document: {b.get('name') or b.get('mimeType', '')}]")
             elif bt == "toolRequest":
@@ -1026,13 +1466,14 @@ def from_goose(path: str, sid: str):
                 calls.append({"id": b.get("id"), "function": {"name": (v or {}).get("name"),
                                                               "arguments": _args((v or {}).get("arguments", {}))}})
             elif bt == "toolResponse":
-                msgs.append(_msg("tool", _goose_result(b.get("toolResult")), toolCallId=b.get("id")))
+                seen = []
+                msgs.append(_msg("tool", _goose_result(b.get("toolResult"), seen), toolCallId=b.get("id"), attachments=seen))
         if role == "assistant":
             if text or think or calls:
                 msgs.append(_msg("assistant", "\n".join(x for x in text if x), reasoningContent="\n".join(think),
-                                 toolCalls=calls, model=model))
+                                 toolCalls=calls, model=model, attachments=att))
         else:
-            m = _msg("user", "\n".join(x for x in text if x))
+            m = _msg("user", "\n".join(x for x in text if x), attachments=att)
             if m["content"]:
                 msgs.append(m)
     return msgs, model
@@ -1079,7 +1520,15 @@ def from_cursor(path: str, cid: str):
     msgs = []
     for b in bubbles:
         if b.get("type") == 1:
-            m = _msg("user", b.get("text") or "")
+            att = []
+            for im in b.get("images") or []:  # still on disk where it was attached from, or it's gone
+                try:
+                    with open(im["path"], "rb") as f:
+                        raw = f.read(MAX_IMAGE + 1)
+                    att.append({"type": image_kind(raw) or "", "data": base64.b64encode(raw).decode(), "name": ""})
+                except (OSError, KeyError, TypeError):
+                    continue
+            m = _msg("user", "\n".join([b.get("text") or ""] + [IMG] * len(att)), attachments=att)
             if m["content"]:
                 msgs.append(m)
             continue
@@ -1112,8 +1561,9 @@ def from_cursor(path: str, cid: str):
             val = _j(res) if isinstance(res, str) and res[:1] in "{[" else res
             if isinstance(val, dict) and isinstance(val.get("contents"), str):
                 val = val["contents"]
-            out = (_text_of(val) or (res if isinstance(res, str) else _args(res))) if res else ""
-            msgs.append(_msg("tool", out or f"[{tf.get('status') or 'no result'}]", toolCallId=call["id"]))
+            att = []
+            out = (_text_of(val, att) or (res if isinstance(res, str) else _args(res))) if res else ""
+            msgs.append(_msg("tool", out or f"[{tf.get('status') or 'no result'}]", toolCallId=call["id"], attachments=att))
     return msgs, model
 
 
@@ -1221,7 +1671,9 @@ def from_cursor_cli(path: str, sid: str = ""):
         if role == "user":
             text = _text_of([b for b in blocks if isinstance(b, dict) and b.get("type") == "text"])
             q = _USER_QUERY.findall(text)  # the typed request; the rest is machine details
-            m2 = _msg("user", "\n".join(q) if q else text)
+            att = []
+            marks = _text_of([b for b in blocks if isinstance(b, dict) and b.get("type") in ("image", "file") and _blob_of(b)], att)
+            m2 = _msg("user", "\n".join(x for x in ["\n".join(q) if q else text, marks] if x), attachments=att)
             if m2["content"]:
                 msgs.append(m2)
         elif role == "assistant":
@@ -1243,8 +1695,9 @@ def from_cursor_cli(path: str, sid: str = ""):
                     out = b.get("result", b.get("output"))
                     if isinstance(out, dict) and "value" in out:
                         out = out["value"]
-                    msgs.append(_msg("tool", out if isinstance(out, str) else _text_of(out) or _args(out),
-                                     toolCallId=b.get("toolCallId")))
+                    att = []
+                    msgs.append(_msg("tool", out if isinstance(out, str) else _text_of(out, att) or _args(out),
+                                     toolCallId=b.get("toolCallId"), attachments=att))
     return msgs, model
 
 
@@ -1275,7 +1728,7 @@ def sqlite_harness(path: str):
     return None
 
 
-def from_sqlite(ref: str):
+def from_sqlite(ref: str, images: bool = True):
     """(harness, model, messages, title) for "<database>#<session id>", or a
     database that holds a single session."""
     path, _, sid = ref.partition("#")
@@ -1289,7 +1742,7 @@ def from_sqlite(ref: str):
             raise ValueError(f"{path} holds {len(found)} sessions; run `commontraces list` and pick one by number")
         sid = next(iter(found))
     msgs, model = conv(path, sid)
-    return harness, model, msgs, found.get(sid, "")
+    return harness, model, finish(msgs, images), found.get(sid, "")
 
 
 # ---------------------------------------------------------------------------
@@ -1364,19 +1817,20 @@ def _is_sqlite(path: str) -> bool:
         return False
 
 
-def prep(path: str, use_model: bool) -> tuple[str, Redactor, str]:
+def prep(path: str, use_model: bool, images: bool | None = None) -> tuple[str, Redactor, str]:
+    images = KEEP_IMAGES if images is None else images
     if _is_sqlite(path):
-        harness, model, msgs, _title = from_sqlite(path)
+        harness, model, msgs, _title = from_sqlite(path, images)
     else:
         with open(path, encoding="utf-8", errors="replace") as f:
             raw = f.read()
-        harness, model, msgs = detect_and_convert(raw)
+        harness, model, msgs = detect_and_convert(raw, images)
     if not msgs:
         raise SystemExit(f"{path}: no messages found")
     sts = to_sts(harness, model, msgs)  # convert first: drops cwd, ids, metadata
     red = Redactor()
     out = red.apply_structured(sts)
-    if use_model:
+    if use_model:  # neither reads a picture's bytes (see PACKED)
         out = red.apply_values(out, model_values(out), "privacy-filter")
     red.original = sts  # for the privacy check, which needs what the rules replaced
     return out, red, harness
@@ -1391,7 +1845,7 @@ def prep(path: str, use_model: bool) -> tuple[str, Redactor, str]:
 # it asks the network is whether the project's repo page is public, and
 # COMMONTRACES_OFFLINE=1 turns that off.
 # ---------------------------------------------------------------------------
-CHECK_VERSION = 5  # bump when the check changes, so cached results are redone
+CHECK_VERSION = 6  # bump when the check changes, so cached results are redone
 FREE_MAIL = {"gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "yahoo.com", "icloud.com",
              "me.com", "proton.me", "protonmail.com", "fastmail.com", "aol.com", "gmx.com", "hey.com", "qq.com",
              "163.com", "users.noreply.github.com", "noreply.github.com", "github.com", "anthropic.com", "openai.com",
@@ -1648,6 +2102,10 @@ def privacy_check(text: str, folder: str | None = None, cache: dict | None = Non
             domains.add(dom)
     if domains:
         add("company", 2, f"you typed an email address at {some(domains)}")
+    pics = count_pictures(text)
+    if pics:  # a screenshot can show anything, and no rule reads one: never low until someone has looked
+        add("pictures", 2, f"it has {pics} picture{'' if pics == 1 else 's'}, which the rules can't read: look at "
+                           f"{'it' if pics == 1 else 'each one'}, or leave {'it' if pics == 1 else 'them'} out with --no-images")
     level = "high" if score >= 5 else "medium" if score >= 2 else "low"
     return {"level": level, "score": score, "reasons": reasons}
 
@@ -1733,8 +2191,8 @@ def short_dir(folder: str | None) -> str:
     return "~" + folder[len(HOME):] if folder == HOME or folder.startswith((HOME + "/", HOME + os.sep)) else folder
 
 
-def _summary_text(path: str) -> tuple[str, str, int]:
-    """(converted text, first user message, message count). The text is as it was typed,
+def _summary_text(path: str) -> tuple[str, str, int, int]:
+    """(converted text, first user message, message count, pictures). The text is as it was typed,
     for the privacy check. The first message is what lists show, to people and to
     agents, so keys and emails in it are replaced as they would be on upload."""
     if _is_sqlite(path):
@@ -1745,7 +2203,7 @@ def _summary_text(path: str) -> tuple[str, str, int]:
     first = next((m.get("content") for m in msgs if m.get("role") == "user"
                   and isinstance(m.get("content"), str) and m["content"].strip()), "") or ""
     first = Redactor().apply_rules(re.sub(r"\s+", " ", first).strip()[:400])
-    return to_sts(harness, model, msgs), first[:100], len(msgs)
+    return to_sts(harness, model, without_pictures(msgs)), first[:100], len(msgs), len(attachments(msgs))
 
 
 def session_info(path: str, check: bool = True, cache: dict | None = None) -> dict:
@@ -1761,8 +2219,8 @@ def session_info(path: str, check: bool = True, cache: dict | None = None) -> di
     info = {"stamp": stamp, "folder": session_folder(path)}
     if check:
         try:
-            text, first, n = _summary_text(path)
-            info.update(first=first, messages=n, cleaned_bytes=len(text),
+            text, first, n, pics = _summary_text(path)
+            info.update(first=first, messages=n, cleaned_bytes=len(text), images=pics,
                         privacy=privacy_check(text, info["folder"], cache, local=True))
         except (ValueError, OSError, sqlite3.Error, KeyError, TypeError) as e:
             info.update(first="", messages=0, privacy={"level": "unknown", "score": 0,
@@ -1863,12 +2321,12 @@ def sessions(include_sub: bool = False, limit: int | None = 50, check: bool = Tr
                 if progress:
                     progress(checked)
                 info = session_info(p, check=True, cache=cache)
-            too_big = (info.get("cleaned_bytes") or 0) > MAX_UPLOAD
+            too_big = (info.get("cleaned_bytes") or 0) > MAX_TEXT
             if levels and _risk_word(info.get("privacy"), too_big) not in levels:
                 continue
             out.append({"n": n, "harness": h, "path": p, "bytes": size, "folder": info.get("folder"),
                         "first": info.get("first", ""), "messages": info.get("messages"),
-                        "cleaned_bytes": info.get("cleaned_bytes"), "too_big": too_big,
+                        "cleaned_bytes": info.get("cleaned_bytes"), "too_big": too_big, "images": info.get("images") or 0,
                         "privacy": info.get("privacy"), "modified": mtime})
     finally:  # keep what was checked, even if you stop it halfway
         save_cache(cache)
@@ -1888,7 +2346,6 @@ def _age(t: float) -> str:
 # Talking to the site: config, login (device flow), upload, publish.
 # ---------------------------------------------------------------------------
 DEFAULT_SITE = "https://commontraces.org"
-MAX_UPLOAD = 10 * 1024 * 1024  # the site's limit for one trace
 
 
 def config_path() -> pathlib.Path:
@@ -2134,7 +2591,9 @@ def prepare(target: str, use_model: bool = False, include_sub: bool = False, out
     if path.endswith(".cleaned.jsonl") and os.path.exists(path):
         with open(path, encoding="utf-8") as f:
             text = f.read()
-        dest, by, harness, original, redacted = path, {}, "cleaned file", text, []
+        image_dir = picture_folder(path) if os.path.isdir(picture_folder(path)) else None
+        text = pictures_in(text, path)  # the pictures are files beside it; one you deleted stays out
+        dest, by, harness, original, redacted = path, {}, "cleaned file", pictures_aside(text)[0], []
         # The folder and the repos it touched still count after you've edited the file:
         # a private repo stays private.
         source, folder, repos = ((made.get(os.path.abspath(path)) or [path, None]) + [[]])[:3]
@@ -2147,9 +2606,10 @@ def prepare(target: str, use_model: bool = False, include_sub: bool = False, out
         for x in red.findings:
             by[x["label"].lower()] = by.get(x["label"].lower(), 0) + 1
         dest = out or str(cache_dir() / (default_name(path) + ".cleaned.jsonl"))
+        on_disk, image_dir = pictures_out(text, dest) if dest.endswith(".cleaned.jsonl") else (text, None)
         fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
+            f.write(on_disk)
         made[os.path.abspath(dest)] = [path, folder, repos]
     left = sorted({h["line"] for h in scan_secrets(text)})
     msgs = [r["message"] for r in _lines(text) or [] if isinstance(r, dict) and isinstance(r.get("message"), dict)]
@@ -2161,11 +2621,14 @@ def prepare(target: str, use_model: bool = False, include_sub: bool = False, out
     privacy = privacy_check(original, folder, cache, repos=repos)
     save_cache(cache)
     size = len(text.encode())
+    words = size - sum(len(a.get("data") or "") for a in attachments(msgs))  # everything but the pictures
     return {"path": dest, "source": source, "harness": harness, "replaced": by, "secret_lines": left,
-            "messages": len(msgs), "bytes": size, "suggested_title": title, "folder": folder,
+            "messages": len(msgs), "bytes": size, "text_bytes": words, "suggested_title": title, "folder": folder,
             "privacy": privacy, "text": text, "redacted": redacted,
+            "images": len(attachments(msgs)), "image_dir": image_dir if attachments(msgs) else None,
+            "left_out": sum(len(LEFT_OUT.findall(m.get("content") or "")) for m in msgs),
             # a turn is one thing the person asked; tokens are an estimate (see thanks)
-            "turns": sum(1 for m in msgs if m.get("role") == "user"), "tokens": size // 4,
+            "turns": sum(1 for m in msgs if m.get("role") == "user"), "tokens": words // 4,
             "not_a_session": not_a_session(session_text(msgs))}
 
 
@@ -2452,7 +2915,7 @@ def upload_one(site: str, tok: str, target: str, *, title: str | None = None, no
     r = prepare(target, model, include_sub)
     folder, pv = r["folder"], r["privacy"]
     res = {"path": r["path"], "source": r["source"], "harness": r["harness"], "replaced": r["replaced"],
-           "privacy": pv, "folder": folder, "uploaded": False}
+           "privacy": pv, "folder": folder, "uploaded": False, "images": r["images"], "image_dir": r["image_dir"]}
 
     def stop(why):
         res["stopped"] = why
@@ -2461,10 +2924,13 @@ def upload_one(site: str, tok: str, target: str, *, title: str | None = None, no
         + (", ".join(f"{k} {v}" for k, v in sorted(r["replaced"].items())) or "nothing"))
     out(f"The cleaned copy is at {r['path']}")
     out(f"Privacy check: {pv['level']}" + "".join(f"\n  - {x['why']}" for x in pv["reasons"]))
+    if r["images"]:
+        out(f"Its {r['images']} picture{'' if r['images'] == 1 else 's'}: {r['image_dir']}"
+            + (f" ({r['left_out']} more left out)" if r["left_out"] else ""))
     if r["secret_lines"]:
         return stop(f"lines {r['secret_lines']} of {r['path']} still look like secrets; edit the file and upload it again")
-    if r["bytes"] > MAX_UPLOAD:
-        return stop(f"it's {r['bytes'] / 1e6:.0f} MB after cleaning, and the site takes traces up to {MAX_UPLOAD // 2 ** 20} MB")
+    if r["text_bytes"] > MAX_TEXT or r["bytes"] > MAX_UPLOAD:
+        return stop(f"it's {r['text_bytes'] / 1e6:.0f} MB of text after cleaning, and the site takes traces up to {MAX_TEXT // 2 ** 20} MB")
     if r["not_a_session"]:
         return stop(f"this doesn't read like an agent session: {r['not_a_session']}")
     if folder and not folder_allowed(folder) and not force:
@@ -2546,7 +3012,7 @@ def rows_for(targets: list[str], include_sub: bool = False) -> list[dict]:
         harness, when = known.get(path) or ("file", when)
         rows.append({"n": int(t) if t.isdigit() else None, "harness": harness, "path": path, "folder": info.get("folder"),
                      "first": info.get("first", ""), "privacy": info.get("privacy"), "modified": when,
-                     "too_big": (info.get("cleaned_bytes") or 0) > MAX_UPLOAD})
+                     "too_big": (info.get("cleaned_bytes") or 0) > MAX_TEXT})
     save_cache(cache)
     return rows
 
@@ -2573,13 +3039,13 @@ def upload_batch(site: str, tok: str, rows: list[dict], *, interactive: bool, ye
                 show(i)
             info = session_info(r["path"], check=True, cache=cache)
             r.update(first=info.get("first", ""), privacy=info.get("privacy"),
-                     too_big=(info.get("cleaned_bytes") or 0) > MAX_UPLOAD)
+                     too_big=(info.get("cleaned_bytes") or 0) > MAX_TEXT)
     clear()
     save_cache(cache)
     skip = {}
     for r in rows:
         if r.get("too_big"):
-            skip[r["path"]] = f"it's over {MAX_UPLOAD // 2 ** 20} MB once cleaned, which is more than the site takes"
+            skip[r["path"]] = f"it's over {MAX_TEXT // 2 ** 20} MB of text once cleaned, which is more than the site takes"
         elif (r.get("privacy") or {}).get("level") == "high" and not force:
             skip[r["path"]] = "the privacy check says high; upload it by itself if it's fine to share"
     todo = [r for r in rows if r["path"] not in skip]
@@ -2592,7 +3058,7 @@ def upload_batch(site: str, tok: str, rows: list[dict], *, interactive: bool, ye
             print(f"Leaving out {_and(high)}: rated high. `commontraces check {high[0]}` says why, and "
                   f"`commontraces upload {high[0]}` uploads one after asking you.")
         if big:
-            print(f"Leaving out {_and(big)}: over {MAX_UPLOAD // 2 ** 20} MB once cleaned.")
+            print(f"Leaving out {_and(big)}: over {MAX_TEXT // 2 ** 20} MB of text once cleaned.")
         if not todo:
             print("Nothing left to upload.")
             return [{"source": r["path"], "uploaded": False, "stopped": skip[r["path"]]} for r in rows]
@@ -2743,7 +3209,7 @@ def tui(site: str, include_sub: bool = False) -> int:
                     r = pending[0]
                     info = session_info(r["path"], check=True, cache=cache)
                     r.update(first=info.get("first", ""), privacy=info.get("privacy"), messages=info.get("messages"),
-                             too_big=(info.get("cleaned_bytes") or 0) > MAX_UPLOAD)
+                             too_big=(info.get("cleaned_bytes") or 0) > MAX_TEXT)
                     if not any(x.get("privacy") is None for x in rows[top:top + body]):
                         save_cache(cache)
                     continue
@@ -3381,6 +3847,7 @@ def main(argv=None):
     p.add_argument("--model", action="store_true", help="also run openai/privacy-filter locally")
     p.add_argument("--all", action="store_true", help="count subagent runs, as `list --all` does")
     p.add_argument("-o", "--out", help="where to write the cleaned file (default: the commontraces cache folder)")
+    p.add_argument("--no-images", action="store_true", help="leave the session's pictures out")
     p.add_argument("--json", **J)
     u = sub.add_parser("upload", help="scrub, check and upload sessions as private drafts")
     u.add_argument("targets", nargs="*", help="numbers from `list` (3, or 3-8 for a range), files, or .cleaned.jsonl "
@@ -3392,6 +3859,7 @@ def main(argv=None):
     u.add_argument("--notes", default="")
     u.add_argument("--outcome", choices=["worked", "partly", "failed", "unsure"], default="unsure")
     u.add_argument("--model", action="store_true", help="also run openai/privacy-filter locally")
+    u.add_argument("--no-images", action="store_true", help="leave the sessions' pictures out")
     u.add_argument("--all", action="store_true", help="count subagent runs, as `list --all` does")
     u.add_argument("-y", "--yes", action="store_true", help="don't stop to ask before uploading the draft")
     u.add_argument("--force", action="store_true", help="upload even if the privacy check says high or the folder is excluded")
@@ -3433,6 +3901,9 @@ def main(argv=None):
             return 0
     site = site_of(a.site)
     as_json = getattr(a, "json", False)
+    if getattr(a, "no_images", False):
+        global KEEP_IMAGES
+        KEEP_IMAGES = False
     try:
         return run(a, site)
     except SiteError as e:
@@ -3568,7 +4039,7 @@ def run(a, site: str) -> int:
         print("\nprivacy: how likely a session is to hold company or personal information. "
               "`commontraces check <n>` says why.")
         if any(r.get("too_big") for r in rows):
-            print(f"too big: over {MAX_UPLOAD // 2 ** 20} MB once cleaned, which is more than the site takes.")
+            print(f"too big: over {MAX_TEXT // 2 ** 20} MB of text once cleaned, which is more than the site takes.")
         return 0
     if a.cmd == "check":
         path = resolve(a.target)

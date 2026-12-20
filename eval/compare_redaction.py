@@ -91,22 +91,8 @@ def m_rules(text):
     return r.apply_rules(text), [f["label"] for f in r.findings]
 
 
-_pf = None
-
-
 def pf_values(text):
-    global _pf
-    from transformers import pipeline
-    if _pf is None:
-        _pf = pipeline("token-classification", model="openai/privacy-filter", aggregation_strategy="simple", device="cpu")
-    vals = []
-    for i in range(0, len(text), 6000):
-        part = text[i:i + 6200]
-        for e in _pf(part):
-            lab = ct.MODEL_LABELS.get(e.get("entity_group", ""))
-            if lab and lab != "DATE" and e["score"] >= 0.85:
-                vals.append((part[e["start"]:e["end"]], lab))
-    return vals
+    return ct.model_values(text)  # the cli's own step, so this measures what `--model` does
 
 
 def m_pf(text):
