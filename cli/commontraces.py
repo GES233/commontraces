@@ -1700,11 +1700,195 @@ def from_cursor_cli(path: str, sid: str = ""):
     return msgs, model
 
 
+# Google Antigravity (agy) -----------------------------------------------------
+# ~/.gemini/antigravity-cli/conversations/<id>.db holds one conversation. `steps` has
+# a row for each thing that happened, in order, and its `step_payload` is a protobuf.
+# The field numbers come from agy 1.6's own conversations and the message
+# descriptors in its binary:
+#   a step      1 type, 4 status, 5 metadata {4 tool call {1 id}, 12 execution id},
+#               31 error {1, 2, 3 its text}
+#   type 14     what the person sent: 19 {2 the text, 3 the same in parts {1 text}, 9 media}
+#   type 15     the model's turn: 20 {1 text, 3 thinking, 5 thinking withheld,
+#               7 tool calls {1 id, 2 name, 3 arguments as JSON}, 20 media}
+#   type 132    a tool's result: 140 {2 {1 text, 4 media}}
+#   type 101    a note put into the conversation: 114 {2 {1 heading}, 4 {3 sender, 4 text}, 6 media}
+#   media       1 type, 2 the bytes, or 5 a copy under brain/<id>/, 23 {1 sha256}, 25 the file it came from
+# `trajectory_metadata_blob` has the folder (7) and, for a subagent's conversation,
+# its parent's id (5). `executor_metadata` has each turn's model (9 execution id,
+# 10 {1 {28 name}}). The harness's prompt, its reminders, its own error notes (type
+# 17) and its summaries of earlier turns (type 23) are left out. The app's folder,
+# ~/.gemini/antigravity/conversations, is looked in too, for databases of this shape.
+def _agy(buf) -> dict:
+    """One protobuf message as {field number: [values]}."""
+    out = {}
+    if isinstance(buf, (bytes, bytearray, memoryview)):
+        for k, v in _proto_fields(bytes(buf)) or []:
+            out.setdefault(k, []).append(v)
+    return out
+
+
+def _agy_get(msg: dict, *path):
+    """The first value down a path of field numbers, or None."""
+    for i, k in enumerate(path):
+        v = (msg.get(k) or [None])[0]
+        if v is None or i == len(path) - 1:
+            return v
+        msg = _agy(v)
+
+
+def _agy_str(msg: dict, *path) -> str:
+    v = _agy_get(msg, *path)
+    return v.decode("utf-8", "replace") if isinstance(v, bytes) else ""
+
+
+def _agy_path(uri: str) -> str:
+    return urllib.request.url2pathname(uri[7:]) if uri.startswith("file://") else uri
+
+
+def _agy_meta(db) -> dict:
+    row = db.execute("select data from trajectory_metadata_blob limit 1").fetchone()
+    return _agy(row[0]) if row else {}
+
+
+def antigravity_sessions(path: str, include_sub: bool = False):
+    try:
+        db = _open_db(path)
+        try:
+            meta = _agy_meta(db)
+            steps = db.execute("select count(*) from steps").fetchone()[0]
+            depth = _agy_get(meta, 17)
+            sub = bool(_agy_str(meta, 5)) or (isinstance(depth, int) and depth > 0)
+            if "parent_references" in _tables(db):
+                sub = sub or db.execute("select 1 from parent_references limit 1").fetchone() is not None
+        finally:
+            db.close()
+    except sqlite3.Error:
+        return []
+    if not steps or (sub and not include_sub):
+        return []
+    mtime = os.path.getmtime(path)
+    try:
+        mtime = max(mtime, os.path.getmtime(path + "-wal"))  # where a running conversation's newest steps are
+    except OSError:
+        pass
+    return [(mtime, "", "", os.path.getsize(path))]
+
+
+def antigravity_folder(path: str) -> str | None:
+    """The workspace an Antigravity conversation ran in."""
+    try:
+        db = _open_db(path)
+        try:
+            meta = _agy_meta(db)
+        finally:
+            db.close()
+    except sqlite3.Error:
+        return None
+    return _agy_path(_agy_str(meta, 7) or _agy_str(meta, 1, 1)) or None
+
+
+def _agy_media(buf, root: str, att: list) -> str:
+    """What stands in the text for one piece of media. A picture's bytes go to att. They are
+    in the conversation, or in the copy agy keeps beside it under brain/<id>/, or failing
+    that in a file that still has the sha256 the conversation recorded. No other file is
+    read, whatever path the conversation names."""
+    m = _agy(buf)
+    kind = _agy_str(m, 1)
+    if kind and not kind.startswith("image/"):
+        return f"[file left out: {kind}]"
+    raw = _agy_get(m, 2)
+    raw = raw[:MAX_IMAGE + 1] if isinstance(raw, bytes) else b""
+    sha = _agy_str(m, 23, 1).lower()
+    places = [_agy_str(m, 5)]
+    if sha and not raw:
+        cas = os.path.join(glob.escape(root), "media_cas", "cas")
+        places += [_agy_str(m, 25)] + glob.glob(os.path.join(cas, sha + "*")) + glob.glob(os.path.join(cas, "*", sha + "*"))
+    for n, p in enumerate(places):
+        if raw:
+            break
+        try:
+            p = os.path.realpath(_agy_path(p))
+            agys = n == 0 and os.path.normcase(p).startswith(os.path.normcase(os.path.realpath(root)) + os.sep)
+            if not (agys or sha):
+                continue
+            with open(p, "rb") as f:
+                found = f.read(MAX_IMAGE + 1)
+        except (OSError, ValueError):
+            continue
+        if agys or hashlib.sha256(found).hexdigest() == sha:
+            raw = found
+    if not raw:
+        return "[image]"
+    att.append({"type": image_kind(raw) or "", "data": base64.b64encode(raw).decode(), "name": ""})
+    return IMG
+
+
+def from_antigravity(path: str, sid: str = ""):
+    db = _open_db(path)
+    try:
+        meta, tables = _agy_meta(db), _tables(db)
+        models, model = {}, None
+        if "executor_metadata" in tables:
+            for (data,) in db.execute("select data from executor_metadata"):
+                e = _agy(data)
+                if _agy_str(e, 10, 1, 28):
+                    models[_agy_str(e, 9)] = _agy_str(e, 10, 1, 28)
+        if not models and "gen_metadata" in tables:  # a turn still running has no executor row yet
+            for (data,) in db.execute("select data from gen_metadata order by idx"):
+                g = _agy(data)
+                model = _agy_str(g, 3, 28) or _agy_str(g, 1, 22) or _agy_str(g, 1, 19) or model
+        rows = db.execute("select step_type, status, step_payload from steps order by idx").fetchall()
+    finally:
+        db.close()
+    root = os.path.dirname(os.path.dirname(os.path.abspath(path)))
+    parent = _agy_str(meta, 5)
+    msgs = []
+    for typ, status, payload in rows:
+        step, att = _agy(payload), []
+        md = _agy(_agy_get(step, 5))
+        if typ == 14:
+            u = _agy(_agy_get(step, 19))
+            text = _agy_str(u, 2) or "\n".join(_agy_str(_agy(i), 1) for i in u.get(3, [])) or _agy_str(u, 1)
+            pics = [_agy_media(m, root, att) for m in u.get(9, [])] + ["[image]"] * len(u.get(5, []))
+            m = _msg("user", "\n".join(x for x in [text] + pics if x), attachments=att)
+            if m["content"]:
+                msgs.append(m)
+        elif typ == 15:
+            r = _agy(_agy_get(step, 20))
+            calls = [{"id": _agy_str(c, 1), "function": {"name": _agy_str(c, 2), "arguments": _agy_str(c, 3) or _agy_str(c, 4) or "{}"}}
+                     for c in map(_agy, r.get(7, []))]
+            think = (_agy_str(r, 3) or _agy_str(r, 16)).rstrip() or ("[redacted thinking]" if _agy_get(r, 5) else "")
+            text = "\n".join(x for x in [_agy_str(r, 1) or _agy_str(r, 8)] + [_agy_media(m, root, att) for m in r.get(20, [])] if x)
+            mod = models.get(_agy_str(md, 12))
+            model = mod or model
+            if text or think or calls:
+                msgs.append(_msg("assistant", text, reasoningContent=think, toolCalls=calls, model=mod, attachments=att))
+        elif typ == 101:
+            s = _agy(_agy_get(step, 114))
+            sender, text = _agy_str(s, 4, 3), _agy_str(s, 4, 4)
+            if not text:
+                continue  # a reminder from the harness, not a message from an agent or a task
+            pics = [_agy_media(m, root, att) for m in s.get(6, [])]
+            if parent and sender == parent:  # a subagent is given its task by its parent, as a person would
+                msgs.append(_msg("user", "\n".join([text] + pics), attachments=att))
+            else:  # a subagent's reply, or a background task that finished
+                head = _agy_str(s, 2, 1)
+                msgs.append(_msg("system", "\n".join(([head + ":"] if head else []) + [text] + pics), attachments=att))
+        elif _agy_str(md, 4, 1):  # a tool's result: type 132 for every tool agy 1.6 has
+            res, err = _agy(_agy_get(step, 140, 2)), _agy(_agy_get(step, 31))
+            text = _agy_str(res, 1) or _agy_str(err, 3) or _agy_str(err, 2) or _agy_str(err, 1)
+            out = "\n".join(x for x in [text] + [_agy_media(m, root, att) for m in res.get(4, [])] if x)
+            how = {6: "canceled", 7: "error", 12: "interrupted"}.get(status, "no result")
+            msgs.append(_msg("tool", out or f"[{how}]", toolCallId=_agy_str(md, 4, 1), attachments=att))
+    return msgs, model
+
+
 SQLITE = {  # harness: (sessions in a database, converter)
     "cursor": (cursor_sessions, from_cursor),
     "cursor-cli": (cursor_cli_sessions, from_cursor_cli),
     "opencode": (opencode_sessions, from_opencode),
     "goose": (goose_sessions, from_goose),
+    "antigravity": (antigravity_sessions, from_antigravity),
 }
 
 
@@ -1724,6 +1908,8 @@ def sqlite_harness(path: str):
         return "opencode"
     if {"sessions", "messages"} <= t:
         return "goose"
+    if {"trajectory_meta", "steps", "trajectory_metadata_blob"} <= t:
+        return "antigravity"
     return None
 
 
@@ -1779,6 +1965,7 @@ SQLITE_SOURCES = {
         f"{HOME}/Library/Application Support/Block/goose/sessions/sessions.db",
         f"{_APPDATA}/Block/goose/data/sessions/sessions.db",
         f"{_APPDATA}/Block/goose/sessions/sessions.db"],
+    "antigravity": [f"{HOME}/.gemini/antigravity-cli/conversations/*.db", f"{HOME}/.gemini/antigravity/conversations/*.db"],
 }
 
 
@@ -2115,6 +2302,8 @@ _DIR_KEY = re.compile(r'"(?:cwd|working_dir|workingDirectory|workspaceRoot|proje
 def session_folder(ref: str) -> str | None:
     """The project folder a session ran in, if the harness records it."""
     db, _, sid = ref.partition("#")
+    if not sid and _is_sqlite(db) and sqlite_harness(db) == "antigravity":
+        return antigravity_folder(db)
     if sid and _is_sqlite(db):
         try:
             con = _open_db(db)

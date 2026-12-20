@@ -184,7 +184,7 @@ def test_prep_and_list(tmp_path, monkeypatch):
     test_goose(tmp_path)
     p = str(tmp_path / "sessions.db")
     monkeypatch.setitem(ct.SQLITE_SOURCES, "goose", [p])
-    for k in ("cursor", "cursor-cli", "opencode"):
+    for k in ("cursor", "cursor-cli", "opencode", "antigravity"):
         monkeypatch.setitem(ct.SQLITE_SOURCES, k, [])
     monkeypatch.setattr(ct, "SOURCES", {})
     found = ct.discover()
