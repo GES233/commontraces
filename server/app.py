@@ -360,19 +360,20 @@ def trace_src(it, filename: str | None = None) -> str:
 # ---------------------------------------------------------------------------
 # pages
 # ---------------------------------------------------------------------------
+HOME_LATEST = 5  # traces under "Latest contributions" on the home page; the rest are at /browse
+
+
 @app.get("/", response_class=HTMLResponse)
 def front(request: Request, p: int = 1):
+    if p > 1:
+        return RedirectResponse(f"/browse?p={p}", 302)  # the home page had pages of its own once
     with db() as c:
-        rows = c.execute(item_row_sql("i.published is not null and i.dead=0")).fetchall()
-        now = time.time()
-        # Recent traces rise, and feedback keeps them up a little longer.
-        rows = sorted(rows, key=lambda r: -(r["n_comments"] + 1) / ((now - r["published"]) / 3600 + 2) ** 1.5)
         # The home page is the same for everyone, logged in or not: what this is and how to
-        # contribute, then the traces. The steps you've done are ticked.
+        # contribute, with the steps you've done ticked, then the latest few traces.
+        rows = c.execute(item_row_sql("i.published is not null and i.dead=0") + f" order by i.published desc limit {HOME_LATEST + 1}").fetchall()
         me = current_user(request, c)
-        steps = start_steps(c, me) if me else None
-        return render(request, "list.html", c, items=rows[(p - 1) * 30:p * 30], page=p, more=len(rows) > p * 30,
-                      start=(p - 1) * 30, contribute=p == 1, steps=steps)
+        return render(request, "list.html", c, items=rows[:HOME_LATEST], page=1, more=len(rows) > HOME_LATEST, start=0,
+                      contribute=True, steps=start_steps(c, me) if me else None)
 
 
 @app.get("/new")

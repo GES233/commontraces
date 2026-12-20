@@ -30,7 +30,7 @@
 {% endif %}
 <h1>{{ it.title }}</h1>
 <div class="meta">
-  {{ ago(it.published or it.created) }}{% if owner and not draft %} · yours (only you see this){% endif %}
+  {{ ago(it.published or it.created) }}{% if owner and not draft %} · yours{% endif %}
   {% if it.kind == 'trace' %} | {{ it.harness }}{% if it.model %} · {{ it.model }}{% endif %} · {{ it.n_msgs }} steps{% endif %}
   {% if it.outcome != 'unsure' %} | <span class="o-{{ it.outcome }}">{{ it.outcome }}</span>{% endif %}
   | <a href="/item/{{ it.id }}.jsonl">download</a>

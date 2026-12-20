@@ -39,8 +39,18 @@ def test_flow():
     # the introduction and the steps there, and the list by itself is at /browse
     home = a.get("/").text
     assert "<h1>Contribute your agent logs to accelerate open-source LLM development.</h1>" in home
-    assert "Contribute your own traces" in home and "fix a bug" in home
-    assert "<h1>Contribute your agent logs" not in a.get("/browse").text and "<h1>Contribute your agent logs" not in a.get("/?p=2").text
+    assert "Contribute your own traces" in home
+    assert "<h1>Contribute your agent logs" not in a.get("/browse").text
+    # under the steps it lists the latest few, newest first, and says when the newest one came in
+    assert re.search(r'<h2 id="latest">Latest contributions <span class="when">\((just now|1 minute ago)\)</span></h2>', home)
+    latest = home.split('<h2 id="latest">')[1]
+    assert latest.count('<a href="/item/') == 2 * min(A.HOME_LATEST, latest.count("<li>")) and "fix a bug" in latest
+    assert latest.count("<li>") <= A.HOME_LATEST and "· yours</div>" in latest
+    # the home page had pages of its own once: those go to the full list
+    assert a.get("/?p=2", follow_redirects=False).headers["location"] == "/browse?p=2"
+    # on the trace's own page its owner sees "yours", and nobody else does
+    assert " · yours" in a.get(f"/item/{iid}").text
+    assert "only you see this" not in a.get(f"/item/{iid}").text and "yours" not in b.get(f"/item/{iid}").text
     # the page used to be called "new", and the tab for the data says "download"
     assert b.get("/new", follow_redirects=False).headers["location"] == "/browse"
     assert b.get("/download", follow_redirects=False).headers["location"] == "/download-data"
@@ -445,12 +455,12 @@ def test_publish_anonymously():
     assert row["user_id"] is None and row["anonymous"] == 1
     assert row["published"] % 3600 == 0 and row["created"] == row["published"]     # no exact time to match against
     # it's public, and nothing ties it to anna: not her page, her counts, the download, or "yours"
-    assert "anonymous one" in b.get("/").text and b.get(f"/item/{iid}").status_code == 200
+    assert "anonymous one" in b.get("/browse").text and b.get(f"/item/{iid}").status_code == 200
     mine = a.get("/user/anna").text
     # ... except a bare count: she shared one. Its turns and tokens aren't added to hers,
     # or the totals could be matched against the public traces to find it
     assert "anonymous one" not in mine and "1 trace, 1 of them anonymously" in mine and "0 turns and about 0 tokens" in mine
-    assert "yours" not in a.get(f"/item/{iid}").text and "yours" not in a.get("/").text
+    assert "yours" not in a.get(f"/item/{iid}").text and "yours" not in a.get("/browse").text
     line = [json.loads(l) for l in b.get("/data/index.jsonl").text.splitlines() if "anonymous one" in l][0]
     assert "author" not in line and "anna" not in json.dumps(line)
     me = a.get("/api/me").json()
