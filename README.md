@@ -17,8 +17,8 @@ The installer uses [uv](https://docs.astral.sh/uv/) if you have it, and plain Py
 
 ## What happens to a session
 
-1. **It's cleaned on your machine.** Rules replace keys, tokens, emails and the like. Then a privacy model, also on your machine, replaces the names and addresses it's sure of. No session is sent to us or to any other service to be cleaned or checked.
-2. **You review it, or your agent does.** The cli writes the cleaned file, and beside it a short file that says what was replaced and what the model wasn't sure about.
+1. **It's cleaned on your machine.** Rules replace keys, tokens, emails and the like. If you install the privacy model, it runs next, also on your machine, and replaces the names and addresses it's sure of. No session is sent to us or to any other service to be cleaned or checked.
+2. **You review it, or your agent does.** The cli writes the cleaned file, and beside it a short file that says what was replaced and what the model wasn't sure about. Pictures are saved as files to look at too.
 3. **It's uploaded as a private draft.** Only you can see it. Drafts are deleted after 24 hours.
 4. **You publish it.** From then on it's public domain, and copies people have downloaded can't be pulled back. It's never shown with your name, and you can publish it with no record that it was yours.
 
@@ -32,7 +32,7 @@ Paste this into Claude Code, Codex or any other agent:
 Help me share my coding-agent sessions on https://commontraces.org. Read https://commontraces.org/skill.md first. Pick sessions that are safe to share, with nothing personal, confidential or otherwise sensitive in them, and wait for my OK on your list before you upload anything.
 ```
 
-The agent shows you which sessions it would share and waits. Then it cleans each one, reads the cleaned file, takes out what the cleaning missed, and saves private drafts. It publishes nothing unless you tell it to.
+The agent shows you which sessions it would share and waits. For each one you approve, it reads the cleaned file and takes out private details it spots before saving a private draft. It publishes nothing unless you tell it to.
 
 `commontraces setup` gives Claude Code and Codex the same steps as a skill, plus an MCP server, so you can just ask them to share a session.
 
