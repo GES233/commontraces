@@ -453,15 +453,20 @@ def _blob_of(b: dict) -> tuple[str, str, str] | None:
     src = b.get("source")
     if isinstance(src, dict) and isinstance(src.get("data"), str) and src.get("type", "base64") == "base64":  # Anthropic
         return str(src.get("media_type") or ""), src["data"], name
-    for k in ("image_url", "imageUrl", "url", "image"):  # OpenAI, Codex, Continue, OpenCode: a data: URL
+    for k in ("image_url", "imageUrl", "url", "uri", "image"):  # OpenAI, Codex, Continue, OpenCode: a data: URL
         u = b.get(k)
-        u = u.get("url") if isinstance(u, dict) else u
+        u = u.get("url") if isinstance(u, dict) and "url" in u else u
         if isinstance(u, str) and u.startswith("data:") and ";base64," in u[:120]:
             return u[5:u.index(";")], u[u.index(",") + 1:], name
+        if isinstance(u, dict) and u.get("__type") == "Uint8Array" and isinstance(u.get("hex"), str):  # Cursor CLI
+            try:
+                return str(b.get("mimeType") or b.get("mediaType") or ""), base64.b64encode(bytes.fromhex(u["hex"])).decode(), name
+            except ValueError:
+                return None
     inline = b.get("inlineData") or b.get("inline_data")  # Gemini
     if isinstance(inline, dict) and isinstance(inline.get("data"), str):
         return str(inline.get("mimeType") or inline.get("mime_type") or ""), inline["data"], name
-    kind = b.get("mimeType") or b.get("mime_type") or b.get("media_type") or b.get("mime")  # pi, Goose, MCP tools
+    kind = b.get("mimeType") or b.get("mime_type") or b.get("media_type") or b.get("mediaType") or b.get("mime")  # pi, Goose, Cline, MCP tools
     if isinstance(b.get("data"), str) and isinstance(kind, str) and "/" in kind:
         return kind, b["data"], name
     return None
@@ -519,6 +524,9 @@ def finish(msgs: list[dict], images: bool = True) -> list[dict]:
     for s in slots:
         a = s[0]
         kind, data = str(a.get("type") or ""), a.get("data")
+        if a.get("left_out"):  # its owner took it out (see pictures_in)
+            s[1] = str(a["left_out"])[:80]
+            continue
         if not images:
             s[1] = "pictures are turned off"
             continue
@@ -590,25 +598,124 @@ def without_pictures(msgs: list[dict]) -> list[dict]:
 KEEP_IMAGES = True  # --no-images turns this off for one run
 
 
-def save_pictures(cleaned: str, msgs: list[dict]) -> str | None:
-    """Write a cleaned trace's pictures as files beside it, named by their numbers, so a
-    person or an agent can look at them before anything is uploaded. Returns the folder."""
-    folder = re.sub(r"\.cleaned\.jsonl$", "", cleaned) + ".images"
+def pictures_aside(text: str) -> tuple[str, dict]:
+    """(a trace with its pictures' bytes taken off, the bytes). Megabytes of base64 would
+    slow a search down, and a name can turn up in them by chance, so anything that
+    searches or edits a trace's text does it on the first and gives pictures_back the second."""
+    lines, held = text.split("\n"), {}
+    for i, ln in enumerate(lines):
+        if '"attachments"' not in ln:
+            continue
+        try:
+            row = json.loads(ln)
+        except ValueError:
+            continue
+        m = row.get("message") if isinstance(row, dict) else None
+        if isinstance(m, dict) and isinstance(m.get("attachments"), list):
+            held[i] = m["attachments"]
+            m["attachments"] = [{k: v for k, v in a.items() if k != "data"} if isinstance(a, dict) else a for a in held[i]]
+            lines[i] = json.dumps(row, ensure_ascii=False)
+    return "\n".join(lines), held
+
+
+def count_pictures(text: str) -> int:
+    """How many pictures a trace in the shared format carries."""
+    n = 0
+    for ln in text.split("\n"):
+        if '"attachments"' in ln:
+            try:
+                att = (json.loads(ln).get("message") or {}).get("attachments")
+            except (ValueError, AttributeError):
+                continue
+            n += sum(1 for a in att if isinstance(a, dict) and not a.get("left_out")) if isinstance(att, list) else 0
+    return n
+
+
+def pictures_back(text: str, held: dict) -> str:
+    lines = text.split("\n")
+    for i, att in held.items():
+        row = json.loads(lines[i])
+        row["message"]["attachments"] = att
+        lines[i] = json.dumps(row, ensure_ascii=False)
+    return "\n".join(lines)
+
+
+def picture_folder(cleaned: str) -> str:
+    return re.sub(r"\.cleaned\.jsonl$", "", cleaned) + ".images"
+
+
+_PICTURE_FILE = re.compile(r"\d+\.(?:png|jpg|gif|webp)")
+
+
+def pictures_out(text: str, cleaned: str) -> tuple[str, str | None]:
+    """Take a cleaned trace's pictures out into files beside it, 1.png, 2.jpg and so on,
+    by their numbers. The cleaned file stays text a person or an agent can read, and
+    the pictures can be looked at. Deleting one of the files leaves that picture out
+    of the upload. Returns (the text that goes in the file, the folder or None)."""
+    folder = picture_folder(cleaned)
     if os.path.isdir(folder):
         for f in os.listdir(folder):
-            if re.fullmatch(r"\d+\.(png|jpg|gif|webp)", f):
+            if _PICTURE_FILE.fullmatch(f):
                 os.unlink(os.path.join(folder, f))
-    pics = attachments(msgs)
-    if not pics:
+    bare, held = pictures_aside(text)
+    if not held:
         if os.path.isdir(folder) and not os.listdir(folder):
             os.rmdir(folder)
-        return None
+        return text, None
     os.makedirs(folder, mode=0o700, exist_ok=True)
-    for n, a in enumerate(pics, 1):
-        fd = os.open(os.path.join(folder, f"{n}.{IMAGE_TYPES[a['type']]}"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "wb") as f:
-            f.write(base64.b64decode(a["data"]))
-    return folder
+    lines, n = bare.split("\n"), 0
+    for i in sorted(held):
+        row, refs = json.loads(lines[i]), []
+        for a in held[i]:
+            n += 1
+            name = f"{n}.{IMAGE_TYPES[a['type']]}"
+            fd = os.open(os.path.join(folder, name), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(base64.b64decode(a["data"]))
+            refs.append({"type": a["type"], "file": name})
+        row["message"]["attachments"] = refs
+        lines[i] = json.dumps(row, ensure_ascii=False)
+    return "\n".join(lines), folder
+
+
+def pictures_in(text: str, cleaned: str) -> str:
+    """The reverse, for upload: put the pictures' bytes back from their files. A picture
+    whose file is gone is left out, and the rest are numbered again."""
+    folder, lines, any_ = picture_folder(cleaned), text.split("\n"), False
+    for i, ln in enumerate(lines):
+        if '"file"' not in ln or '"attachments"' not in ln:
+            continue
+        try:
+            row = json.loads(ln)
+        except ValueError:
+            continue
+        m = row.get("message") if isinstance(row, dict) else None
+        if not isinstance(m, dict) or not isinstance(m.get("attachments"), list):
+            continue
+        att = []
+        for a in m["attachments"]:
+            name = a.get("file") if isinstance(a, dict) else None
+            if not isinstance(name, str) or "data" in a:
+                att.append(a)
+                continue
+            try:  # only a file this program would have written there, whatever the cleaned file says
+                if not _PICTURE_FILE.fullmatch(name):
+                    raise OSError(name)
+                with open(os.path.join(folder, name), "rb") as f:
+                    att.append({"type": a.get("type"), "data": base64.b64encode(f.read()).decode()})
+            except OSError:
+                att.append({"type": a.get("type"), "left_out": "taken out before upload"})
+        m["attachments"], lines[i], any_ = att, "", True
+        lines[i] = json.dumps(row, ensure_ascii=False)
+    if not any_:
+        return text
+    rows = _lines("\n".join(lines))
+    head = next((r for r in rows or [] if isinstance(r, dict) and r.get("type") == "session"), None)
+    if not rows or not head:
+        return text
+    msgs = finish(from_pi_or_sts(rows)[0])
+    return "\n".join([json.dumps(head, ensure_ascii=False)]
+                     + [json.dumps({"type": "message", "message": m}, ensure_ascii=False) for m in msgs]) + "\n"
 
 
 # Blocks harnesses inject into user turns: instructions files, memory, environment
@@ -689,6 +796,14 @@ def from_claude_code(rows):
     msgs, model, last_id = [], None, None
     for r in rows:
         t, m = r.get("type"), r.get("message") or {}
+        if t == "user" and r.get("isMeta") and msgs and isinstance(m.get("content"), list):
+            # The harness's own rows are left out, except what it shows the model there: the
+            # pages of a PDF a tool read arrive as pictures in the row after the tool's result.
+            att = []
+            marks = _text_of([b for b in m["content"] if isinstance(b, dict) and _blob_of(b)], att)
+            if att:
+                msgs[-1]["content"] = "\n".join(x for x in [msgs[-1].get("content") or "", marks] if x)
+                msgs[-1]["attachments"] = (msgs[-1].get("attachments") or []) + att
         if t not in ("user", "assistant") or r.get("isMeta"):
             continue
         if t == "assistant":
@@ -711,7 +826,7 @@ def from_anthropic_messages(items):
 
 def _gemini_parts(msgs, role, parts, model=None):
     """Gemini API Content parts (Qwen Code records)."""
-    text, think, calls = [], [], []
+    text, think, calls, att = [], [], [], []
     for p in parts or []:
         if not isinstance(p, dict):
             continue
@@ -722,16 +837,22 @@ def _gemini_parts(msgs, role, parts, model=None):
             fr = p["functionResponse"] or {}
             resp = fr.get("response")
             out = resp.get("output", resp) if isinstance(resp, dict) else resp
-            msgs.append(_msg("tool", out if isinstance(out, str) else _args(out), toolCallId=fr.get("id")))
+            seen = []  # what the tool showed: pictures ride inside the response
+            marks = _text_of(fr.get("parts"), seen)
+            msgs.append(_msg("tool", "\n".join(x for x in [out if isinstance(out, str) else _args(out), marks] if x),
+                             toolCallId=fr.get("id"), attachments=seen))
         elif p.get("thought"):
             think.append(p.get("text", ""))
         elif "text" in p:
             text.append(p["text"])
+        elif _blob_of(p):
+            text.append(_text_of(p, att))
     if role in ("model", "assistant"):
         if text or think or calls:
-            msgs.append(_msg("assistant", "\n".join(text), reasoningContent="\n".join(think), toolCalls=calls, model=model))
+            msgs.append(_msg("assistant", "\n".join(text), reasoningContent="\n".join(think), toolCalls=calls, model=model,
+                             attachments=att))
     elif text:
-        m = _msg("user", "\n".join(text))
+        m = _msg("user", "\n".join(text), attachments=att)
         if m["content"]:
             msgs.append(m)
 
@@ -751,10 +872,27 @@ def from_qwen(rows):
 
 def from_copilot(rows):
     msgs, model = [], None
+    assets = {(r.get("data") or {}).get("assetId"): r["data"] for r in rows
+              if r.get("type") == "session.binary_asset" and isinstance(r.get("data"), dict)}
+
+    def held(items, att):  # the pictures among a message's attachments or a tool's results
+        marks, had = [], {a["data"] for a in att}
+        for x in items or []:
+            if not isinstance(x, dict):
+                continue
+            x = {**x, **{k: v for k, v in (assets.get(x.get("assetId")) or {}).items() if k in ("data", "mimeType")}}
+            blob = _blob_of(x)
+            if blob and blob[1] not in had:
+                had.add(blob[1])
+                att.append({"type": blob[0], "data": blob[1], "name": blob[2]})
+                marks.append(IMG)
+        return "\n".join(marks)
     for r in rows:
         t, d = r.get("type"), r.get("data") or {}
         if t == "user.message":
-            m = _msg("user", _text_of(d.get("content")))
+            att = []
+            marks = held(d.get("attachments"), att)
+            m = _msg("user", "\n".join(x for x in [_text_of(d.get("content")), marks] if x), attachments=att)
             if m["content"]:
                 msgs.append(m)
         elif t == "assistant.message":
@@ -765,10 +903,14 @@ def from_copilot(rows):
                              toolCalls=calls, model=d.get("model")))
         elif t == "tool.execution_complete":
             res = d.get("result") or {}
+            att = []
             out = _text_of(res.get("content") or res.get("detailedContent")) if isinstance(res, dict) else _text_of(res)
+            if isinstance(res, dict):
+                marks = held((res.get("contents") or []) + (res.get("binaryResultsForLlm") or []), att)
+                out = "\n".join(x for x in [out, marks] if x)
             if not out and d.get("error"):
                 out = "error: " + _text_of((d.get("error") or {}).get("message"))
-            msgs.append(_msg("tool", out, toolCallId=d.get("toolCallId")))
+            msgs.append(_msg("tool", out, toolCallId=d.get("toolCallId"), attachments=att))
     return msgs, model
 
 
@@ -786,7 +928,9 @@ def from_continue(obj):
             calls = [{"id": c.get("id"), "function": {"name": (c.get("function") or {}).get("name"),
                                                       "arguments": _args((c.get("function") or {}).get("arguments", ""))}}
                      for c in m.get("toolCalls") or []]
-            msg = _msg(role, _text_of(m.get("content")), reasoningContent=think if role == "assistant" else "", toolCalls=calls)
+            att = []
+            msg = _msg(role, _text_of(m.get("content"), att), reasoningContent=think if role == "assistant" else "",
+                       toolCalls=calls, attachments=att)
             if msg["content"] or calls or role == "assistant":
                 msgs.append(msg)
             think = ""
@@ -822,11 +966,14 @@ def from_codex(rows):
         if r.get("type") in ("event_msg", "session_meta", "compacted") or not isinstance(p, dict):
             continue
         t = p.get("type")
+        # With rollout_image_blobs on, Codex keeps pictures in a database of its own and leaves
+        # a stand-in picture here, with a line-level "images" list. A stand-in isn't uploaded.
+        aside = isinstance(r.get("images"), list) and bool(r["images"])
         if t == "message":
             role = p.get("role", "user")
             if role in ("developer", "system"):
                 continue  # harness system prompt, not part of the task
-            att = []
+            att = None if aside else []
             m = _msg(role, _text_of(p.get("content"), att), attachments=att)
             if m["content"]:
                 msgs.append(m)
@@ -847,8 +994,10 @@ def from_codex(rows):
             out = p.get("output")
             if isinstance(out, dict):
                 out = out.get("content_items") or out.get("content") or out.get("output")
-            att = []
+            att = None if aside else []
             msgs.append(_msg("tool", _text_of(out, att), toolCallId=p.get("call_id"), attachments=att))
+        elif t == "image_generation_call" and isinstance(p.get("result"), str) and p["result"]:
+            msgs.append(_msg("assistant", IMG, attachments=[{"type": "image/png", "data": p["result"], "name": ""}]))
     return msgs, model
 
 
@@ -858,23 +1007,37 @@ def from_gemini(obj):
         t = m.get("type")
         model = m.get("model") or model
         if t == "user":
-            msgs.append(_msg("user", _text_of(m.get("content"))))
+            att = []
+            msgs.append(_msg("user", _text_of(m.get("content"), att), attachments=att))
         elif t in ("gemini", "model", "assistant"):
             think = "\n".join(f"{x.get('subject', '')}: {x.get('description', '')}" for x in m.get("thoughts") or [])
             calls, results = [], []
             for c in m.get("toolCalls") or []:
                 calls.append({"id": c.get("id"), "function": {"name": c.get("name"), "arguments": _args(c.get("args", {}))}})
-                res = c.get("result")
-                if isinstance(res, list):
-                    res = "\n".join(_text_of(((x.get("functionResponse") or {}).get("response") or {}).get("output")) or _text_of(x) for x in res if isinstance(x, dict))
-                results.append(_msg("tool", _text_of(res) if not isinstance(res, str) else res, toolCallId=c.get("id")))
-            msgs.append(_msg("assistant", _text_of(m.get("content")), reasoningContent=think, toolCalls=calls, model=m.get("model")))
+                res, att = c.get("result"), []
+                if isinstance(res, list):  # a picture is inside the function's response, or the part after it
+                    bits = []
+                    for x in res:
+                        if not isinstance(x, dict):
+                            continue
+                        fr = x.get("functionResponse")
+                        if isinstance(fr, dict):
+                            bits += [_text_of((fr.get("response") or {}).get("output")), _text_of(fr.get("parts"), att)]
+                        else:
+                            bits.append(_text_of(x, att))
+                    res = "\n".join(b for b in bits if b)
+                results.append(_msg("tool", _text_of(res, att) if not isinstance(res, str) else res, toolCallId=c.get("id"),
+                                    attachments=att))
+            att = []
+            msgs.append(_msg("assistant", _text_of(m.get("content"), att), reasoningContent=think, toolCalls=calls,
+                             model=m.get("model"), attachments=att))
             msgs.extend(results)
     return msgs, model
 
 
 def from_pi_or_sts(rows):
     msgs, model, harness = [], None, None
+    seen = 0  # pictures so far: the next one's marker says seen + 1
     for r in rows:
         if r.get("type") == "session":
             harness = r.get("harness")
@@ -889,7 +1052,9 @@ def from_pi_or_sts(rows):
         att = [a for a in m.get("attachments") or [] if isinstance(a, dict)] if isinstance(m.get("attachments"), list) else []
         content = m.get("content")
         if att and isinstance(content, str):
-            content = MARKER.sub(IMG, content, count=len(att))
+            for j in range(len(att)):
+                content = content.replace(f"[image {seen + j + 1}]", IMG, 1)
+        seen += len(att)
         if role in ("toolResult", "tool"):
             msgs.append(_msg("tool", _text_of(content, att), toolCallId=m.get("toolCallId"), attachments=att))
             continue
@@ -919,9 +1084,10 @@ def from_openai_messages(items):
             role = "tool"
         calls = [{"id": c.get("id"), "function": {"name": (c.get("function") or {}).get("name"), "arguments": _args((c.get("function") or {}).get("arguments", ""))}}
                  for c in m.get("tool_calls") or []]
-        msgs.append(_msg(role if role in ("user", "assistant", "system", "tool") else "user", _text_of(m.get("content")),
+        att = []
+        msgs.append(_msg(role if role in ("user", "assistant", "system", "tool") else "user", _text_of(m.get("content"), att),
                          reasoningContent=m.get("reasoning_content") or m.get("reasoning"), toolCalls=calls,
-                         toolCallId=m.get("tool_call_id")))
+                         toolCallId=m.get("tool_call_id"), attachments=att))
     return msgs, model
 
 
@@ -1112,17 +1278,20 @@ def opencode_sessions(path: str, include_sub: bool = False):
     return out
 
 
-def _oc_content(c) -> str:
+def _oc_content(c, att: list | None = None) -> str:
+    """A file part with its bytes in it (a data: URL) is kept; one that only names a file is named."""
     if isinstance(c, list):
-        c = [{"type": "text", "text": f"[file: {b.get('name') or b.get('mime') or ''}]"}
-             if isinstance(b, dict) and b.get("type") == "file" else b for b in c]
-    return _text_of(c)
+        c = [{"type": "text", "text": f"[file: {b.get('name') or b.get('filename') or b.get('mime') or ''}]"}
+             if isinstance(b, dict) and b.get("type") == "file" and not (att is not None and _blob_of(b)) else b for b in c]
+    return _text_of(c, att)
 
 
-def _oc_tool_output(state: dict) -> str:
+def _oc_tool_output(state: dict, att: list | None = None) -> str:
     st = state.get("status")
     if st == "completed":
-        return _text_of(state.get("output")) if "output" in state else _oc_content(state.get("content"))
+        out = _text_of(state.get("output")) if "output" in state else _oc_content(state.get("content"), att)
+        more = _oc_content(state.get("attachments"), att) if isinstance(state.get("attachments"), list) else ""
+        return "\n".join(x for x in [out, more] if x)
     if st == "error":
         err = state.get("error")
         return "Error: " + (err.get("message", "") if isinstance(err, dict) else str(err or ""))
@@ -1140,18 +1309,18 @@ def from_opencode_v1(db, sid):
         info = _j(data) or {}
         ps = parts.get(mid, [])
         if info.get("role") == "user":
-            text = []
+            text, att = [], []
             for p in ps:
                 pt = p.get("type")
                 if pt == "text" and not p.get("ignored"):
                     text.append(p.get("text", ""))
                 elif pt == "file":
-                    text.append(f"[file: {p.get('filename') or p.get('mime') or ''}]")
+                    text.append(_oc_content([p], att))
                 elif pt == "agent":
                     text.append("@" + str(p.get("name", "")))
                 elif pt == "subtask":
                     text.append(p.get("prompt", ""))
-            m = _msg("user", "\n".join(x for x in text if x))
+            m = _msg("user", "\n".join(x for x in text if x), attachments=att)
             if m["content"]:
                 msgs.append(m)
             continue
@@ -1180,7 +1349,8 @@ def from_opencode_v1(db, sid):
             elif pt == "tool":
                 st = p.get("state") or {}
                 cur["calls"].append({"id": p.get("callID"), "function": {"name": p.get("tool"), "arguments": _args(st.get("input", {}))}})
-                cur["results"].append(_msg("tool", _oc_tool_output(st), toolCallId=p.get("callID")))
+                att = []
+                cur["results"].append(_msg("tool", _oc_tool_output(st, att), toolCallId=p.get("callID"), attachments=att))
         flush()
     return msgs, model
 
@@ -1191,9 +1361,9 @@ def from_opencode_v2(db, sid, has_parts):
     for mid, typ, data in rows:
         d = _j(data) or {}
         if typ == "user":
-            text = [d.get("text") or ""] + [f"[file: {f.get('name') or f.get('mime') or ''}]"
-                                           for f in d.get("files") or [] if isinstance(f, dict)]
-            m = _msg("user", "\n".join(x for x in text if x))
+            att = []
+            text = [d.get("text") or ""] + [_oc_content([{**f, "type": "file"}], att) for f in d.get("files") or [] if isinstance(f, dict)]
+            m = _msg("user", "\n".join(x for x in text if x), attachments=att)
             if m["content"]:
                 msgs.append(m)
         elif typ in ("synthetic", "skill") and d.get("text"):
@@ -1222,7 +1392,8 @@ def from_opencode_v2(db, sid, has_parts):
                 elif c.get("type") == "tool":
                     st = c.get("state") or {}
                     calls.append({"id": c.get("id"), "function": {"name": c.get("name"), "arguments": _args(st.get("input", {}))}})
-                    results.append(_msg("tool", _oc_tool_output(st), toolCallId=c.get("id")))
+                    att = []
+                    results.append(_msg("tool", _oc_tool_output(st, att), toolCallId=c.get("id"), attachments=att))
             if text or think or calls:
                 msgs.append(_msg("assistant", "\n".join(text), reasoningContent="\n".join(think), toolCalls=calls, model=mod))
                 msgs.extend(results)
@@ -1253,13 +1424,13 @@ def goose_sessions(path: str, include_sub: bool = False):
     return out
 
 
-def _goose_result(r) -> str:
+def _goose_result(r, att: list | None = None) -> str:
     if not isinstance(r, dict):
-        return _text_of(r)
+        return _text_of(r, att)
     if r.get("status") == "error":
         return "Error: " + _text_of(r.get("error"))
     v = r.get("value")
-    return _text_of(v.get("content") if isinstance(v, dict) else v)
+    return _text_of(v.get("content") if isinstance(v, dict) else v, att)
 
 
 def from_goose(path: str, sid: str):
@@ -1275,7 +1446,7 @@ def from_goose(path: str, sid: str):
     for role, cj, meta in rows:
         if (_j(meta) or {}).get("agentVisible") is False:  # shown in the app, never sent to the model
             continue
-        text, think, calls = [], [], []
+        text, think, calls, att = [], [], [], []
         for b in _j(cj) or []:
             bt = b.get("type") if isinstance(b, dict) else None
             if bt == "text":
@@ -1285,7 +1456,7 @@ def from_goose(path: str, sid: str):
             elif bt == "redactedThinking":
                 think.append("[redacted thinking]")
             elif bt == "image":
-                text.append("[image]")
+                text.append(_text_of([b], att))
             elif bt == "document":
                 text.append(f"[document: {b.get('name') or b.get('mimeType', '')}]")
             elif bt == "toolRequest":
@@ -1294,13 +1465,14 @@ def from_goose(path: str, sid: str):
                 calls.append({"id": b.get("id"), "function": {"name": (v or {}).get("name"),
                                                               "arguments": _args((v or {}).get("arguments", {}))}})
             elif bt == "toolResponse":
-                msgs.append(_msg("tool", _goose_result(b.get("toolResult")), toolCallId=b.get("id")))
+                seen = []
+                msgs.append(_msg("tool", _goose_result(b.get("toolResult"), seen), toolCallId=b.get("id"), attachments=seen))
         if role == "assistant":
             if text or think or calls:
                 msgs.append(_msg("assistant", "\n".join(x for x in text if x), reasoningContent="\n".join(think),
-                                 toolCalls=calls, model=model))
+                                 toolCalls=calls, model=model, attachments=att))
         else:
-            m = _msg("user", "\n".join(x for x in text if x))
+            m = _msg("user", "\n".join(x for x in text if x), attachments=att)
             if m["content"]:
                 msgs.append(m)
     return msgs, model
@@ -1347,7 +1519,15 @@ def from_cursor(path: str, cid: str):
     msgs = []
     for b in bubbles:
         if b.get("type") == 1:
-            m = _msg("user", b.get("text") or "")
+            att = []
+            for im in b.get("images") or []:  # still on disk where it was attached from, or it's gone
+                try:
+                    with open(im["path"], "rb") as f:
+                        raw = f.read(MAX_IMAGE + 1)
+                    att.append({"type": image_kind(raw) or "", "data": base64.b64encode(raw).decode(), "name": ""})
+                except (OSError, KeyError, TypeError):
+                    continue
+            m = _msg("user", "\n".join([b.get("text") or ""] + [IMG] * len(att)), attachments=att)
             if m["content"]:
                 msgs.append(m)
             continue
@@ -1380,8 +1560,9 @@ def from_cursor(path: str, cid: str):
             val = _j(res) if isinstance(res, str) and res[:1] in "{[" else res
             if isinstance(val, dict) and isinstance(val.get("contents"), str):
                 val = val["contents"]
-            out = (_text_of(val) or (res if isinstance(res, str) else _args(res))) if res else ""
-            msgs.append(_msg("tool", out or f"[{tf.get('status') or 'no result'}]", toolCallId=call["id"]))
+            att = []
+            out = (_text_of(val, att) or (res if isinstance(res, str) else _args(res))) if res else ""
+            msgs.append(_msg("tool", out or f"[{tf.get('status') or 'no result'}]", toolCallId=call["id"], attachments=att))
     return msgs, model
 
 
@@ -1489,7 +1670,9 @@ def from_cursor_cli(path: str, sid: str = ""):
         if role == "user":
             text = _text_of([b for b in blocks if isinstance(b, dict) and b.get("type") == "text"])
             q = _USER_QUERY.findall(text)  # the typed request; the rest is machine details
-            m2 = _msg("user", "\n".join(q) if q else text)
+            att = []
+            marks = _text_of([b for b in blocks if isinstance(b, dict) and b.get("type") in ("image", "file") and _blob_of(b)], att)
+            m2 = _msg("user", "\n".join(x for x in ["\n".join(q) if q else text, marks] if x), attachments=att)
             if m2["content"]:
                 msgs.append(m2)
         elif role == "assistant":
@@ -1511,8 +1694,9 @@ def from_cursor_cli(path: str, sid: str = ""):
                     out = b.get("result", b.get("output"))
                     if isinstance(out, dict) and "value" in out:
                         out = out["value"]
-                    msgs.append(_msg("tool", out if isinstance(out, str) else _text_of(out) or _args(out),
-                                     toolCallId=b.get("toolCallId")))
+                    att = []
+                    msgs.append(_msg("tool", out if isinstance(out, str) else _text_of(out, att) or _args(out),
+                                     toolCallId=b.get("toolCallId"), attachments=att))
     return msgs, model
 
 
@@ -1645,7 +1829,7 @@ def prep(path: str, use_model: bool, images: bool | None = None) -> tuple[str, R
     sts = to_sts(harness, model, msgs)  # convert first: drops cwd, ids, metadata
     red = Redactor()
     out = red.apply_structured(sts)
-    if use_model:
+    if use_model:  # neither reads a picture's bytes (see PACKED)
         out = red.apply_values(out, model_values(out), "privacy-filter")
     red.original = sts  # for the privacy check, which needs what the rules replaced
     return out, red, harness
@@ -1912,10 +2096,10 @@ def privacy_check(text: str, folder: str | None = None, cache: dict | None = Non
             domains.add(dom)
     if domains:
         add("company", 2, f"you typed an email address at {some(domains)}")
-    pics = len(set(MARKER.findall(everything)))
-    if pics:
-        add("pictures", 1, f"it has {pics} picture{'' if pics == 1 else 's'}, which the rules can't read: look at "
-                           f"{'it' if pics == 1 else 'each one'}")
+    pics = count_pictures(text)
+    if pics:  # a screenshot can show anything, and no rule reads one: never low until someone has looked
+        add("pictures", 2, f"it has {pics} picture{'' if pics == 1 else 's'}, which the rules can't read: look at "
+                           f"{'it' if pics == 1 else 'each one'}, or leave {'it' if pics == 1 else 'them'} out with --no-images")
     level = "high" if score >= 5 else "medium" if score >= 2 else "low"
     return {"level": level, "score": score, "reasons": reasons}
 
@@ -2401,7 +2585,9 @@ def prepare(target: str, use_model: bool = False, include_sub: bool = False, out
     if path.endswith(".cleaned.jsonl") and os.path.exists(path):
         with open(path, encoding="utf-8") as f:
             text = f.read()
-        dest, by, harness, original, redacted = path, {}, "cleaned file", text, []
+        image_dir = picture_folder(path) if os.path.isdir(picture_folder(path)) else None
+        text = pictures_in(text, path)  # the pictures are files beside it; one you deleted stays out
+        dest, by, harness, original, redacted = path, {}, "cleaned file", pictures_aside(text)[0], []
         # The folder and the repos it touched still count after you've edited the file:
         # a private repo stays private.
         source, folder, repos = ((made.get(os.path.abspath(path)) or [path, None]) + [[]])[:3]
@@ -2414,9 +2600,10 @@ def prepare(target: str, use_model: bool = False, include_sub: bool = False, out
         for x in red.findings:
             by[x["label"].lower()] = by.get(x["label"].lower(), 0) + 1
         dest = out or str(cache_dir() / (default_name(path) + ".cleaned.jsonl"))
+        on_disk, image_dir = pictures_out(text, dest) if dest.endswith(".cleaned.jsonl") else (text, None)
         fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
+            f.write(on_disk)
         made[os.path.abspath(dest)] = [path, folder, repos]
     left = sorted({h["line"] for h in scan_secrets(text)})
     msgs = [r["message"] for r in _lines(text) or [] if isinstance(r, dict) and isinstance(r.get("message"), dict)]
@@ -2432,7 +2619,7 @@ def prepare(target: str, use_model: bool = False, include_sub: bool = False, out
     return {"path": dest, "source": source, "harness": harness, "replaced": by, "secret_lines": left,
             "messages": len(msgs), "bytes": size, "text_bytes": words, "suggested_title": title, "folder": folder,
             "privacy": privacy, "text": text, "redacted": redacted,
-            "images": len(attachments(msgs)), "image_dir": save_pictures(dest, msgs),
+            "images": len(attachments(msgs)), "image_dir": image_dir if attachments(msgs) else None,
             "left_out": sum(len(LEFT_OUT.findall(m.get("content") or "")) for m in msgs),
             # a turn is one thing the person asked; tokens are an estimate (see thanks)
             "turns": sum(1 for m in msgs if m.get("role") == "user"), "tokens": words // 4,
