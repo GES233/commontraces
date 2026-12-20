@@ -1,10 +1,14 @@
 # commontraces
 
-commontraces is a crowdsourced collection of real sessions with coding agents like Claude Code and Codex: the logs already sitting on your computer. Once you publish a trace it's CC0 (public domain) for good, free for any person or organization to use.
+Use the logs sitting on your computer to help open-source LLM development.
 
-Current closed-source AI labs see an enormous number of real sessions through their own products, and can mine them for training data. The open-source community and the labs that are behind have almost none. We want to give them that data and level the playing field.
+commontraces is a crowdsourced collection of real coding agent traces. The uploaded traces are CC0 (public domain), free for any person or organization to [download and use](https://commontraces.org/data).
 
-The site is [commontraces.org](https://commontraces.org).
+Current closed-source AI labs see an enormous number of real sessions through their own products, and can mine them for training data. The open-source community and the open-weight labs have almost none. The goal of commontraces is to give them that data to level the playing field.
+
+**Privacy.** Our upload cli redacts keys and personal details locally, on your device. You can also flag sessions that shouldn't be uploaded at all using your own coding agent. You don't need an email to start contributing, and you can publish anonymously, in which case we don't store who the author was at all.
+
+The [FAQ](https://commontraces.org/faq) has more on how we protect your privacy. The site is [commontraces.org](https://commontraces.org).
 
 ```sh
 curl -fsSL https://commontraces.org/install.sh | sh      # macOS, Linux

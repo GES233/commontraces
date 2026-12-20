@@ -599,7 +599,18 @@ def test_for_search_engines():
     front = anon.get("/").text
     assert "<title>commontraces: real coding-agent traces in the public domain</title>" in front
     assert "level the playing field" in front and "Everything published here is CC0" in front
-    assert "source</a>" not in front and "open source" not in front  # only once the repository is public
+    assert "<h1>Use the logs sitting on your computer to help open-source LLM development.</h1>" in front
+    assert '<a href="/data">download and use</a>' in front and "the open-weight labs have almost none" in front
+    assert "The <a href=\"/faq\">FAQ</a> has more on how we protect your privacy.</p>" in front
+    assert "source</a>" not in front and "Code for the CLI" not in front  # only once the repository is public
+    # no search bar at the foot of the page: a link, and the box is on the search page itself
+    assert '<input name="q"' not in front and '<a href="/search">search</a>' in front
+    assert '<input name="q"' in anon.get("/search").text
+    was, A.SOURCE_OK = A.SOURCE_OK, True   # and once it's public, the code is linked
+    try:
+        assert f'Code for the CLI and service is <a href="{A.SOURCE_URL}">open-source</a>.</p>' in anon.get("/").text
+    finally:
+        A.SOURCE_OK = was
     robots = anon.get("/robots.txt").text
     assert "Disallow: /api/" in robots and "Sitemap: http://testserver/sitemap.xml" in robots
     assert f"<loc>http://testserver/item/{iid}</loc>" in anon.get("/sitemap.xml").text

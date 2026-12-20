@@ -28,9 +28,8 @@
 </header>
 <main>{% block main %}{% endblock %}</main>
 <footer>
-  <form action="/search"><input name="q" placeholder="search" size="24"></form>
   <p>Everything published here is CC0 (public domain).</p>
-  <a href="/faq">faq</a> · <a href="/data">data</a> · <a href="/install.sh">cli</a> · <a href="/skill.md">agent skill</a>{% if source_url %} · <a href="{{ source_url }}">source</a>{% endif %}
+  <a href="/search">search</a> · <a href="/faq">faq</a> · <a href="/data">data</a> · <a href="/install.sh">cli</a> · <a href="/skill.md">agent skill</a>{% if source_url %} · <a href="{{ source_url }}">source</a>{% endif %}
 </footer>
 </body>
 </html>

@@ -51,7 +51,6 @@ input, select, textarea { font: inherit; background: var(--bg); color: var(--fg)
 .cols { display: flex; gap: 48px; flex-wrap: wrap; }
 .board td { padding: 2px 10px 2px 0; } .num { text-align: right; }
 .faq h2 { margin-top: 20px; } .faq p { margin: 4px 0 10px; max-width: 680px; }
-footer form { margin-bottom: 6px; }
 form.search { margin: 4px 0 14px; }
 .contribute { background: var(--soft); padding: 4px 14px 8px; margin: 0 0 16px; }
 .contribute h2 { margin-top: 10px; }
