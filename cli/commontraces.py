@@ -454,7 +454,8 @@ def _join_tags(tokens: list[dict]) -> list[dict]:
 
 
 # Agents and models that the privacy model takes for people. Nearly every trace names one.
-NOT_PEOPLE = {"claude", "claude code", "codex", "gemini", "copilot", "cursor", "cline", "goose", "qwen", "aider", "devin",
+# Devin is left off: it is as likely a colleague's first name, and a missed name costs more.
+NOT_PEOPLE = {"claude", "claude code", "codex", "gemini", "copilot", "cursor", "cline", "goose", "qwen", "aider",
               "chatgpt", "gpt", "grok", "sonnet", "opus", "haiku", "anthropic", "openai"}
 _PAIRS = {")": "(", "]": "[", "}": "{", ">": "<"}
 _OPENERS = {v: k for k, v in _PAIRS.items()}

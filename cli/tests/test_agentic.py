@@ -601,5 +601,6 @@ def test_a_tag_loses_the_punctuation_round_it_and_agents_are_not_people(monkeypa
     assert ct.model_kept("Claude", "PERSON") and ct.model_kept("2026-01-05", "DATE") and ct.model_kept("x", "PERSON")
     assert ct.model_kept("Bash", "PERSON", {"Bash"}) and not ct.model_kept("Bashir", "PERSON", {"Bash"})
     assert not ct.model_kept("Claude Shannon", "PERSON") and not ct.model_kept("claude", "URL")
+    assert not ct.model_kept("Devin", "PERSON")   # an agent, and a first name: a missed name costs more
     out = ct.Redactor().apply_values(text, ct.model_values(text), "privacy-filter")
     assert out == "Claude asked [PERSON_1], then [PERSON_2]. See ([URL_1]) on 2026-01-05."
