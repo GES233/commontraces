@@ -4,7 +4,7 @@
 
 Methods (each skipped if its dependency is missing):
   rules           commontraces.py pattern rules
-  privacy_filter  openai/privacy-filter (transformers, CPU)
+  privacy_filter  the privacy model the cli is set to use (openai/privacy-filter by default)
   rules+pf        both
   gitleaks        gitleaks binary on PATH (secrets only)
   presidio        presidio-analyzer with spaCy
@@ -159,7 +159,7 @@ def m_gliner(text):
     return r.apply_values(text, vals, "gliner"), [v[1] for v in vals]
 
 
-METHODS = {"rules": (m_rules, None), "privacy_filter": (m_pf, "transformers"), "rules+pf": (m_rules_pf, "transformers"),
+METHODS = {"rules": (m_rules, None), "privacy_filter": (m_pf, "the model"), "rules+pf": (m_rules_pf, "the model"),
            "gitleaks": (m_gitleaks, "gitleaks"), "presidio": (m_presidio, "presidio_analyzer"), "gliner": (m_gliner, "gliner")}
 
 
@@ -168,6 +168,8 @@ def available(dep):
         return True
     if dep == "gitleaks":
         return shutil.which("gitleaks") is not None
+    if dep == "the model":  # whichever one the cli is set to use, torch or ONNX
+        return ct.model_here()
     try:
         __import__(dep)
         return True
@@ -213,7 +215,7 @@ def main():
     os.chmod(out, 0o700)
     docs = sessions(a.n, a.max_kb * 1024)
     total_mb = sum(len(d) for d in docs) / 1e6
-    print(f"{len(docs)} sessions, {total_mb:.1f} MB")
+    print(f"{len(docs)} sessions, {total_mb:.1f} MB; the privacy model is {ct.pii_model()}, replacing from {ct.model_cutoff()} up")
     planted = [plant(d) for d in docs]
     results, review = {}, []
     for name in a.methods.split(","):
