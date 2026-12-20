@@ -113,7 +113,7 @@ def digest(msgs: list[dict], title: str = "", notes: str = "", budget: int | Non
         if role == "tool":
             text = _short(text, each)
         if m.get("reasoningContent"):  # what the model thought can name private things too
-            text = f"[thinking] {_short(str(m['reasoningContent']), each)}\n{text}"
+            text = f"[the agent's reasoning] {_short(str(m['reasoningContent']), each)}\n{text}"
         out.append(f"--- step {i} ({role})\n{text}")
         for c in m.get("toolCalls") or []:
             fn = c.get("function") or c

@@ -603,7 +603,7 @@ def test_what_the_model_is_shown():
             {"role": "tool", "content": "row " * 5000 + "LAST ROW"}, {"role": "assistant", "content": "done"}]
     d = A.check.digest(msgs, "a title", "some notes", budget=2000)
     assert "Title: a title" in d and "Notes: some notes" in d and "--- step 1 (user)\nread the customers table" in d
-    assert "[calls sql] select * from customers" in d and "[thinking] they want the list" in d
+    assert "[calls sql] select * from customers" in d and "[the agent's reasoning] they want the list" in d
     assert "characters left out" in d and d.rstrip().endswith("done") and "LAST ROW" in d and len(d) < 3000
     # what people typed is never shortened to make room for tool output
     long = [{"role": "user", "content": "word " * 300}, {"role": "tool", "content": "x" * 50_000}, {"role": "assistant", "content": "k"}]

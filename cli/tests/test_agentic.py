@@ -423,7 +423,7 @@ def test_what_was_replaced_is_shown_to_you_only(tmp_path):
 
 
 def test_the_thank_you_says_how_much(tmp_path, monkeypatch):
-    assert ct.how_big(950) == "950" and ct.how_big(45_300) == "45k" and ct.how_big(1_240_000) == "1.2M"
+    assert ct.how_big(950) == "950" and ct.how_big(318) == "320" and ct.how_big(42) == "42" and ct.how_big(45_300) == "45k" and ct.how_big(1_240_000) == "1.2M"
     done = [{"uploaded": True, "turns": 300, "tokens": 1_200_000}, {"uploaded": True, "turns": 12, "tokens": 40_000},
             {"uploaded": False, "stopped": "no"}]
     assert ct.thanks(done) == "Thank you for sharing 2 traces spanning 312 turns and about 1.2M tokens!"

@@ -753,7 +753,7 @@ def session_text(msgs: list[dict]) -> str:
 def how_big(n: int) -> str:
     """A count for a sentence: 950, 45k, 1.2M."""
     if n < 1000:
-        return str(n)
+        return str(round(n, -1) if n >= 100 else n)
     if n < 1_000_000:
         return f"{round(n / 1000)}k"
     return f"{n / 1e6:.1f}M"
