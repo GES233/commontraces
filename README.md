@@ -76,7 +76,7 @@ Cleaning has two passes, and both run on your computer.
 
 **Rules.** Patterns replace API keys, tokens, private keys, cookies, passwords in URLs, emails, phone numbers, card numbers, public IPs and your username in file paths. Each value gets a placeholder like `[EMAIL_1]`, the same one every time it appears, so the trace still reads right.
 
-**The privacy model.** We trained [jonathanli/pii-trace-redactor-l6](https://huggingface.co/jonathanli/pii-trace-redactor-l6) for coding-agent traces. It reads the session after the rules and replaces the names, addresses and other personal details it's sure of. It isn't installed by default: `commontraces model install` takes about 300 MB of disk, and the cli offers this once before your first upload. It runs on a CPU. A 1 MB session took about 14 seconds on 4 cores of our test machine. The cli fetches one fixed version of the model, so a change to its repository doesn't change what runs on your machine. Without the model you get the rules alone, and the cli says so. `commontraces model use <hugging face repo or folder>` swaps in another token-classification model, saved for torch or as ONNX.
+**The privacy model.** We trained [jonathanli/pii-trace-redactor-l6](https://huggingface.co/jonathanli/pii-trace-redactor-l6) for coding-agent traces. It reads the session after the rules and replaces personal details it's sure of, such as names and addresses. It isn't installed by default: `commontraces model install` takes about 300 MB of disk, and the cli offers this once before your first upload. It runs on a CPU. A 1 MB session took about 14 seconds on 4 cores of our test machine. The cli fetches one fixed version of the model, so a change to its repository doesn't change what runs on your machine. Without the model you get the rules alone, and the cli says so. `commontraces model use <hugging face repo or folder>` swaps in another token-classification model, saved for torch or as ONNX.
 
 **What it writes.** `commontraces prep 3` leaves these side by side:
 
@@ -188,7 +188,7 @@ We planted fake secrets and personal details into 40 real coding-agent sessions 
 
 A name here is a first and last name. An address is a street with its town and postcode. The model also took out all 40 streets that had no town after them ("ship it to 606 Wexford Rd").
 
-Rules are precise but don't know what a name is. The model knows names and addresses, but a planted value is easier to find than a real one, so don't read 100% as a promise. Companies, places and links it tags stay in, since most are public, and are listed for you to check. Neither pass is perfect, so you read every trace before it goes public. The script is in [`eval/`](eval/).
+Rules are precise but don't know what a name is. The model knows names and addresses, but a planted value is easier to find than a real one, so don't read 100% as a promise. Company names, places and links the model tags stay in, since most are public, and go into the review file for you to check. Neither pass is perfect, so read every trace before you publish it. The script is in [`eval/`](eval/).
 
 To see what the model flags in your own sessions, run `uv run eval/flag_review.py`. It writes one private page per session: the session as the rules left it, every piece of text the model tagged with its label and score, and each place the cli would put a placeholder. You mark the false flags there and download the list.
 
