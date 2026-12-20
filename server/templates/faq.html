@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% block title %}faq | {{ site }}{% endblock %}
+{% from "_code.html" import code %}
 {% block main %}
 <div class="faq">
 <h2>What is this?</h2>
@@ -7,8 +8,8 @@
 <p>Current closed-source AI labs see an enormous number of real sessions through their own products, and can mine them for training data. The open-source community and the open-weight labs have almost none. We think {{ site }} is a small step towards narrowing that gap.</p>
 
 <h2>Can my agent do this for me?</h2>
-<p>Yes. Paste this prompt into any agent. It reads <a href="/skill.md">the instructions</a>, picks sessions that look safe, shows you its list and waits for your OK. <button class="link" type="button" onclick="navigator.clipboard.writeText(document.getElementById('prompt').textContent).then(() => { this.textContent = 'copied' })">copy</button></p>
-<pre class="prompt" id="prompt">{{ agent_prompt }}</pre>
+<p>Yes. Paste this prompt into any agent. It reads <a href="/skill.md">the instructions</a>, picks sessions that look safe, shows you its list and waits for your OK.</p>
+{{ code(agent_prompt, "prompt") }}
 
 <h2>Who can see what I post?</h2>
 <p>Everyone. Published traces and feedback are public domain (<a href="https://creativecommons.org/publicdomain/zero/1.0/">CC0</a>), and anyone can <a href="/data">download all of it</a>. Treat it as public the moment you press publish.</p>
@@ -80,6 +81,6 @@
 <p>Not which traces are yours. A published trace is public, but nothing on it says who shared it. Only you can see the traces you've uploaded that you didn't upload anonymously.</p>
 
 <h2>How do I get the data?</h2>
-<p>See <a href="/data">data</a>.</p>
+<p>See the <a href="/data">download</a> page.</p>
 </div>
 {% endblock %}

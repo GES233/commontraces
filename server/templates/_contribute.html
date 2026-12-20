@@ -1,12 +1,18 @@
-<ol class="steps">
-  <li class="{{ 'done' if me else '' }}">{% if me %}Make an account{% else %}<a href="/login#signup">Make an account</a>{% endif %}. No email needed.</li>
-  <li class="{{ 'done' if steps and steps.login else '' }}">Install the cli:<br>
-    <code>curl -fsSL {{ site_url }}/install.sh | sh</code><br>
-    <span class="dim">Windows PowerShell:</span> <code>irm {{ site_url }}/install.ps1 | iex</code></li>
-  <li class="{{ 'done' if steps and steps.login else '' }}">Log in: <code>commontraces login</code>.</li>
-  <li class="{{ 'done' if steps and steps.upload else '' }}">Upload: run <code>commontraces</code> and pick sessions with the arrow keys. Each one is cleaned on your machine and checked there for company and personal information, then saved here as a private draft.</li>
-  <li class="{{ 'done' if steps and steps.publish else '' }}">Read the draft and publish it. Once it's published it's public domain, and it can't be taken back.</li>
+{% from "_code.html" import code %}<ol class="steps">
+  <li class="{{ 'done' if me else '' }}"><span class="t">{% if me %}Make an account{% else %}<a href="/login#signup">Make an account</a>{% endif %}. No email needed.</span></li>
+  <li class="{{ 'done' if steps and steps.login else '' }}"><span class="t">Install the cli</span>
+    <div class="tabs">
+      <input type="radio" name="how" id="how-curl" checked><label for="how-curl">curl</label>
+      <input type="radio" name="how" id="how-uv"><label for="how-uv">uv</label>
+      <input type="radio" name="how" id="how-ps"><label for="how-ps">PowerShell</label>
+      {{ code("curl -fsSL " ~ site_url ~ "/install.sh | sh", "tab-curl") }}
+      {{ code(uv_install, "tab-uv") }}
+      {{ code("irm " ~ site_url ~ "/install.ps1 | iex", "tab-ps") }}
+    </div></li>
+  <li class="{{ 'done' if steps and steps.login else '' }}"><span class="t">Log in</span>
+    {{ code("commontraces login") }}</li>
+  <li class="{{ 'done' if steps and steps.publish else '' }}"><span class="t">Contribute</span>
+    <p>You can ask your agent. Paste this into Claude Code, Codex, Pi, or any other:</p>
+    {{ code("Help me share my coding-agent sessions on " ~ site_url ~ ", using the installed commontraces CLI. Read " ~ site_url ~ "/skill.md first. Pick sessions that are safe to share, with nothing personal, confidential or otherwise sensitive in them, and wait for my OK on your list before you upload anything.", "prompt") }}
+    <p>Or upload manually by running <code>commontraces</code> and picking the sessions you want to contribute with the arrow keys. Each session you select is redacted on your machine, then saved on our servers as a private draft. Once you publish, the trace is in the public domain.</p></li>
 </ol>
-<p>Or ask your agent. Paste this into Claude Code, Codex or any other one: <button class="link" type="button" onclick="navigator.clipboard.writeText(document.getElementById('prompt').textContent).then(() => { this.textContent = 'copied' })">copy</button></p>
-<pre class="prompt" id="prompt">{{ agent_prompt }}</pre>
-<p class="dim">Rather use the browser? <a href="/submit">Upload a file here</a>.</p>

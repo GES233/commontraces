@@ -17,7 +17,7 @@ commontraces login     # approve a code in any browser
 commontraces           # pick sessions with the keyboard and upload them as private drafts
 ```
 
-The installer uses [uv](https://docs.astral.sh/uv/) if you have it, and plain Python 3.9+ otherwise. With uv you can also run it without installing: `uvx --from https://commontraces.org/dl/commontraces-0.4.0-py3-none-any.whl commontraces`. You can also skip the cli and upload a file in the browser, where the same rules run on your computer before anything is sent.
+The installer uses [uv](https://docs.astral.sh/uv/) if you have it, and plain Python 3.9+ otherwise. With uv you can also run it without installing: `uvx --from https://commontraces.org/dl/commontraces-0.4.1-py3-none-any.whl commontraces`. You can also skip the cli and upload a file in the browser, where the same rules run on your computer before anything is sent.
 
 The cli updates itself, because an old copy has older rules for finding secrets. Once a day it asks the site which version it serves. If there's a newer one, it downloads the file and checks it against the hash from the site. It runs the new file once with the same Python before it replaces the old copy, in the background. A copy in a git checkout, or one you can't write to, doesn't update itself. `commontraces update off` stops it, and `commontraces update` does it when you say.
 
@@ -232,7 +232,7 @@ pytest cli/tests server/tests
 
 Server tests run against Postgres too if you set `DATABASE_URL`.
 
-Releases of the cli go to PyPI as `commontraces`. To make one, set `__version__` in `cli/commontraces.py`, push, and publish a GitHub release tagged `v` plus that version. [The workflow](.github/workflows/publish.yml) tests, builds and uploads it. There is no token to keep, since PyPI trusts that workflow.
+Releases of the cli go to PyPI as `commontraces`. To make one, set `__version__` in `cli/commontraces.py`, push, and push a tag of `v` plus that version (`git tag v0.4.1 && git push origin v0.4.1`), or publish a GitHub release with that tag. [The workflow](.github/workflows/publish.yml) tests, builds and uploads it. There is no token to keep, since PyPI trusts that workflow.
 
 ## Found a leak?
 

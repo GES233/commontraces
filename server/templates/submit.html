@@ -1,11 +1,12 @@
 {% extends "base.html" %}
 {% block title %}submit | {{ site }}{% endblock %}
 {% block robots %}<meta name="robots" content="noindex">{% endblock %}
+{% from "_code.html" import code %}
 {% block main %}
 <div class="contribute">
 <p>It's easier with the cli. Install it with <code>curl -fsSL {{ site_url }}/install.sh | sh</code> and run <code>commontraces</code>.</p>
-<p>Or ask your agent: <button class="link" type="button" onclick="navigator.clipboard.writeText(document.getElementById('prompt').textContent).then(() => { this.textContent = 'copied' })">copy</button></p>
-<pre class="prompt" id="prompt">{{ agent_prompt }}</pre>
+<p>Or ask your agent:</p>
+{{ code(agent_prompt, "prompt") }}
 </div>
 <div id="submit" data-csrf="{{ csrf }}">
 <p>Pick a session file or paste one in. We clean it on your computer first. Nothing is sent until you save a draft, and the draft stays private until you publish it.</p>

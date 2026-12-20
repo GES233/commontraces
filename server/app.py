@@ -226,6 +226,7 @@ def render(request: Request, name: str, c, **ctx):
     ctx.update(request=request, me=u, site=SITE_NAME, ago=ago, until=until, draft_ttl=DRAFT_TTL, source_url=SOURCE_URL if SOURCE_OK else "",
                site_url=site_url(request), v=STATIC_V, csrf=csrf_for(request.cookies.get("s", "")) if u else "",
                turnstile=TURNSTILE_SITEKEY, agent_prompt=agent_prompt(request),
+               uv_install="uv tool install " + ("commontraces" if PYPI_OK else f"{site_url(request)}/dl/{WHEEL_NAME}"),
                path=request.url.path)
     return tpl.TemplateResponse(request, name, ctx)
 
@@ -246,6 +247,21 @@ def source_is_public() -> bool:
         return False
     try:
         req = urllib.request.Request(SOURCE_URL, method="HEAD", headers={"User-Agent": "commontraces"})
+        with urllib.request.urlopen(req, timeout=6) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+# Whether the cli is on PyPI. The steps only say `uv tool install commontraces` once
+# that works; until then they give the wheel this site serves. Housekeeping looks once an hour.
+PYPI_OK = os.environ.get("CP_PYPI") == "1"
+
+
+def on_pypi() -> bool:
+    import urllib.request
+    try:
+        req = urllib.request.Request("https://pypi.org/pypi/commontraces/json", headers={"User-Agent": "commontraces"})
         with urllib.request.urlopen(req, timeout=6) as r:
             return r.status == 200
     except Exception:
@@ -344,7 +360,17 @@ def front(request: Request, p: int = 1):
                       start=(p - 1) * 30, contribute=p == 1 and not (steps and steps["publish"]), steps=steps)
 
 
-@app.get("/new", response_class=HTMLResponse)
+@app.get("/new")
+def old_newest():
+    return RedirectResponse("/browse", 301)  # what this page was called before
+
+
+@app.get("/download")
+def download_page():
+    return RedirectResponse("/data", 302)  # the tab says "download"; the page and its files live under /data
+
+
+@app.get("/browse", response_class=HTMLResponse)
 def newest(request: Request, p: int = 1):
     with db() as c:
         rows = c.execute(item_row_sql("i.published is not null and i.dead=0") + " order by i.published desc limit 31 offset ?", ((p - 1) * 30,)).fetchall()
@@ -492,7 +518,7 @@ def _housekeeping():
     upload, and so are uploads that never became a draft. With a public bucket, the
     index is rewritten daily, and a few minutes after a trace is published, deleted or
     hidden, so a takedown reaches it too."""
-    global SOURCE_OK
+    global SOURCE_OK, PYPI_OK
     exported = 0.0
     try:  # the one big file from before there was an index; it would keep deleted traces around
         store.delete("exports/all.jsonl.gz")
@@ -507,6 +533,7 @@ def _housekeeping():
         print(f"counting earlier traces failed: {e!r}", file=sys.stderr, flush=True)
     while True:
         SOURCE_OK = SOURCE_OK or source_is_public()
+        PYPI_OK = PYPI_OK or (SITE_NAME == "commontraces" and on_pypi())
         try:
             with db() as c:
                 cleanup(c)
@@ -668,7 +695,7 @@ def sitemap(request: Request):
     with db() as c:
         rows = c.execute("""select id, published from items where published is not null and dead=0
             order by published desc limit 45000""").fetchall()
-    urls = [f"<url><loc>{base}{x}</loc></url>" for x in ("/", "/new", "/faq", "/data")]
+    urls = [f"<url><loc>{base}{x}</loc></url>" for x in ("/", "/browse", "/faq", "/data")]
     urls += [f"<url><loc>{base}/item/{r['id']}</loc><lastmod>{time.strftime('%Y-%m-%d', time.gmtime(r['published']))}</lastmod></url>"
              for r in rows]
     return Response('<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'

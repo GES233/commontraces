@@ -34,7 +34,12 @@ def test_flow():
     dl = a.get(f"/item/{iid}.jsonl"); assert dl.status_code == 200 and '"type": "session"' in dl.text and "/Users/jane" not in dl.text
     assert a.post(f"/item/{iid}/publish", data={"csrf": ca}, follow_redirects=False).status_code == 400
     assert a.post(f"/item/{iid}/publish", data={"csrf": ca, "ack": "yes"}, follow_redirects=False).status_code == 303
-    assert "fix a bug" in b.get("/").text and "fix a bug" in b.get("/new").text
+    assert "fix a bug" in b.get("/").text and "fix a bug" in b.get("/browse").text
+    # the page used to be called "new", and the tab for the data says "download"
+    assert b.get("/new", follow_redirects=False).headers["location"] == "/browse"
+    assert b.get("/download", follow_redirects=False).headers["location"] == "/data"
+    nav = b.get("/").text.split("<header>")[1].split("</header>")[0]
+    assert [x.split("<")[0] for x in nav.split('">')[2:6]] == ["browse", "download", "submit", "faq"]
     assert b.post(f"/vote/i/{iid}", data={"csrf": cb}).status_code in (404, 405)  # no voting
     b.post(f"/item/{iid}/comment", data={"csrf": cb, "text": "step 2 skipped the tests", "step": "2", "verdict": "bad"})
     page = b.get(f"/item/{iid}").text
@@ -557,8 +562,10 @@ def test_the_prompt_for_agents():
     p = c.get("/prompt.txt")
     assert p.status_code == 200 and "__SITE__" not in p.text and "/skill.md" in p.text and "wait for my OK" in p.text
     import html
+    # the FAQ and the upload page show it; the steps on the front page have the one for an installed cli
+    assert p.text.strip() in html.unescape(c.get("/faq").text)
     front = html.unescape(c.get("/").text)
-    assert p.text.strip() in front and "works over ssh" not in front
+    assert p.text.strip() not in front and "using the installed commontraces CLI" in front and "works over ssh" not in front
     # the README carries the same prompt, with the public address
     readme = open(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "README.md")).read()
     want = open(os.path.join(os.path.dirname(os.path.dirname(__file__)), "install", "prompt.txt")).read().replace("__SITE__", "https://commontraces.org").strip()
@@ -604,15 +611,32 @@ def test_for_search_engines():
     assert "<h1>Use the logs sitting on your computer to help open-source LLM development.</h1>" in front
     assert '<a href="/data">download and use</a>' in front and "the open-weight labs have almost none" in front
     assert "The <a href=\"/faq\">FAQ</a> has more on how we protect your privacy.</p>" in front
-    assert "source</a>" not in front and "Code for the CLI" not in front  # only once the repository is public
+    assert "source</a>" not in front and "The code for" not in front  # only once the repository is public
     # no search bar at the foot of the page: a link, and the box is on the search page itself
     assert '<input name="q"' not in front and '<a href="/search">search</a>' in front
     assert '<input name="q"' in anon.get("/search").text
     was, A.SOURCE_OK = A.SOURCE_OK, True   # and once it's public, the code is linked
     try:
-        assert f'Code for the CLI and service is <a href="{A.SOURCE_URL}">open-source</a>.</p>' in anon.get("/").text
+        assert f'The code for commontraces is fully <a href="{A.SOURCE_URL}">open-source</a>.</p>' in anon.get("/").text
     finally:
         A.SOURCE_OK = was
+    # the steps: three ways to install, and the uv one names the package only once it's on PyPI
+    assert front.count('name="how"') == 3 and 'id="tab-curl"><pre>curl -fsSL http://testserver/install.sh | sh</pre>' in front
+    assert f'id="tab-uv"><pre>uv tool install http://testserver/dl/{A.WHEEL_NAME}</pre>' in front
+    assert 'id="tab-ps"><pre>irm http://testserver/install.ps1 | iex</pre>' in front and "<pre>commontraces login</pre>" in front
+    assert ("on http://testserver, using the installed commontraces CLI. Read http://testserver/skill.md first. "
+            "Pick sessions that are safe to share") in front
+    # each of those is a block with a copy button in its corner: three ways to install, logging in, and the prompt
+    assert front.count('<button type="button" class="copy"') == 5 and '<script src="/static/copy.js?v=' in front
+    assert 'closest("button.copy")' in anon.get("/static/copy.js").text
+    assert "then saved on our servers as a private draft. Once you publish, the trace is in the public domain." in front
+    was, A.PYPI_OK = A.PYPI_OK, True
+    try:
+        assert 'id="tab-uv"><pre>uv tool install commontraces</pre>' in anon.get("/").text
+    finally:
+        A.PYPI_OK = was
+    # the prompt for someone who hasn't installed anything still starts from the instructions
+    assert "Read http://testserver/skill.md first." in anon.get("/prompt.txt").text
     robots = anon.get("/robots.txt").text
     assert "Disallow: /api/" in robots and "Sitemap: http://testserver/sitemap.xml" in robots
     assert f"<loc>http://testserver/item/{iid}</loc>" in anon.get("/sitemap.xml").text

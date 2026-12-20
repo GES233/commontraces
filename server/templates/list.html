@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% block title %}{% if searched %}search | {{ site }}{% elif newest %}new | {{ site }}{% else %}{{ site }}: real coding-agent traces in the public domain{% endif %}{% endblock %}
+{% block title %}{% if searched %}search | {{ site }}{% elif newest %}browse | {{ site }}{% else %}{{ site }}: real coding-agent traces in the public domain{% endif %}{% endblock %}
 {% block robots %}{% if searched %}<meta name="robots" content="noindex">{% else %}<link rel="canonical" href="{{ site_url }}{{ path }}">{% endif %}{% endblock %}
 {% block main %}
 {% if contribute %}<section class="intro">
@@ -7,7 +7,7 @@
 <p>{{ site }} is a crowdsourced collection of real coding agent traces. The uploaded traces are CC0 (public domain), free for any person or organization to <a href="/data">download and use</a>.</p>
 <p>Current closed-source AI labs see an enormous number of real sessions through their own products, and can mine them for training data. The open-source community and the open-weight labs have almost none. The goal of {{ site }} is to give them that data to level the playing field.</p>
 <p><b>Privacy.</b> Our upload cli redacts keys and personal details locally, on your device. You can also flag sessions that shouldn't be uploaded at all using your own coding agent. You don't need an email to start contributing, and you can publish anonymously, in which case we don't store who the author was at all.</p>
-<p>The <a href="/faq">FAQ</a> has more on how we protect your privacy.{% if source_url %} Code for the CLI and service is <a href="{{ source_url }}">open-source</a>.{% endif %}</p>
+<p>The <a href="/faq">FAQ</a> has more on how we protect your privacy.{% if source_url %} The code for {{ site }} is fully <a href="{{ source_url }}">open-source</a>.{% endif %}</p>
 </section>
 <section class="contribute" id="contribute">
 <h2>Contribute your own traces</h2>

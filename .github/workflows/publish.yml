@@ -1,15 +1,17 @@
-# Publishes the cli to PyPI when a GitHub release is published.
+# Publishes the cli to PyPI when a tag like v0.4.1 arrives.
 #
 # There is no PyPI token. PyPI trusts this file (publish.yml) running in this
 # repository's "pypi" environment: https://docs.pypi.org/trusted-publishers/
 #
-# To release: set __version__ in cli/commontraces.py, push, and publish a GitHub
-# release tagged v<that version>.
+# To release: set __version__ in cli/commontraces.py, push, then either publish a
+# GitHub release tagged v<that version>, or push the tag yourself:
+#   git tag v0.4.1 && git push origin v0.4.1
+# A release made on GitHub creates its tag, so both ways start this once.
 name: Publish to PyPI
 
 on:
-  release:
-    types: [published]
+  push:
+    tags: ["v*"]
 
 permissions:
   contents: read
@@ -24,13 +26,13 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
-      - name: The release's tag is the cli's version
+      - name: The tag is the cli's version
         env:
-          TAG: ${{ github.event.release.tag_name }}
+          TAG: ${{ github.ref_name }}
         run: |
           version=$(python3 cli/commontraces.py --version | cut -d' ' -f2)
           if [ "${TAG#v}" != "$version" ]; then
-            echo "::error::The release is tagged $TAG, but cli/commontraces.py says $version. A version can't be reused on PyPI, so fix __version__ and tag again."
+            echo "::error::The tag is $TAG, but cli/commontraces.py says $version. A version can't be reused on PyPI, so fix __version__ and tag again."
             exit 1
           fi
       - name: Test on the oldest Python the cli supports

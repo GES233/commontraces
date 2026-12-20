@@ -52,16 +52,30 @@ input, select, textarea { font: inherit; background: var(--bg); color: var(--fg)
 .board td { padding: 2px 10px 2px 0; } .num { text-align: right; }
 .faq h2 { margin-top: 20px; } .faq p { margin: 4px 0 10px; max-width: 680px; }
 .faq ol { margin: 4px 0 10px; padding-left: 22px; max-width: 658px; } .faq li { margin: 4px 0; }
-.faq pre.prompt { max-width: 658px; background: var(--soft); border: 0; margin: 6px 0 10px; }
+.faq .code { margin: 6px 0 10px; } .faq .code pre { background: var(--soft); border-color: var(--soft); }
 form.search { margin: 4px 0 14px; }
 .contribute { background: var(--soft); padding: 4px 14px 8px; margin: 0 0 16px; }
 .contribute h2 { margin-top: 10px; }
 .steps { padding-left: 22px; margin: 6px 0; }
 .steps li { margin: 6px 0; }
-.steps li.done { color: var(--dim); }
-.steps li.done::after { content: " ✓"; color: var(--accent); }
+.steps li.done > .t { color: var(--dim); }
+.steps li.done > .t::after { content: " ✓"; color: var(--accent); }
 .steps code { word-break: break-all; }
-pre.prompt { background: var(--bg); border: 1px solid var(--line); padding: 8px 10px; margin: 6px 0; }
+.steps p { margin: 6px 0; max-width: 680px; }
+.tabs { margin: 4px 0 0; }
+.tabs input { position: absolute; opacity: 0; pointer-events: none; }
+.tabs label { display: inline-block; padding: 1px 0; margin-right: 14px; color: var(--dim); cursor: pointer; }
+.tabs input:checked + label { color: var(--fg); border-bottom: 2px solid var(--accent); }
+.tabs input:focus-visible + label { outline: 1px dotted var(--dim); }
+.tabs .code { display: none; }
+#how-curl:checked ~ #tab-curl, #how-uv:checked ~ #tab-uv, #how-ps:checked ~ #tab-ps { display: block; }
+.code { position: relative; max-width: 658px; margin: 6px 0; }
+.code pre { background: var(--bg); border: 1px solid var(--line); padding: 8px 34px 8px 10px; margin: 0; }
+.code button.copy { position: absolute; top: 4px; right: 4px; background: none; border: 0; padding: 4px; line-height: 0; color: var(--dim); cursor: pointer; }
+.code button.copy:hover { color: var(--fg); }
+.code button.copy .done { display: none; }
+.code button.copy.ok .icon { display: none; }
+.code button.copy.ok .done { display: inline; color: var(--accent); }
 #replaced { margin: 6px 0 10px; }
 .draft form p { margin: 8px 0; }
 .code { font-size: 15px; letter-spacing: .08em; }

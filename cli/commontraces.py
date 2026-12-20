@@ -39,7 +39,7 @@ import urllib.error
 import urllib.request
 import zlib
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 # ---------------------------------------------------------------------------
 # Redaction rules. The server serves these as /rules.json and the browser
@@ -5254,7 +5254,9 @@ def main(argv=None):
             stream.reconfigure(errors="replace", line_buffering=True)  # agent reading a pipe sees the login link.
         except (AttributeError, ValueError):
             pass
-    ap = argparse.ArgumentParser(prog="commontraces", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(prog="commontraces", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 epilog=f"If you're an agent doing this for someone, read {DEFAULT_SITE}/skill.md first. It says how to "
+                                        "pick sessions, how to check them, and what needs their OK.")
     ap.add_argument("--version", action="version", version=f"commontraces {__version__}")
     ap.add_argument("--site", help=f"default {DEFAULT_SITE}, or COMMONTRACES_SITE")
     sub = ap.add_subparsers(dest="cmd")
