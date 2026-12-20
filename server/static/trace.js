@@ -75,7 +75,8 @@
     }
   }
 
-  fetch(box.dataset.src, { credentials: "same-origin" })
+  // A draft changes under one address when its owner takes a picture out, so it's never read from the browser's cache.
+  fetch(box.dataset.src, { credentials: "same-origin", cache: box.dataset.drop ? "no-store" : "default" })
     .then((r) => { if (!r.ok) throw new Error(r.status); return r.text(); })
     .then(draw)
     .catch(() => {
