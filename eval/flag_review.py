@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["torch", "transformers"]
+# dependencies = ["torch", "transformers", "onnxruntime"]
 #
 # [tool.uv.sources]
 # torch = { index = "pytorch-cpu" }
@@ -17,8 +17,9 @@
   python3 eval/flag_review.py --serve        # serve the pages already made, on this machine only
   python3 eval/flag_review.py --serve --bind "$(tailscale ip -4)"   # or to your own devices
 
-Each session is cleaned with the rules, then openai/privacy-filter reads the
-result exactly as `commontraces --model` does: field by field, as text. The page
+Each session is cleaned with the rules, then the privacy model the cli is set to
+use (openai/privacy-filter, unless `commontraces model use` changed it) reads the
+result exactly as the cli does: field by field, as text. The page
 shows the session with every piece of text the model tagged, its label and its
 score, and every place the cli would put a placeholder. Mark the false flags as
 you go and download them.
@@ -26,8 +27,8 @@ you go and download them.
 The pages hold your sessions' text. They are written to eval/out/flags, which
 is git-ignored and readable only by you, and nothing is sent anywhere.
 
-uv installs torch and transformers for the run. Without uv: pip install
-transformers torch, then python eval/flag_review.py.
+uv installs what the model runs on for this run. Without uv, python
+eval/flag_review.py uses the model `commontraces model install` put here.
 """
 from __future__ import annotations
 
@@ -72,8 +73,12 @@ def analyse(path: str, say=print) -> dict:
     and every place the cli would replace a tagged value."""
     text, _red, harness = ct.prep(path, False, images=False)  # rules only; the model reads text, so pictures are left off
     t0 = time.time()
-    fields, tags = ct.model_fields(text, progress=lambda done, total: say(f"\r  model: {100 * done // max(total, 1)}%", end="", flush=True))
-    say(f"\r  model: {len(tags)} tags in {time.time() - t0:.0f} s")
+    try:
+        tags = ct.find_spans(text)  # the cli's own way to run whichever model it is set to use
+    except Exception as e:  # not installed, a download that failed, a repo that isn't this kind of model
+        sys.exit(f"The privacy model ({ct.pii_model()}) couldn't run: {e}")
+    fields = ct._text_fields(text)[1]
+    say(f"  model: {len(tags)} tags in {time.time() - t0:.0f} s")
     rows = ct._json_rows(text) or []
     rows = rows[1:] if rows and rows[0] is ct._WHOLE else rows
 
@@ -98,7 +103,7 @@ def analyse(path: str, say=print) -> dict:
         if key not in index:
             index[key] = len(values)
             values.append({"v": raw, "l": t["label"], "max": 0.0, "n": 0,
-                           "skip": ct.model_kept(raw, ct.placeholder_label(t["label"]), names)})
+                           "skip": ct.model_kept(raw, ct.placeholder_label(t["label"]), names, raw=t["label"])})
         v = values[index[key]]
         v["max"], v["n"] = max(v["max"], round(t["score"], 4)), v["n"] + 1
         f["m"].append([t["start"], t["end"], index[key], round(t["score"], 4)])
@@ -115,10 +120,12 @@ def analyse(path: str, say=print) -> dict:
 
     first = next((f["t"] for s in steps if s["role"] == "user" for f in s["fields"] if not f["k"]), "")
     title = " ".join(first.split())[:90] or os.path.basename(path)
-    return {"id": hashlib.sha256(path.encode()).hexdigest()[:12], "title": title, "harness": harness,
-            "source": ct.short_dir(path), "bytes": len(text.encode()), "cutoff": ct.MODEL_CUTOFF,
+    model = ct.pii_model()  # one page for each model that read a session, so two models can be compared
+    key = path if model == ct.DEFAULT_MODEL else f"{path}\n{model}"
+    return {"id": hashlib.sha256(key.encode()).hexdigest()[:12], "title": title, "harness": harness,
+            "source": ct.short_dir(path), "bytes": len(text.encode()), "cutoff": ct.model_cutoff(),
             "labels": {v["l"]: ct.placeholder_label(v["l"]).lower() for v in values}, "values": values, "steps": steps,
-            "model": ct.pii_model(), "made": time.strftime("%Y-%m-%d %H:%M")}
+            "model": model, "made": time.strftime("%Y-%m-%d %H:%M")}
 
 
 def page(data: dict) -> str:
@@ -129,8 +136,8 @@ def page(data: dict) -> str:
 def index_page(rows: list[dict]) -> str:
     items = "".join(
         f'<li><a href="{r["id"]}.html">{html.escape(r["title"])}</a>'
-        f'<div class="dim">{html.escape(r["harness"])}, {r["bytes"] // 1024} KB. '
-        f'The cli would replace {r["replace"]} value{"" if r["replace"] == 1 else "s"} out of {r["values"]} the model tagged.</div></li>'
+        f'<div class="dim">{html.escape(r["harness"])}, {r["bytes"] // 1024} KB, read by {html.escape(r.get("model") or ct.DEFAULT_MODEL)}. '
+        f'The cli would replace {r["replace"]} value{"" if r["replace"] == 1 else "s"} out of {r["values"]} it tagged.</div></li>'
         for r in rows)
     return f"""<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex"><title>what the privacy model flags</title>
@@ -141,7 +148,7 @@ p {{ max-width: 44em; }} ul {{ list-style: none; padding: 0; max-width: 60em; }}
 a {{ color: #141414; }} .dim {{ color: #6E6A64; font-size: 14px; }}
 </style>
 <h1>what the privacy model flags</h1>
-<p>Each page is one of your sessions after the rules cleaned it, with everything openai/privacy-filter tagged in it.
+<p>Each page is one of your sessions after the rules cleaned it, with everything a privacy model tagged in it.
 These pages hold your sessions' text. They are files on this machine, and nothing was uploaded.</p>
 <ul>{items}</ul>"""
 
@@ -235,7 +242,7 @@ def main():
             write_private(out / f"{d['id']}.html", page(d))
             replace = sum(1 for v in d["values"] if not v["skip"] and v["max"] >= d["cutoff"])
             rows = [r for r in rows if r["id"] != d["id"]]
-            rows.insert(0, {"id": d["id"], "title": d["title"], "harness": d["harness"], "bytes": d["bytes"],
+            rows.insert(0, {"id": d["id"], "title": d["title"], "harness": d["harness"], "bytes": d["bytes"], "model": d["model"],
                             "values": len(d["values"]), "replace": replace})
             print(f"  {len(d['values'])} values tagged, {replace} the cli would replace -> {out / (d['id'] + '.html')}")
         write_private(made, json.dumps(rows))
