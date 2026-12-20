@@ -448,3 +448,47 @@ def test_a_file_dressed_up_as_a_session_is_not_uploaded(tmp_path, monkeypatch):
     ok.write_text("\n".join(json.dumps(r) for r in rows))
     p = ct.prepare(str(ok))
     assert p["not_a_session"] is None and p["turns"] == 1 and p["tokens"] == p["bytes"] // 4
+
+
+def test_model_tags_are_joined_into_whole_entities(monkeypatch):
+    # openai/privacy-filter tags tokens B-, I-, E-, S-. Grouping that only knows B- and I-
+    # cut "Maren Halvorsen" before its last token, and then nothing was replaced.
+    text = "Thanks, Maren Halvorsen will ask Wen. Not O'Brien, call 555."
+    tok = lambda word, tag, i, score=1.0: {"entity": tag, "index": i, "score": score,
+                                           "start": text.index(word), "end": text.index(word) + len(word)}
+    tokens = [tok(" Mar", "B-private_person", 3), tok("en Hal", "I-private_person", 4, 0.9), tok("vors", "I-private_person", 5),
+              tok("en will", "E-private_person", 6), tok(" Wen", "S-private_person", 9, 0.6),
+              tok("555", "B-private_phone", 20, 0.99)]
+    tokens[3]["end"] = text.index("en will") + 2
+    spans = ct._join_tags(tokens)
+    assert [(text[s["start"]:s["end"]], s["label"]) for s in spans] == [
+        (" Maren Halvorsen", "private_person"), (" Wen", "private_person"), ("555", "private_phone")]
+    assert abs(spans[0]["score"] - 0.975) < 1e-9
+    monkeypatch.setattr(ct, "_CLF", lambda part: tokens)
+    assert [(text[s["start"]:s["end"]], round(s["score"], 2)) for s in ct.model_spans(text)] == [
+        ("Maren Halvorsen", 0.97), ("Wen", 0.6), ("555", 0.99)]                     # trimmed, with scores
+    assert ct.model_values(text) == [("Maren Halvorsen", "PERSON"), ("555", "PHONE")]   # 0.6 is under the cut-off
+    out = ct.Redactor().apply_values(text, ct.model_values(text), "privacy-filter")
+    assert out == "Thanks, [PERSON_1] will ask Wen. Not O'Brien, call [PHONE_1]."
+    assert ct.Redactor.unsafe_value("ok") and ct.Redactor.unsafe_value('a"b') and not ct.Redactor.unsafe_value("Wen")
+
+
+def test_a_flagged_name_at_the_start_of_a_line_is_replaced():
+    # In the file a new line is the two characters \\n, and the n counted as part of a word.
+    sts = ct.to_sts("claude-code", None, [{"role": "user", "content": "Reviewers:\nMaren Halvorsen\n\tMaren Halvorsen, and Annotate for Ann."}])
+    out = ct.Redactor().apply_values(sts, [("Maren Halvorsen", "PERSON"), ("Ann", "PERSON")], "privacy-filter")
+    assert json.loads(out.splitlines()[1])["message"]["content"] == "Reviewers:\n[PERSON_1]\n\t[PERSON_1], and Annotate for [PERSON_2]."
+
+
+def test_the_model_step_leaves_packed_data_alone(monkeypatch):
+    import base64
+    blob = base64.b64encode(bytes(range(256)) * 8).decode()        # 2,732 characters with no break
+    blob = blob[:600] + "/Wen+" + blob[600:]                        # a short name, by chance
+    text = json.dumps({"type": "message", "message": {"role": "user", "content": "Ask Wen.", "attachments": [{"type": "image/png", "data": blob}]}})
+    seen = []
+    monkeypatch.setattr(ct, "_CLF", lambda part: seen.append(part) or [])
+    assert ct.model_spans(text) == [] and seen and not any(blob[:64] in s for s in seen)   # the model never reads it
+    assert len(seen[0]) == len(text)
+    out = ct.Redactor().apply_values(text, [("Wen", "PERSON")], "privacy-filter")
+    row = json.loads(out)["message"]
+    assert row["content"] == "Ask [PERSON_1]." and row["attachments"][0]["data"] == blob

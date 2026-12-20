@@ -1,0 +1,342 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="referrer" content="no-referrer">
+<title>__TITLE__</title>
+<style>
+:root { --paper: #ECEAE6; --ink: #141414; --red: #E84A34; --redtext: #C2311C; --grey: #6E6A64; --stone: #A9A49A;
+        --hit: #F4C5BC; --no: #D6D2C9; --mono: ui-monospace, Menlo, Consolas, monospace; }
+* { box-sizing: border-box; }
+body { background: var(--paper); color: var(--ink); font: 15px/1.5 "Helvetica Neue", Helvetica, Arial, sans-serif; margin: 0; }
+header { padding: 40px 5vw 8px; }
+h1 { color: var(--red); font-size: clamp(44px, 7vw, 96px); line-height: 0.92; letter-spacing: -0.03em; font-weight: 700; margin: 0 0 28px; }
+h1 span { display: block; padding-left: 1.6em; }
+h2 { font-size: 15px; margin: 0 0 6px; }
+p { margin: 0 0 10px; max-width: 46em; }
+a { color: var(--ink); }
+.dim { color: var(--grey); font-size: 14px; }
+.session { font-weight: 700; }
+.controls { margin: 22px 0 0; display: grid; gap: 10px; max-width: 60em; }
+.controls label { margin-right: 14px; white-space: nowrap; }
+input[type=range] { accent-color: var(--red); width: 260px; vertical-align: middle; }
+input[type=checkbox] { accent-color: var(--ink); }
+button { font: inherit; font-size: 14px; color: var(--ink); background: none; border: 1px solid var(--ink); border-radius: 0; padding: 2px 9px; cursor: pointer; }
+button:hover { background: var(--ink); color: var(--paper); }
+button.on { background: var(--ink); color: var(--paper); }
+
+main { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 40px; padding: 24px 5vw 80px; align-items: start; }
+.trace { min-width: 0; max-width: 62em; }
+.step { border-top: 1px solid var(--stone); padding: 12px 0 16px; }
+.step.none { display: none; }
+.role { font-weight: 700; font-size: 14px; margin-bottom: 4px; }
+.key { color: var(--grey); font: 12px/1.4 var(--mono); margin: 8px 0 2px; }
+.text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.text.code { font: 13px/1.5 var(--mono); }
+.gap { display: block; margin: 6px 0; border: 0; border-left: 2px solid var(--stone); padding: 0 0 0 8px; color: var(--grey); font: 14px/1.5 "Helvetica Neue", Helvetica, Arial, sans-serif; }
+.gap:hover { background: none; color: var(--ink); border-left-color: var(--ink); }
+
+.r { background: var(--hit); cursor: pointer; }
+.r.vr { background: var(--red); }
+.r.vf { background: var(--no); }
+.t { border-bottom: 1px dashed var(--grey); cursor: pointer; }
+.tag { font: 12px/1 "Helvetica Neue", Helvetica, Arial, sans-serif; color: var(--grey); margin: 0 4px 0 3px; user-select: none; white-space: nowrap; }
+.tag.on { color: var(--redtext); }
+.here { outline: 2px solid var(--ink); outline-offset: 1px; }
+
+aside { position: sticky; top: 0; max-height: 100vh; overflow-y: auto; padding: 12px 4px 40px 0; }
+aside ul { list-style: none; margin: 0 0 18px; padding: 0; }
+.row { padding: 9px 0 10px 10px; border-top: 1px solid var(--stone); border-left: 3px solid transparent; }
+.row.sel { border-left-color: var(--red); }
+.val { display: block; width: 100%; text-align: left; border: 0; padding: 0; font: 13px/1.4 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.val:hover { background: none; color: var(--redtext); }
+.row .dim { margin: 2px 0 6px; }
+.row button + button { margin-left: 6px; }
+details { margin: 0 0 18px; }
+summary { cursor: pointer; font-weight: 700; margin-bottom: 6px; }
+table { border-collapse: collapse; margin: 0 0 14px; font-size: 14px; }
+th, td { text-align: left; padding: 3px 14px 3px 0; font-weight: 400; border-top: 1px solid var(--stone); }
+th { color: var(--grey); border-top: 0; }
+td.n { font-variant-numeric: tabular-nums; }
+@media (max-width: 980px) {
+  main { grid-template-columns: 1fr; }
+  aside { position: static; max-height: 60vh; order: -1; border-bottom: 1px solid var(--ink); }
+}
+</style>
+</head>
+<body>
+<header>
+  <h1>what the privacy <span>model flags</span></h1>
+  <p><a href="index.html">All the sessions read so far</a></p>
+  <p class="session" id="title"></p>
+  <p class="dim" id="where"></p>
+  <p id="sum"></p>
+  <p><span class="r">Filled text</span> is what the cli would replace with a placeholder like [PERSON_1].
+     <span class="t">Underlined text</span> was tagged by the model but stays as it is.
+     Click either to find it in the list, and mark it there.</p>
+  <div class="controls">
+    <div><label for="cut">Replace when the score is at least</label>
+      <input type="range" id="cut" min="0.5" max="1" step="0.01"> <b id="cutv"></b>
+      <span class="dim" id="cutnote"></span></div>
+    <div id="labels"></div>
+    <div><label><input type="checkbox" id="only"> Only show steps where something was tagged</label></div>
+  </div>
+</header>
+<main>
+  <div class="trace" id="trace"></div>
+  <aside>
+    <p id="progress"></p>
+    <table id="bylabel"></table>
+    <p><button type="button" id="save">Download my marks</button></p>
+    <p class="dim">Keys: j and k move through the list, n shows the next place, f marks a false flag, r marks it real.</p>
+    <h2>Replaced</h2>
+    <ul id="play"></ul>
+    <details id="restbox"><summary id="restsum"></summary><ul id="rest"></ul></details>
+  </aside>
+</main>
+<script>
+const D = __DATA__;
+const V = D.values, LAB = D.labels;
+const $ = id => document.getElementById(id);
+const esc = s => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const name = l => LAB[l] || l;
+const key = v => v.l + "\u0000" + v.v;
+const plural = (n, one, many) => n.toLocaleString() + " " + (n === 1 ? one : many);
+const FIELDS = [];
+D.steps.forEach(s => s.fields.forEach(f => { f.step = s; FIELDS.push(f); }));
+
+let cutoff = D.cutoff, only = false, sel = -1, order = [], count = [];
+const hidden = new Set(), next = {};
+let marks = {};
+try { marks = JSON.parse(localStorage.getItem("flags:" + D.id) || "{}"); } catch (e) {}
+const store = () => { try { localStorage.setItem("flags:" + D.id, JSON.stringify(marks)); } catch (e) {} };
+const inPlay = i => !V[i].skip && V[i].max >= cutoff;
+const shown = i => !hidden.has(V[i].l);
+const verdict = i => marks[key(V[i])] || "";
+
+// Longest value first, as the cli does it: once a long value is replaced, a shorter one inside it is gone.
+function take(f) {
+  const c = f.o.filter(o => inPlay(o[2])).sort((p, q) => (V[q[2]].v.length - V[p[2]].v.length) || (p[0] - q[0]));
+  const out = [];
+  for (const o of c) if (!out.some(t => o[0] < t[1] && t[0] < o[1])) out.push(o);
+  return out.sort((p, q) => p[0] - q[0]);
+}
+
+function piece(T, a, b, mk, tk) {
+  const pts = new Set([a, b]);
+  for (const x of mk.concat(tk)) if (x[0] < b && x[1] > a) { pts.add(Math.max(a, x[0])); pts.add(Math.min(b, x[1])); }
+  const P = [...pts].sort((p, q) => p - q);
+  let h = "";
+  for (let i = 0; i + 1 < P.length; i++) {
+    const p = P[i], q = P[i + 1];
+    const m = mk.find(x => x[0] <= p && x[1] >= q), o = tk.find(x => x[0] <= p && x[1] >= q);
+    const s = esc(T.slice(p, q));
+    if (!m && !o) { h += s; continue; }
+    if (o) {
+      const why = m ? "" : ' title="The same text was tagged somewhere else, so it is replaced here too."';
+      h += `<span class="r ${verdict(o[2]) === "false" ? "vf" : verdict(o[2]) === "real" ? "vr" : ""}" data-v="${o[2]}"${why}>${s}</span>`;
+    } else h += `<span class="t" data-v="${m[2]}">${s}</span>`;
+    if (m && q === Math.min(b, m[1])) {
+      const v = V[m[2]];
+      let note = "";
+      if (!o && inPlay(m[2])) note = ", not a whole word here";
+      h += `<span class="tag ${o ? "on" : ""}">${esc(name(v.l))} ${m[3].toFixed(2)}${note}</span>`;
+    }
+  }
+  return h;
+}
+
+// A long field is folded to the text around what was tagged. Folds start and end on a line or a word.
+function back(T, a) {
+  if (a <= 0) return 0;
+  const nl = T.lastIndexOf("\n", a), sp = T.lastIndexOf(" ", a);
+  return nl >= a - 160 ? nl + 1 : sp >= a - 40 ? sp + 1 : a;
+}
+function fwd(T, b) {
+  if (b >= T.length) return T.length;
+  const nl = T.indexOf("\n", b), sp = T.indexOf(" ", b);
+  return nl >= 0 && nl <= b + 160 ? nl : sp >= 0 && sp <= b + 40 ? sp : b;
+}
+
+const gap = n => `<button type="button" class="gap">${n.toLocaleString()} characters with nothing tagged. Show them.</button>`;
+
+function draw(f) {
+  const T = f.t, tk = f.taken.filter(o => shown(o[2])), mk = f.m.filter(m => shown(m[2]));
+  const iv = tk.concat(mk);
+  f.marked = iv.length;
+  let ranges = [];
+  if (f.open || T.length <= 2400) ranges = [[0, T.length]];
+  else if (!iv.length) ranges = [[0, fwd(T, 500)]];
+  else for (const [a, b] of iv.map(x => [back(T, x[0] - 300), fwd(T, x[1] + 300)]).sort((p, q) => p[0] - q[0])) {
+    const last = ranges[ranges.length - 1];
+    if (last && a <= last[1] + 200) last[1] = Math.max(last[1], b); else ranges.push([a < 200 ? 0 : a, b]);
+  }
+  if (T.length - ranges[ranges.length - 1][1] < 200) ranges[ranges.length - 1][1] = T.length;
+  let h = "", at = 0;
+  for (const [a, b] of ranges) {
+    if (a > at) h += gap(a - at);
+    h += piece(T, a, b, mk, tk);
+    at = b;
+  }
+  if (at < T.length) h += gap(T.length - at);
+  f.el.innerHTML = h;
+}
+
+function build() {
+  const box = $("trace");
+  D.steps.forEach(s => {
+    const el = document.createElement("section");
+    el.className = "step";
+    el.innerHTML = `<div class="role">${esc(s.role || "step")}</div>`;
+    s.fields.forEach(f => {
+      if (f.k !== "content" && f.k !== "raw") el.insertAdjacentHTML("beforeend", `<div class="key">${esc(f.k)}</div>`);
+      f.el = document.createElement("div");
+      f.el.className = "text" + (f.k === "content" && (s.role === "user" || s.role === "assistant") ? "" : " code");
+      f.el.addEventListener("click", e => {
+        if (e.target.classList.contains("gap")) { f.open = true; draw(f); return; }
+        const hit = e.target.closest("[data-v]");
+        if (hit) select(+hit.dataset.v, false);
+      });
+      el.appendChild(f.el);
+    });
+    s.el = el;
+    box.appendChild(el);
+  });
+}
+
+function row(i) {
+  const v = V[i], play = inPlay(i), n = count[i] || 0, got = verdict(i);
+  const shownText = v.v.length > 160 ? v.v.slice(0, 160) + "…" : v.v;
+  let why;
+  if (v.skip) why = `It stays: ${v.skip}.`;
+  else if (!play) why = "It stays: the score is under the cut-off.";
+  else if (!n && !v.struct) why = "It isn't a whole word anywhere, so nothing is replaced.";
+  else why = `Replaced in ${plural(n + v.struct, "place", "places")}.`;
+  if (play && v.struct) why += ` ${plural(v.struct, "is", "are")} in the file's own structure, not in the conversation, which would damage the file.`;
+  const tags = v.n > 1 ? `, tagged ${v.n} times, top score ${v.max.toFixed(2)}` : `, scored ${v.max.toFixed(2)}`;
+  return `<li class="row${i === sel ? " sel" : ""}" data-i="${i}">
+    <button type="button" class="val" title="Show the next place">${esc(shownText)}</button>
+    <div class="dim">${esc(name(v.l))}${tags}. ${why}</div>
+    <button type="button" data-set="false" class="${got === "false" ? "on" : ""}">false flag</button><button type="button" data-set="real" class="${got === "real" ? "on" : ""}">real</button></li>`;
+}
+
+function lists() {
+  const all = V.map((v, i) => i).filter(shown);
+  const play = all.filter(inPlay).sort((p, q) => ((count[q] || 0) + V[q].struct) - ((count[p] || 0) + V[p].struct) || V[q].max - V[p].max);
+  const rest = all.filter(i => !inPlay(i)).sort((p, q) => V[q].max - V[p].max);
+  order = play.concat(rest);
+  $("play").innerHTML = play.map(row).join("") || '<li class="dim">Nothing at this cut-off.</li>';
+  $("rest").innerHTML = rest.map(row).join("");
+  $("restsum").textContent = `Tagged but left as it is (${rest.length})`;
+  $("restbox").hidden = !rest.length;
+  const every = V.map((v, i) => i).filter(inPlay);
+  const places = every.reduce((n, i) => n + (count[i] || 0) + V[i].struct, 0);
+  const tags = V.reduce((n, v) => n + v.n, 0);
+  $("sum").textContent = `The model tagged ${plural(tags, "piece", "pieces")} of text in this session. `
+    + `With the cut-off at ${cutoff.toFixed(2)}, the cli would replace ${plural(every.length, "different value", "different values")} in ${plural(places, "place", "places")}.`;
+  const f = every.filter(i => verdict(i) === "false").length, r = every.filter(i => verdict(i) === "real").length;
+  $("progress").textContent = `Of the ${plural(every.length, "value", "values")} it would replace, you have marked ${f} false and ${r} real. ${plural(every.length - f - r, "is", "are")} left.`;
+  let t = "<tr><th>label</th><th>replaced</th><th>false</th><th>real</th></tr>";
+  for (const l of Object.keys(LAB)) {
+    const mine = every.filter(i => V[i].l === l);
+    if (!mine.length) continue;
+    t += `<tr><td>${esc(name(l))}</td><td class="n">${mine.length}</td><td class="n">${mine.filter(i => verdict(i) === "false").length}</td><td class="n">${mine.filter(i => verdict(i) === "real").length}</td></tr>`;
+  }
+  $("bylabel").innerHTML = t;
+}
+
+function refresh() {
+  count = [];
+  for (const f of FIELDS) {
+    f.taken = f.o.length ? take(f) : [];
+    for (const o of f.taken) count[o[2]] = (count[o[2]] || 0) + 1;
+  }
+  for (const f of FIELDS) if (f.m.length || f.o.length || !f.drawn) { draw(f); f.drawn = true; }
+  for (const s of D.steps) s.el.classList.toggle("none", only && !s.fields.some(f => f.marked));
+  lists();
+}
+
+function show(i) {
+  const nodes = [...document.querySelectorAll(`#trace [data-v="${i}"]`)].filter(n => n.offsetParent);
+  if (!nodes.length) return;
+  const n = nodes[(next[i] = ((next[i] ?? -1) + 1) % nodes.length)];
+  n.scrollIntoView({ block: "center" });
+  n.classList.add("here");
+  setTimeout(() => n.classList.remove("here"), 1200);
+}
+
+function select(i, jump) {
+  sel = i;
+  document.querySelectorAll(".row").forEach(r => r.classList.toggle("sel", +r.dataset.i === i));
+  const r = document.querySelector(`.row[data-i="${i}"]`);
+  if (r) { if (r.closest("details")) r.closest("details").open = true; r.scrollIntoView({ block: "nearest" }); }
+  if (jump) show(i);
+}
+
+function mark(i, what) {
+  const k = key(V[i]);
+  if (marks[k] === what) delete marks[k]; else marks[k] = what;
+  store();
+  document.querySelectorAll(`#trace .r[data-v="${i}"]`).forEach(n => {
+    n.classList.toggle("vf", marks[k] === "false");
+    n.classList.toggle("vr", marks[k] === "real");
+  });
+  lists();
+}
+
+function step(by) {
+  if (!order.length) return;
+  const at = order.indexOf(sel);
+  select(order[Math.max(0, Math.min(order.length - 1, at < 0 ? 0 : at + by))], true);
+}
+
+document.querySelector("aside").addEventListener("click", e => {
+  const r = e.target.closest(".row");
+  if (!r) return;
+  const i = +r.dataset.i;
+  if (e.target.dataset.set) { sel = i; mark(i, e.target.dataset.set); } else select(i, true);
+});
+document.addEventListener("keydown", e => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.key === "j") step(1);
+  else if (e.key === "k") step(-1);
+  else if (e.key === "n" && sel >= 0) show(sel);
+  else if ((e.key === "f" || e.key === "r") && sel >= 0) {
+    const want = e.key === "f" ? "false" : "real";
+    if (verdict(sel) !== want) mark(sel, want);
+    step(1);
+  } else return;
+  e.preventDefault();
+});
+$("cut").addEventListener("input", e => { cutoff = +e.target.value; $("cutv").textContent = cutoff.toFixed(2); refresh(); });
+$("only").addEventListener("change", e => { only = e.target.checked; refresh(); });
+$("labels").addEventListener("change", e => {
+  if (e.target.checked) hidden.delete(e.target.value); else hidden.add(e.target.value);
+  refresh();
+});
+$("save").addEventListener("click", () => {
+  const rows = V.map((v, i) => ({ value: v.v, label: name(v.l), top_score: v.max, tagged: v.n, replaced: inPlay(i),
+    places: inPlay(i) ? (count[i] || 0) + v.struct : 0, left_in_because: v.skip || (inPlay(i) ? null : "under the cut-off"),
+    mark: verdict(i) || null }));
+  const blob = new Blob([JSON.stringify({ session: D.source, cutoff, values: rows }, null, 1)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `flags-${D.id}.json`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+});
+
+$("title").textContent = D.title;
+$("where").textContent = `${D.source}, a ${D.harness} session, ${Math.round(D.bytes / 1024)} KB once the rules had cleaned it. The model read it on ${D.made}. Nothing on this page was uploaded.`;
+$("cut").value = cutoff;
+$("cutv").textContent = cutoff.toFixed(2);
+$("cutnote").textContent = `The cli uses ${D.cutoff.toFixed(2)}.`;
+const used = Object.keys(LAB).filter(l => V.some(v => v.l === l));
+$("labels").innerHTML = "Show " + used.map(l => `<label><input type="checkbox" value="${l}" checked> ${esc(name(l))}</label>`).join("");
+build();
+refresh();
+</script>
+</body>
+</html>

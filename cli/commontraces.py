@@ -224,21 +224,40 @@ class Redactor:
             return json.dumps(walk(rows[1]), ensure_ascii=False)
         return "\n".join(json.dumps(walk(r), ensure_ascii=False) for r in rows) + "\n"
 
+    @staticmethod
+    def unsafe_value(value: str) -> str | None:
+        """Why a string a model flagged isn't replaced, or None when it is."""
+        if len(value) < 3:
+            return "under 3 characters"
+        if '"' in value or "\\" in value:
+            return "has a quote or an escape in it, so replacing it could break the JSON"
+        if PLACEHOLDER.search(value):
+            return "already a placeholder"
+        return None
+
+    @staticmethod
+    def value_rx(value: str):
+        """Finds value as a whole word, so "Ann" doesn't turn "Annotate" into
+        "[PERSON_1]otate". The text is JSON, where a new line is written \\n: a word
+        right after one starts a line, though the character before it is a letter."""
+        return re.compile(r"(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))" + re.escape(value) + r"(?![A-Za-z0-9_])")
+
     def apply_values(self, text: str, values: list[tuple[str, str]], source: str) -> str:
         """Replace exact strings (from a model) everywhere. Skips values that
-        would break JSON escaping or are too short to be safe."""
+        would break JSON escaping or are too short to be safe, and leaves a
+        picture's bytes alone: a short name can turn up in base64 by chance."""
+        parts = PACKED.split(text)  # text at the even places, packed data at the odd ones
         for value, label in sorted(set(values), key=lambda x: -len(x[0])):
             value = value.strip()
-            if len(value) < 3 or '"' in value or "\\" in value or PLACEHOLDER.search(value):
+            if self.unsafe_value(value):
                 continue
-            # whole words only, so "Ann" doesn't turn "Annotate" into "[PERSON_1]otate"
-            rx = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(value) + r"(?![A-Za-z0-9_])")
-            n = len(rx.findall(text))
+            rx = self.value_rx(value)
+            n = sum(len(rx.findall(p)) for p in parts[::2])
             if n:
                 ph = self.placeholder(value, label, times=n)
-                text = rx.sub(lambda _m: ph, text)
+                parts[::2] = [rx.sub(lambda _m: ph, p) for p in parts[::2]]
                 self.findings.append({"rule": source, "kind": "pii", "label": label})
-        return text
+        return "".join(parts)
 
 
 _WHOLE = object()
@@ -324,19 +343,72 @@ MODEL_LABELS = {
 }
 
 
-def model_values(text: str, threshold: float = 0.85, chunk: int = 6000) -> list[tuple[str, str]]:
-    from transformers import pipeline  # optional dependency
+MODEL_CUTOFF = 0.85  # a flag scored under this is left alone
+# A picture's base64, or any other long run with no break in it. The model doesn't
+# read these and nothing is replaced inside them.
+PACKED = re.compile(r"([A-Za-z0-9+/=_-]{512,})")
+_CLF = None
 
-    clf = pipeline("token-classification", model="openai/privacy-filter",
-                   aggregation_strategy="simple", device="cpu")
-    vals = []
+
+def _join_tags(tokens: list[dict]) -> list[dict]:
+    """The model's token tags as whole entities: [{"start", "end", "label", "score"}].
+
+    It tags each token B-, I-, E- or S- (begins, inside, ends, single). The pipeline's
+    own grouping only knows B- and I-, so it cut every entity before its last token:
+    "Maren Halvorsen" came back as "Maren Halvors" and "en", and since only whole
+    words are replaced, neither piece ever was. The score is the tokens' mean."""
+    spans, cur = [], None
+    for t in tokens:
+        tag, _, name = t["entity"].partition("-")
+        if not name:
+            continue
+        if cur and cur["label"] == name and tag in ("I", "E") and t["index"] == cur["last"] + 1:
+            cur["end"], cur["last"] = t["end"], t["index"]
+            cur["scores"].append(float(t["score"]))
+        else:
+            if cur:
+                spans.append(cur)
+            cur = {"start": t["start"], "end": t["end"], "label": name, "last": t["index"], "scores": [float(t["score"])]}
+        if tag in ("E", "S"):
+            spans.append(cur)
+            cur = None
+    if cur:
+        spans.append(cur)
+    return [{"start": s["start"], "end": s["end"], "label": s["label"], "score": sum(s["scores"]) / len(s["scores"])}
+            for s in spans]
+
+
+def model_spans(text: str, chunk: int = 6000, progress=None) -> list[dict]:
+    """Everything openai/privacy-filter tags in text, whatever its score, in order:
+    [{"start", "end", "label", "score"}]. label is the model's own (private_person, ...)."""
+    global _CLF
+    if _CLF is None:
+        from transformers import pipeline  # optional dependency
+        _CLF = pipeline("token-classification", model="openai/privacy-filter", aggregation_strategy="none", device="cpu")
+    out, done = [], 0
+    blank = PACKED.sub(lambda m: " " * len(m.group(0)), text)  # same length, so places still match
     for i in range(0, len(text), chunk):
-        part = text[i:i + chunk + 200]
-        for ent in clf(part):
-            label = MODEL_LABELS.get(ent.get("entity_group", ""))
-            if not label or label == "DATE" or ent["score"] < threshold:
-                continue
-            vals.append((part[ent["start"]:ent["end"]], label))
+        part = blank[i:i + chunk + 200]  # chunks overlap, so an entity at a seam is seen whole once
+        for s in _join_tags(_CLF(part) if part.strip() else []):
+            a, b = i + s["start"], i + s["end"]
+            while a < b and text[a].isspace():
+                a += 1
+            while b > a and text[b - 1].isspace():
+                b -= 1
+            if a < b and a >= done:  # not empty, and not the one the chunk before already found
+                out.append({"start": a, "end": b, "label": s["label"], "score": s["score"]})
+                done = b
+        if progress:
+            progress(min(i + chunk, len(text)), len(text))
+    return out
+
+
+def model_values(text: str, threshold: float = MODEL_CUTOFF, chunk: int = 6000) -> list[tuple[str, str]]:
+    vals = []
+    for s in model_spans(text, chunk):
+        label = MODEL_LABELS.get(s["label"])
+        if label and label != "DATE" and s["score"] >= threshold:
+            vals.append((text[s["start"]:s["end"]], label))
     return vals
 
 
