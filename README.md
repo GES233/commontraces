@@ -2,7 +2,7 @@
 
 commontraces is a crowdsourced collection of real sessions with coding agents like Claude Code and Codex: the logs already sitting on your computer. Once you publish a trace it's CC0 (public domain) for good, free for any person or organization to use.
 
-Anthropic and OpenAI see an enormous number of real sessions through their own products, and can mine them for training data. The open-source community and the labs that are behind have almost none. We want to give them that data and level the playing field.
+Current closed-source AI labs see an enormous number of real sessions through their own products, and can mine them for training data. The open-source community and the labs that are behind have almost none. We want to give them that data and level the playing field.
 
 The site is [commontraces.org](https://commontraces.org).
 
@@ -13,14 +13,14 @@ commontraces login     # approve a code in any browser
 commontraces           # pick sessions with the keyboard and upload them as private drafts
 ```
 
-The installer uses [uv](https://docs.astral.sh/uv/) if you have it, and plain Python 3.9+ otherwise. With uv you can also run it without installing: `uvx --from https://commontraces.org/dl/commontraces-0.3.0-py3-none-any.whl commontraces`. You can also skip the cli and upload a file in the browser.
+The installer uses [uv](https://docs.astral.sh/uv/) if you have it, and plain Python 3.9+ otherwise. With uv you can also run it without installing: `uvx --from https://commontraces.org/dl/commontraces-0.3.0-py3-none-any.whl commontraces`. You can also skip the cli and upload a file in the browser, where the same rules run on your computer before anything is sent.
 
 ## What happens to a session
 
 1. **It's cleaned on your machine.** Rules replace keys, tokens, emails and the like. Then a privacy model, also on your machine, replaces the names and addresses it's sure of. No session is sent to us or to any other service to be cleaned or checked.
 2. **You review it, or your agent does.** The cli writes the cleaned file, and beside it a short file that says what was replaced and what the model wasn't sure about.
 3. **It's uploaded as a private draft.** Only you can see it. Drafts are deleted after 24 hours.
-4. **You publish it.** From then on it's public domain and can't be taken back. It's never shown with your name, and you can publish it with no record that it was yours.
+4. **You publish it.** From then on it's public domain, and copies people have downloaded can't be pulled back. It's never shown with your name, and you can publish it with no record that it was yours.
 
 Nothing is ever uploaded or published by itself.
 
@@ -64,7 +64,7 @@ Cleaning has two passes, and both run on your computer.
 
 **Rules.** Patterns replace API keys, tokens, private keys, cookies, passwords in URLs, emails, phone numbers, card numbers, public IPs and your username in file paths. Each value gets a placeholder like `[EMAIL_1]`, the same one every time it appears, so the trace still reads right.
 
-**The privacy model.** [openai/privacy-filter](https://huggingface.co/openai/privacy-filter) reads the session after the rules and replaces the names and addresses it's sure of. It isn't installed by default because it's big: `commontraces model install` downloads about 4 GB, and the cli offers this once before your first upload. It's also slow without a graphics card. A 1 MB session took about 25 minutes on our test machine's CPU. Without the model you get the rules alone, and the cli says so. `commontraces model use <hugging face repo or folder>` swaps in another model.
+**The privacy model.** [openai/privacy-filter](https://huggingface.co/openai/privacy-filter) reads the session after the rules and replaces the names and addresses it's sure of. It isn't installed by default because it's big: `commontraces model install` downloads about 4 GB, and the cli offers this once before your first upload. It's also slow without a graphics card. A 1 MB session took about 25 minutes on our test machine's CPU. Without the model you get the rules alone, and the cli says so. `commontraces model use <hugging face repo or folder>` swaps in another token-classification model, saved for torch or as ONNX.
 
 **What it writes.** `commontraces prep 3` leaves these side by side:
 
@@ -74,7 +74,7 @@ Cleaning has two passes, and both run on your computer.
 
 To take something else out, run `commontraces redact name.cleaned.jsonl "Acme Corp" --as COMPANY`, or edit the file. Then `commontraces upload name.cleaned.jsonl` sends it as it stands.
 
-Neither pass knows a company name, a customer or an internal project when it sees one. That's what the review is for.
+Neither pass recognizes a company or a project name, so you or your agent still need to read the cleaned file.
 
 ## Pictures
 
@@ -121,7 +121,7 @@ The strongest signal is whether the session ran in a git repo that visitors can'
 
 It also reads what you typed for things like "confidential", customer or production data, a work email address, and personal matters like money, health or family. And it looks through the whole session for internal hostnames, links into a company's Jira, Slack or Notion, and cloud account ids.
 
-Each signal adds points. A repo visitors can't see is 5. Text marked confidential, internal hostnames, and money, health or ID details are 3 each. The rest are 2 each: links to work tools, cloud account ids, talk of customers, your employer or family, a work email address, a folder named something like `work` or `client`, and pictures. A total of 5 or more is high, 2 to 4 is medium, and less is low. So a private repo is high by itself, and so are two smaller signals together.
+Each signal adds points. A repo visitors can't see is 5. Text marked confidential, internal hostnames, and money, health or ID details are 3 each. The rest are 2 each: links to work tools, cloud account ids, talk of customers, your employer or family, a work email address, a folder named something like `work` or `client`, and pictures. A total of 5 or more is high, 2 to 4 is medium, and less is low. So a private repo is high by itself, and so is a 3-point signal with any other.
 
 Even a low-rated session can hold private details. Read the draft before you publish it.
 
@@ -157,7 +157,7 @@ We planted fake secrets and personal details into 40 real Claude Code and Codex 
 | Rules + the privacy model | 100% | 100% | 90-95% | 5-15% | ~25 min/MB on our CPU |
 | gitleaks | 75% | 0% | 0% | 0% | ~7 s/MB |
 
-Rules are precise but don't know what a name is. The model finds names but also flags a lot of harmless text, and it has no label for a company or a project. Neither is perfect, which is why every trace is reviewed before it goes public. The script is in [`eval/`](eval/).
+Rules are precise but don't know what a name is. The model finds names but also flags a lot of harmless text, and it has no label for a company or a project. Neither is perfect, so you read every trace before it goes public. The script is in [`eval/`](eval/).
 
 To see what the model flags in your own sessions, run `uv run eval/flag_review.py`. It writes one private page per session: the session as the rules left it, every piece of text the model tagged with its label and score, and each place the cli would put a placeholder. You mark the false flags there and download the list.
 
