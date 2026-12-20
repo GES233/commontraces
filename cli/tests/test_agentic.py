@@ -1,0 +1,246 @@
+import json, os, subprocess, sys
+import pytest
+sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
+import commontraces as ct
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+@pytest.fixture(autouse=True)
+def sandbox(tmp_path, monkeypatch):
+    """Each test gets its own config and cache, and never asks the network about a repo."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("COMMONTRACES_OFFLINE", "1")
+    ct._MEMO.clear()
+
+
+def raw(text, cwd="/home/jane/oss/tool"):
+    """A Claude Code session file."""
+    rows = [{"type": "user", "sessionId": "s", "uuid": "1", "cwd": cwd, "message": {"role": "user", "content": text}},
+            {"type": "assistant", "sessionId": "s", "uuid": "2",
+             "message": {"id": "m", "model": "claude-x", "role": "assistant", "content": [{"type": "text", "text": "ok"}]}}]
+    return "\n".join(json.dumps(r) for r in rows) + "\n"
+
+
+def trace(typed, tool="", agent="ok"):
+    """The same session after conversion, which is what the privacy check reads."""
+    msgs = [{"role": "user", "content": typed}, {"role": "assistant", "content": agent}]
+    if tool:
+        msgs.append({"role": "tool", "content": tool})
+    return ct.to_sts("claude-code", "claude-x", msgs)
+
+
+def repo(tmp_path, url, license=False, name="proj"):
+    d = tmp_path / name
+    (d / ".git").mkdir(parents=True)
+    (d / ".git" / "config").write_text(f'[core]\n\tbare = false\n[remote "origin"]\n\turl = {url}\n\tfetch = +refs/heads/*\n')
+    if license:
+        (d / "LICENSE").write_text("MIT")
+    return str(d)
+
+
+def why(pv):
+    return " | ".join(r["why"] for r in pv["reasons"])
+
+
+def test_ordinary_code_is_low():
+    code = ('@app.get("/x")\ndef f(): return X@np.linalg.pinv(X)\n+@pytest.fixture\nthreading.local() self.internal = 1\n'
+            'the client sends a request to our customers endpoint; icon@2x.png; see https://github.com/python/cpython/issues/1\n'
+            'GLM-4 RTX-4090 SHA-256 at work on it; diagnosed the bug; proprietary license; 10.0.0.5; ec2.internal\n'
+            'https://api.slack.com/methods https://example.slack.com ubuntu@ec2-1-2-3-4.compute.amazonaws.com')
+    pv = ct.privacy_check(trace("fix the failing test in parser.py, then run pytest", tool=code, agent=code))
+    assert pv == {"level": "low", "score": 0, "reasons": []}
+
+
+def test_company_signals():
+    pv = ct.privacy_check(trace("This doc is confidential. Deploy to https://api.payments.internal:8443/v1 and email "
+                                "bob@acme-corp.com about it. Our customers need it."))
+    assert pv["level"] == "high"
+    for s in ("confidential", "api.payments.internal", "acme-corp.com", "our customers"):
+        assert s in why(pv)
+    tools = ct.privacy_check(trace("look at this", tool="see https://bigbank.atlassian.net/browse/PAY-12 and "
+                                                         "arn:aws:iam::482910374651:role/deploy on db1.prod.acme.corp"))
+    assert tools["level"] == "high" and "atlassian" in why(tools) and "arn:aws" in why(tools) and "db1.prod.acme.corp" in why(tools)
+    marked = ct.privacy_check(trace("summarize the file", tool="ACME CORP. STRICTLY CONFIDENTIAL. Internal use only."))
+    assert marked["level"] == "medium" and "marked confidential" in why(marked)
+
+
+def test_personal_signals():
+    pv = ct.privacy_check(trace("help me write to my landlord about the lease, and work out my taxes from my salary"))
+    assert pv["level"] == "high" and {r["kind"] for r in pv["reasons"]} == {"personal"}
+    # the same words in a file the agent read aren't the user's own life
+    assert ct.privacy_check(trace("read notes.txt", tool="my landlord and my salary"))["level"] == "low"
+
+
+def test_where_it_ran(tmp_path, monkeypatch):
+    t = trace("fix the build")
+    private_host = ct.privacy_check(t, repo(tmp_path, "git@git.acme.io:platform/billing.git", name="a"))
+    assert private_host["level"] == "high" and "git.acme.io, which isn't a public git host" in why(private_host)
+    # offline, a repo on github is only a question, and a license file answers it
+    unlicensed = ct.privacy_check(t, repo(tmp_path, "https://github.com/acme/billing.git", name="b"))
+    assert unlicensed["level"] == "medium" and "github.com/acme/billing" in why(unlicensed)
+    assert ct.privacy_check(t, repo(tmp_path, "https://github.com/acme/tool", license=True, name="c"))["level"] == "low"
+    # online, the repo's page says
+    monkeypatch.delenv("COMMONTRACES_OFFLINE")
+    asked = []
+    monkeypatch.setattr(ct, "repo_public", lambda host, path, cache=None: asked.append((host, path)) or False)
+    priv = ct.privacy_check(t, repo(tmp_path, "git@github.com:acme/billing.git", license=True, name="d"))
+    assert priv["level"] == "high" and "github.com/acme/billing, which isn't a public repo" in why(priv)
+    assert asked == [("github.com", "acme/billing")]
+    monkeypatch.setattr(ct, "repo_public", lambda host, path, cache=None: True)
+    assert ct.privacy_check(t, repo(tmp_path, "git@github.com:acme/open.git", name="e"))["level"] == "low"
+    # a subfolder of the repo, and a worktree whose .git is a pointer
+    sub = tmp_path / "a" / "src" / "deep"
+    sub.mkdir(parents=True)
+    assert ct.privacy_check(t, str(sub))["level"] == "high"
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    (tmp_path / "a" / ".git" / "worktrees" / "wt").mkdir(parents=True)
+    (wt / ".git").write_text(f"gitdir: {tmp_path / 'a' / '.git' / 'worktrees' / 'wt'}\n")
+    assert ct.privacy_check(t, str(wt))["level"] == "high"
+    # folder names
+    assert "folder name says work" in why(ct.privacy_check(t, "/home/jane/work/api"))
+    assert "folder name says internal" in why(ct.privacy_check(t, "/home/jane/acme-internal"))
+    assert ct.privacy_check(t, "/home/jane/homework/network-tools")["level"] == "low"
+
+
+def test_remote_urls(tmp_path, monkeypatch):
+    assert ct.parse_remote("git@github.com:acme/billing.git") == ("github.com", "acme/billing")
+    assert ct.parse_remote("https://token@gitlab.com/group/sub/repo.git/") == ("gitlab.com", "group/sub/repo")
+    assert ct.parse_remote("ssh://git@git.acme.io:2222/platform/billing") == ("git.acme.io", "platform/billing")
+    # ssh config aliases, as deploy keys use
+    monkeypatch.setattr(ct, "HOME", str(tmp_path))
+    (tmp_path / ".ssh").mkdir()
+    (tmp_path / ".ssh" / "config").write_text("Host work other\n  HostName git.acme.io\n  User git\n")
+    assert ct.parse_remote("work:platform/billing.git") == ("git.acme.io", "platform/billing")
+    assert ct.parse_remote("github-deploy:acme/tool.git") == ("github.com", "acme/tool")
+    assert ct.parse_remote("/srv/git/local.git") is None
+
+
+def test_folders(tmp_path, monkeypatch):
+    monkeypatch.setattr(ct, "HOME", "/home/jane")
+    assert ct.folder_matches("/home/jane/work/acme/api", "/home/jane/work")
+    assert not ct.folder_matches("/home/jane/workshop", "/home/jane/work")
+    assert ct.folder_matches("/home/jane/src/acme-api", "/home/jane/src/acme-*")
+    ct.save_config({"exclude": ["/home/jane/work"]})
+    assert not ct.folder_allowed("/home/jane/work/x") and ct.folder_allowed("/home/jane/oss/x") and ct.folder_allowed(None)
+    ct.save_config({"include": ["/home/jane/oss"]})
+    assert ct.folder_allowed("/home/jane/oss/x") and not ct.folder_allowed("/home/jane/play") and not ct.folder_allowed(None)
+    f = tmp_path / "s.jsonl"
+    f.write_text(raw("hello", cwd="/home/jane/oss/tool"))
+    assert ct.session_folder(str(f)) == "/home/jane/oss/tool"
+    if os.name != "nt":
+        assert oct(os.stat(ct.config_path()).st_mode & 0o777) == "0o600"
+
+
+def test_prepare_reports_privacy_before_redaction(tmp_path):
+    f = tmp_path / "s.jsonl"
+    f.write_text(raw("email carol@bigbank-corp.com about the outage on db1.prod.bigbank.internal"))
+    r = ct.prepare(str(f))
+    assert "carol@" not in r["text"]                        # redacted in the file
+    assert "bigbank-corp.com" in json.dumps(r["privacy"])   # but the check saw it
+    assert r["folder"] == "/home/jane/oss/tool" and os.path.exists(r["path"]) and r["messages"] == 2
+
+
+def test_upload_rules(tmp_path, monkeypatch):
+    sent = []
+    monkeypatch.setattr(ct, "upload_draft", lambda site, tok, content, title, notes="", outcome="unsure":
+                        sent.append(title) or {"id": len(sent), "review_url": f"{site}/item/{len(sent)}"})
+    up = lambda target, **kw: ct.upload_one("http://site", "tok", str(target), interactive=False, out=lambda *_: None, **kw)
+    plain = tmp_path / "plain.jsonl"
+    plain.write_text(raw("refactor the parser"))
+    assert "--yes" in up(plain)["stopped"] and not sent            # scripts must say yes
+    assert up(plain, yes=True)["uploaded"] and sent == ["refactor the parser"]
+    work_dir = repo(tmp_path, "git@git.acme.io:platform/billing.git")
+    work = tmp_path / "work.jsonl"
+    work.write_text(raw("refactor the billing parser", cwd=work_dir))
+    r = up(work, yes=True)
+    assert "privacy check says high" in r["stopped"] and len(sent) == 1
+    # editing the cleaned file doesn't make a private repo public
+    r2 = up(r["path"], yes=True)
+    assert "privacy check says high" in r2["stopped"] and r2["folder"] == work_dir and len(sent) == 1
+    assert up(r["path"], yes=True, force=True, title="Refactor a parser")["uploaded"] and sent[-1] == "Refactor a parser"
+    # an excluded folder stops it too
+    ct.save_config({"exclude": ["/home/jane/oss"]})
+    assert "excluded" in up(plain, yes=True)["stopped"]
+    ct.save_config({})
+    monkeypatch.setattr(ct, "MAX_UPLOAD", 100)
+    assert "MB" in up(plain, yes=True)["stopped"]
+
+
+def test_numbers_mean_the_last_list(tmp_path, monkeypatch):
+    a, b = tmp_path / "a.jsonl", tmp_path / "b.jsonl"
+    a.write_text(raw("first task"))
+    b.write_text(raw("second task"))
+    order = [("claude-code", str(a), 300, 2.0), ("claude-code", str(b), 300, 1.0)]
+    monkeypatch.setattr(ct, "discover", lambda sub=False, with_time=False: order if with_time else [x[:3] for x in order])
+    rows = ct.sessions()
+    assert [r["n"] for r in rows] == [1, 2] and rows[0]["first"] == "first task" and rows[0]["privacy"]["level"] == "low"
+    order.reverse()  # another agent touched b, so it's now the newest
+    assert ct.resolve("1") == str(a)
+    assert ct.sessions()[0]["path"] == str(b) and ct.resolve("1") == str(b)
+
+
+def test_mcp_and_json(tmp_path):
+    env = dict(os.environ, HOME=str(tmp_path), USERPROFILE=str(tmp_path), COMMONTRACES_SITE="http://127.0.0.1:9")
+    f = tmp_path / "s.jsonl"
+    f.write_text(raw("refactor the parser"))
+    msgs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "prepare_session", "arguments": {"session": str(f)}}},
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "upload_draft", "arguments": {"path": "x.cleaned.jsonl", "title": "t"}}},
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "nope", "arguments": {}}}]
+    cli = [sys.executable, os.path.join(HERE, "commontraces.py")]
+    p = subprocess.run(cli + ["mcp"], input="\n".join(json.dumps(m) for m in msgs) + "\n",
+                       capture_output=True, text=True, env=env, timeout=60)
+    out = [json.loads(l) for l in p.stdout.splitlines()]
+    assert [o["id"] for o in out] == [1, 2, 3, 4, 5]
+    assert out[0]["result"]["serverInfo"]["name"] == "commontraces"
+    assert {t["name"] for t in out[1]["result"]["tools"]} >= {"list_sessions", "prepare_session", "upload_draft", "publish_draft", "folders", "login"}
+    prepared = json.loads(out[2]["result"]["content"][0]["text"])
+    assert prepared["privacy"]["level"] == "low" and prepared["path"].endswith(".cleaned.jsonl")
+    assert "Not logged in" in out[3]["result"]["content"][0]["text"]
+    assert out[4]["error"]["code"] == -32602
+    j = subprocess.run(cli + ["check", str(f), "--json"], capture_output=True, text=True, env=env)
+    assert json.loads(j.stdout)["privacy"]["level"] == "low"
+    w = subprocess.run(cli + ["whoami", "--json"], capture_output=True, text=True, env=env)
+    assert json.loads(w.stdout) == {"logged_in": False, "site": "http://127.0.0.1:9"}
+    u = subprocess.run(cli + ["upload", str(f), "--json"], capture_output=True, text=True, env=env)
+    assert u.returncode == 1 and "not logged in" in json.loads(u.stdout)["error"]
+
+
+def test_login_can_finish_in_a_later_command(monkeypatch, capsys):
+    """`login --json` returns the link at once; whichever command runs after the user
+    approves it picks the token up. That's what lets an agent log a machine in."""
+    site, state = "https://example.test", {"status": 428}
+
+    def fake_call(s, method, path, body=None, token=None, timeout=60):
+        if path == "/api/device":
+            return {"device_code": "dc", "user_code": "ABCD-EFGH", "verification_path_complete": "/device?code=ABCD-EFGH",
+                    "expires_in": 900, "interval": 0}
+        if path == "/api/device/token":
+            if state["status"] != 200:
+                raise ct.SiteError(state["status"], "not yet")
+            return {"token": "ct_test", "name": "jane"}
+        if path == "/api/me":
+            return {"name": "jane", "drafts": [], "traces": 0}
+        raise AssertionError(path)
+    monkeypatch.setattr(ct, "call", fake_call)
+    assert ct.main(["--site", site, "login", "--json"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["url"] == site + "/device?code=ABCD-EFGH" and out["code"] == "ABCD-EFGH"
+    assert ct.token_of(site) is None and ct.load_config()["pending"]["user_code"] == "ABCD-EFGH"  # still waiting
+    assert ct.token_of("https://other.test") is None  # a login for one site isn't tried on another
+    state["status"] = 200
+    assert ct.main(["--site", site, "whoami", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["logged_in"] is True
+    cfg = ct.load_config()
+    assert cfg["token"] == "ct_test" and cfg["name"] == "jane" and "pending" not in cfg
+    # a code the user turned down is forgotten
+    ct.main(["--site", site, "logout"])
+    capsys.readouterr()
+    ct.main(["--site", site, "login", "--json"])
+    state["status"] = 403
+    assert ct.token_of(site) is None and "pending" not in ct.load_config()

@@ -14,11 +14,12 @@ import re
 import secrets
 import sys
 import time
+import urllib.parse
 from collections import defaultdict
 from pathlib import Path
 
 from fastapi import FastAPI, Form, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -45,7 +46,7 @@ CLIENT_IP_HEADER = os.environ.get("CP_CLIENT_IP_HEADER", "")
 # If set, requests must carry X-Origin-Auth with this value. Have the proxy add it
 # (a Cloudflare request header rule), so nobody can reach the app around the proxy.
 ORIGIN_SECRET = os.environ.get("CP_ORIGIN_SECRET", "")
-MAX_BYTES = 10 * 1024 * 1024
+MAX_BYTES = ct.MAX_UPLOAD  # 10 MB, the same number the cli checks before it uploads
 DRAFT_TTL = 24 * 3600
 FLAGS_TO_HIDE = 3
 
@@ -106,10 +107,32 @@ def csrf_for(token: str) -> str:
     return hmac.new(SECRET.encode(), token.encode(), "sha256").hexdigest()[:32]
 
 
+def token_hash(tok: str) -> str:
+    return hashlib.sha256(tok.encode()).hexdigest()
+
+
+def new_token(c, uid: int, label: str) -> str:
+    """A token for the cli or an agent. We keep only its hash, so it's shown once."""
+    tok = "ct_" + secrets.token_urlsafe(32)
+    c.execute("insert into tokens(user_id, hash, label, created) values(?,?,?,?)",
+              (uid, token_hash(tok), label[:80], time.time()))
+    return tok
+
+
 def current_user(request: Request, c):
     auth = request.headers.get("authorization", "")
     if auth.lower().startswith("bearer "):
-        return c.execute("select * from users where api_token=?", (auth[7:].strip(),)).fetchone()
+        tok = auth[7:].strip()
+        # A token can upload drafts and publish them. The rest of the account (deleting,
+        # feedback, the profile, logging in other machines) takes a browser login.
+        if not tok or not request.url.path.startswith("/api/"):
+            return None
+        h = token_hash(tok)
+        u = c.execute("select u.* from users u join tokens t on t.user_id=u.id where t.hash=?", (h,)).fetchone()
+        if u:
+            c.execute("update tokens set last_used=? where hash=?", (time.time(), h))
+            return u
+        return c.execute("select * from users where api_token=?", (tok,)).fetchone()  # tokens made before 0.2
     tok = request.cookies.get("s")
     if not tok:
         return None
@@ -118,6 +141,12 @@ def current_user(request: Request, c):
 
 def require_user(request: Request, c, csrf: str | None = None, check_csrf=True):
     u = current_user(request, c)
+    if not u and request.headers.get("authorization"):
+        if not request.url.path.startswith("/api/"):
+            raise HTTPException(403, "a token only works for uploading and publishing; use the site for this")
+        raise HTTPException(401, "this machine's login isn't valid any more; run `commontraces login`")
+    if not u and request.url.path.startswith("/api/"):
+        raise HTTPException(401, "log in first")
     if not u:
         raise HTTPException(303, headers={"Location": "/login"})
     if check_csrf and not request.headers.get("authorization"):
@@ -139,7 +168,8 @@ def ago(t: float) -> str:
 
 def render(request: Request, name: str, c, **ctx):
     u = current_user(request, c)
-    ctx.update(request=request, me=u, site=SITE_NAME, ago=ago, source_url=SOURCE_URL,
+    ctx.setdefault("steps", None)
+    ctx.update(request=request, me=u, site=SITE_NAME, ago=ago, source_url=SOURCE_URL, site_url=site_url(request),
                csrf=csrf_for(request.cookies.get("s", "")) if u else "", turnstile=TURNSTILE_SITEKEY)
     return tpl.TemplateResponse(request, name, ctx)
 
@@ -191,7 +221,11 @@ def front(request: Request, p: int = 1):
         now = time.time()
         # Recent traces rise, and feedback keeps them up a little longer.
         rows = sorted(rows, key=lambda r: -(r["n_comments"] + 1) / ((now - r["published"]) / 3600 + 2) ** 1.5)
-        return render(request, "list.html", c, items=rows[(p - 1) * 30:p * 30], page=p, more=len(rows) > p * 30, start=(p - 1) * 30)
+        # Until you've published something, the front page shows how to.
+        me = current_user(request, c)
+        steps = start_steps(c, me) if me else None
+        return render(request, "list.html", c, items=rows[(p - 1) * 30:p * 30], page=p, more=len(rows) > p * 30,
+                      start=(p - 1) * 30, contribute=p == 1 and not (steps and steps["publish"]), steps=steps)
 
 
 @app.get("/new", response_class=HTMLResponse)
@@ -239,8 +273,11 @@ def item(request: Request, iid: int):
         # The trace itself is loaded by the browser (static/trace.js), so pages stay small.
         comments = c.execute("""select c.*, u.name as by from comments c join users u on u.id=c.user_id
             where c.item_id=? and c.dead=0 order by c.created""", (iid,)).fetchall()
+        draft = it["published"] is None
+        # On a draft, show its owner the same privacy check the cli runs.
+        privacy = ct.privacy_check(content_of(it)) if draft and owner else None
         return render(request, "item.html", c, it=it, src=trace_src(it), comments=comments, owner=owner,
-                      draft=it["published"] is None)
+                      draft=draft, privacy=privacy)
 
 
 @app.get("/item/{iid:int}.jsonl")
@@ -298,15 +335,46 @@ def user(request: Request, name: str):
         else:
             items = []
         stats = contributions(c, u["id"]) if own or u["show_stats"] else None
-        return render(request, "user.html", c, u=u, items=items, stats=stats, own=own)
+        tokens = c.execute("select id, label, created, last_used from tokens where user_id=? order by created desc",
+                           (u["id"],)).fetchall() if own else []
+        if own and u["api_token"]:
+            tokens = list(tokens) + [{"id": 0, "label": "token made before devices", "created": u["created"], "last_used": None}]
+        return render(request, "user.html", c, u=u, items=items, stats=stats, own=own, tokens=tokens,
+                      steps=start_steps(c, u) if own else None)
+
+
+def start_steps(c, u) -> dict:
+    """How far someone is through getting started, for the checklist on their own page."""
+    logged_in = bool(u["api_token"]) or bool(c.execute("select 1 from tokens where user_id=?", (u["id"],)).fetchone())
+    uploaded = bool(c.execute("select 1 from items where user_id=?", (u["id"],)).fetchone())
+    published = bool(c.execute("select 1 from items where user_id=? and published is not null", (u["id"],)).fetchone())
+    return {"login": logged_in, "upload": uploaded, "publish": published}
 
 
 @app.post("/user/token")
-def new_token(request: Request, csrf: str = Form("")):
+def make_token(request: Request, csrf: str = Form(""), label: str = Form("")):
     with db() as c:
         u = require_user(request, c, csrf)
-        c.execute("update users set api_token=? where id=?", ("ct_" + secrets.token_urlsafe(24), u["id"]))
-        return RedirectResponse(f"/user/{u['name']}", 303)
+        tok = new_token(c, u["id"], label.strip() or "made on the website")
+        return render(request, "token.html", c, token=tok)
+
+
+@app.post("/user/token/{tid:int}/revoke")
+def revoke_token(request: Request, tid: int, csrf: str = Form("")):
+    with db() as c:
+        u = require_user(request, c, csrf)
+        c.execute("delete from tokens where id=? and user_id=?", (tid, u["id"]))
+        c.execute("update users set api_token=null where id=? and ?=0", (u["id"], tid))
+        return RedirectResponse("/account", 303)
+
+
+@app.get("/account")
+def account(request: Request):
+    with db() as c:
+        u = current_user(request, c)
+        if not u:
+            return RedirectResponse("/login?next=/account", 303)
+        return user(request, u["name"])
 
 
 @app.post("/user/about")
@@ -415,7 +483,8 @@ def signup(request: Request, name: str = Form(...), pw: str = Form(...), next: s
         first = c.execute("select count(*) from users").fetchone()[0] == 0
         uid = c.execute("insert into users(name, pw, created, is_admin) values(?,?,?,?) returning id",
                         (name, hash_pw(pw), time.time(), int(first))).fetchone()["id"]
-        return start_session(c, uid, next)
+        # New accounts land on their own page, which walks them through the first upload.
+        return start_session(c, uid, next if next.startswith("/device") else "/account")
 
 
 @app.get("/logout")
@@ -425,6 +494,175 @@ def logout(request: Request):
     r = RedirectResponse("/", 303)
     r.delete_cookie("s")
     return r
+
+
+# ---------------------------------------------------------------------------
+# logging in from the cli (device flow, as in `gh auth login`)
+#
+# The cli asks for a code, shows it, and polls. You approve it on this site from
+# any browser, so it works over ssh and on machines with no browser at all.
+# Nothing listens on the cli's machine and no token ever goes through a URL.
+# ---------------------------------------------------------------------------
+DEVICE_TTL = 15 * 60
+CODE_ALPHABET = "BCDFGHJKLMNPQRSTVWXZ"  # no vowels, so codes never spell words
+
+
+def norm_code(code: str) -> str:
+    c = re.sub(r"[^A-Z]", "", code.upper())
+    return f"{c[:4]}-{c[4:8]}" if len(c) == 8 else ""
+
+
+@app.post("/api/device")
+async def device_start(request: Request):
+    if limited("device:" + client_ip(request), 30, 3600):
+        raise HTTPException(429, "too many login attempts from here; wait a bit")
+    try:
+        label = str((await request.json()).get("label") or "")
+    except (ValueError, json.JSONDecodeError, AttributeError):
+        label = ""
+    label = re.sub(r"[^\w .@:()/\-]", "", label)[:80] or "commontraces cli"
+    code = secrets.token_urlsafe(32)
+    with db() as c:
+        c.execute("delete from devices where created < ?", (time.time() - DEVICE_TTL,))
+        for _ in range(5):
+            user_code = norm_code("".join(secrets.choice(CODE_ALPHABET) for _ in range(8)))
+            if not c.execute("select 1 from devices where user_code=?", (user_code,)).fetchone():
+                break
+        c.execute("insert into devices(code_hash, user_code, label, created) values(?,?,?,?)",
+                  (token_hash(code), user_code, label, time.time()))
+    return {"device_code": code, "user_code": user_code, "verification_path": "/device",
+            "verification_path_complete": f"/device?code={user_code}", "interval": 2, "expires_in": DEVICE_TTL}
+
+
+@app.post("/api/device/token")
+async def device_token(request: Request):
+    try:
+        code = str((await request.json()).get("device_code") or "")
+    except (ValueError, json.JSONDecodeError, AttributeError):
+        code = ""
+    with db() as c:
+        d = c.execute("select * from devices where code_hash=?", (token_hash(code),)).fetchone()
+        if not d or time.time() - d["created"] > DEVICE_TTL:
+            return JSONResponse({"error": "expired"}, status_code=410)
+        if d["denied"]:
+            c.execute("delete from devices where code_hash=?", (d["code_hash"],))
+            return JSONResponse({"error": "denied"}, status_code=403)
+        if not d["user_id"]:
+            return JSONResponse({"error": "pending"}, status_code=428)
+        # Approved. Make the token now and hand it over once; we only ever store its hash.
+        c.execute("delete from devices where code_hash=?", (d["code_hash"],))
+        name = c.execute("select name from users where id=?", (d["user_id"],)).fetchone()["name"]
+        return {"token": new_token(c, d["user_id"], d["label"]), "name": name}
+
+
+def pending_device(c, code: str):
+    code = norm_code(code)
+    if not code:
+        return None
+    d = c.execute("select * from devices where user_code=?", (code,)).fetchone()
+    if not d or d["user_id"] or d["denied"] or time.time() - d["created"] > DEVICE_TTL:
+        return None
+    return d
+
+
+@app.get("/device", response_class=HTMLResponse)
+def device_page(request: Request, code: str = ""):
+    with db() as c:
+        if not current_user(request, c):
+            nxt = "/device" + (f"?code={norm_code(code)}" if norm_code(code) else "")
+            return RedirectResponse("/login?next=" + urllib.parse.quote(nxt, safe=""), 303)
+        return render(request, "device.html", c, code=norm_code(code) or code[:9], d=pending_device(c, code),
+                      tried=bool(code), done="")
+
+
+@app.post("/device", response_class=HTMLResponse)
+def device_answer(request: Request, code: str = Form(""), action: str = Form(""), csrf: str = Form("")):
+    with db() as c:
+        u = require_user(request, c, csrf)
+        if limited(f"device-answer:{u['id']}", 30, 3600):
+            raise HTTPException(429, "too many tries; wait a bit")
+        d = pending_device(c, code)
+        if not d:
+            return render(request, "device.html", c, code=code[:9], d=None, tried=True, done="")
+        if action == "approve":
+            c.execute("update devices set user_id=? where code_hash=?", (u["id"], d["code_hash"]))
+            done = "approved"
+        else:
+            c.execute("update devices set denied=1 where code_hash=?", (d["code_hash"],))
+            done = "denied"
+        return render(request, "device.html", c, code=d["user_code"], d=None, tried=False, done=done)
+
+
+# ---------------------------------------------------------------------------
+# installing the cli
+# ---------------------------------------------------------------------------
+def site_url(request: Request) -> str:
+    """This site's public address, for install scripts and agent instructions."""
+    if os.environ.get("CP_SITE_URL"):
+        return os.environ["CP_SITE_URL"].rstrip("/")
+    scheme = "https" if os.environ.get("CP_SECURE") == "1" else request.url.scheme
+    return f"{scheme}://{request.headers.get('host', 'localhost')}"
+
+
+def build_wheel() -> tuple[str, bytes]:
+    """A wheel of the one-file cli, made here so `uv tool install <url>` works without PyPI."""
+    import base64
+    import io
+    import zipfile
+    ver = ct.__version__
+    dist = f"commontraces-{ver}.dist-info"
+    files = {
+        "commontraces.py": (ROOT.parent / "cli" / "commontraces.py").read_bytes(),
+        f"{dist}/METADATA": (f"Metadata-Version: 2.1\nName: commontraces\nVersion: {ver}\n"
+                             "Summary: Find your coding-agent traces, scrub them on your own machine, and share them.\n"
+                             "License: MIT\nRequires-Python: >=3.9\n").encode(),
+        f"{dist}/WHEEL": b"Wheel-Version: 1.0\nGenerator: commontraces\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+        f"{dist}/entry_points.txt": b"[console_scripts]\ncommontraces = commontraces:main\n",
+    }
+    record = ""
+    for name, data in files.items():
+        digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
+        record += f"{name},sha256={digest},{len(data)}\n"
+    files[f"{dist}/RECORD"] = (record + f"{dist}/RECORD,,\n").encode()
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, data in files.items():
+            info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+            info.external_attr = 0o644 << 16
+            info.compress_type = zipfile.ZIP_DEFLATED
+            z.writestr(info, data)
+    return f"commontraces-{ver}-py3-none-any.whl", buf.getvalue()
+
+
+WHEEL_NAME, WHEEL = build_wheel()
+
+
+@app.get("/dl/{name}")
+def wheel(name: str):
+    if name != WHEEL_NAME:
+        raise HTTPException(404, f"the current version is /dl/{WHEEL_NAME}")
+    return Response(WHEEL, media_type="application/zip", headers={"Cache-Control": "public, max-age=86400"})
+
+
+def _script(request: Request, name: str, media: str) -> PlainTextResponse:
+    text = (ROOT / "install" / name).read_text()
+    text = text.replace("__SITE__", site_url(request)).replace("__WHEEL__", WHEEL_NAME)
+    return PlainTextResponse(text, media_type=media, headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/install.sh")
+def install_sh(request: Request):
+    return _script(request, "install.sh", "text/x-shellscript")
+
+
+@app.get("/install.ps1")
+def install_ps1(request: Request):
+    return _script(request, "install.ps1", "text/plain")
+
+
+@app.get("/skill.md")
+def skill_md(request: Request):
+    return _script(request, "SKILL.md", "text/markdown")
 
 
 # ---------------------------------------------------------------------------
@@ -540,20 +778,48 @@ async def api_draft(request: Request):
 def publish(request: Request, iid: int, csrf: str = Form(""), ack: str = Form("")):
     with db() as c:
         u = require_user(request, c, csrf)
-        it = c.execute("select * from items where id=? and user_id=?", (iid, u["id"])).fetchone()
-        if not it or it["published"]:
-            raise HTTPException(404)
         if ack != "yes":
             raise HTTPException(400, "tick the box to confirm this becomes public")
-        today = c.execute("select count(*) from items where user_id=? and published > ?", (u["id"], time.time() - 86400)).fetchone()[0]
-        if today >= daily_cap(u):
-            raise HTTPException(429, f"you've published {today} today, which is the limit for now. Accounts get more room after their first week.")
-        key = f"traces/{it['sha'][:2]}/{it['sha']}.jsonl.gz"
-        if it["blob_key"] != key:
-            store.copy(it["blob_key"], key)
-            store.delete(it["blob_key"])
-        c.execute("update items set published=?, blob_key=? where id=?", (time.time(), key, iid))
+        do_publish(c, u, iid)
         return RedirectResponse(f"/item/{iid}", 303)
+
+
+@app.post("/api/item/{iid}/publish")
+async def api_publish(request: Request, iid: int):
+    """Publish a draft from the cli. The client must send {"confirm": "public"}."""
+    try:
+        d = await request.json()
+    except (ValueError, json.JSONDecodeError):
+        d = {}
+    if d.get("confirm") != "public":
+        raise HTTPException(400, 'send {"confirm": "public"} to make this draft public')
+    with db() as c:
+        u = require_user(request, c)
+        do_publish(c, u, iid)
+        return {"id": iid, "url": f"/item/{iid}"}
+
+
+@app.get("/api/me")
+def api_me(request: Request):
+    with db() as c:
+        u = require_user(request, c, check_csrf=False)
+        drafts = c.execute("select id, title, created from items where user_id=? and published is null order by created desc",
+                           (u["id"],)).fetchall()
+        return {"name": u["name"], "drafts": [dict(d) for d in drafts], **contributions(c, u["id"])}
+
+
+def do_publish(c, u, iid: int):
+    it = c.execute("select * from items where id=? and user_id=?", (iid, u["id"])).fetchone()
+    if not it or it["published"]:
+        raise HTTPException(404, "no draft with that number")
+    today = c.execute("select count(*) from items where user_id=? and published > ?", (u["id"], time.time() - 86400)).fetchone()[0]
+    if today >= daily_cap(u):
+        raise HTTPException(429, f"you've published {today} today, which is the limit for now. Accounts get more room after their first week.")
+    key = f"traces/{it['sha'][:2]}/{it['sha']}.jsonl.gz"
+    if it["blob_key"] != key:
+        store.copy(it["blob_key"], key)
+        store.delete(it["blob_key"])
+    c.execute("update items set published=?, blob_key=? where id=?", (time.time(), key, iid))
 
 
 @app.post("/item/{iid}/delete")

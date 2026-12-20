@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}log in a device | {{ site }}{% endblock %}
+{% block main %}
+{% if done == 'approved' %}
+<h2>Done</h2>
+<p>That machine is now logged in as {{ me.name }}. Go back to your terminal.</p>
+<p><a href="/account">Your page</a> lists every logged-in machine, and you can remove any of them there.</p>
+{% elif done == 'denied' %}
+<h2>Cancelled</h2>
+<p>That code can't be used now. Run <code>commontraces login</code> again if you meant to log in.</p>
+{% elif d %}
+<h2>Log in a device?</h2>
+<p>Code <b class="code">{{ d.user_code }}</b>, asked for by <b>{{ d.label }}</b> {{ ago(d.created) }}.</p>
+<p>Approve it only if you or your agent just ran <code>commontraces login</code> there and the code matches the one in the terminal. That machine will be able to upload drafts as {{ me.name }} and publish them, until you remove it from <a href="/account">your page</a>.</p>
+<form method="post" action="/device"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="code" value="{{ d.user_code }}">
+  <button name="action" value="approve">Approve</button> <button name="action" value="deny" class="link">cancel</button></form>
+{% else %}
+<h2>Log in a device</h2>
+{% if tried %}<p class="err">That code isn't valid any more. Codes last 15 minutes. Run <code>commontraces login</code> again for a new one.</p>{% endif %}
+<form method="get" action="/device"><p>Enter the code your terminal shows.</p>
+  <p><input name="code" value="{{ code }}" placeholder="ABCD-EFGH" size="12" autocomplete="off" autocapitalize="characters" autofocus> <button>continue</button></p></form>
+{% endif %}
+{% endblock %}

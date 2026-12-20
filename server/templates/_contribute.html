@@ -1,0 +1,11 @@
+<ol class="steps">
+  <li class="{{ 'done' if me else '' }}">{% if me %}Make an account{% else %}<a href="/login#signup">Make an account</a>{% endif %}. No email needed.</li>
+  <li class="{{ 'done' if steps and steps.login else '' }}">Install the cli:<br>
+    <code>curl -fsSL {{ site_url }}/install.sh | sh</code><br>
+    <span class="dim">Windows PowerShell:</span> <code>irm {{ site_url }}/install.ps1 | iex</code></li>
+  <li class="{{ 'done' if steps and steps.login else '' }}">Log in: <code>commontraces login</code>. You approve a code in the browser, so it works over ssh too.</li>
+  <li class="{{ 'done' if steps and steps.upload else '' }}">Upload: run <code>commontraces</code> and pick sessions with the arrow keys. Each one is cleaned and checked for company and personal information on your machine, then saved here as a private draft.</li>
+  <li class="{{ 'done' if steps and steps.publish else '' }}">Read the draft and publish it. Once it's published it's public domain, and it can't be taken back.</li>
+</ol>
+<p class="dim">Or let your agent do it: run <code>commontraces setup</code>, then ask Claude Code or Codex to share your last session on {{ site }}. It saves a private draft for you to read, and only publishes if you tell it to.</p>
+<p class="dim">Rather use the browser? <a href="/submit">Upload a file here</a>.</p>

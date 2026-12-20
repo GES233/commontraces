@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """commontraces: find your agent traces, scrub them on your own machine, and share them.
 
-  commontraces list                         sessions found on this machine
-  commontraces prep 3                       scrub + convert session 3 from `list`
-  commontraces prep path/to/session.jsonl   ...or any session file
-  commontraces publish 3f2a.cleaned.jsonl --title "Fix flaky test"
+  commontraces login          log in (approve a code in any browser; works over ssh)
+  commontraces                browse your sessions and upload them as private drafts
+  commontraces list           sessions on this machine, with a privacy check for each
+  commontraces upload 3       clean session 3 here and upload it as a private draft
+  commontraces publish 12     make draft 12 public
+  commontraces exclude ~/work never show or share sessions from a folder
+  commontraces setup          let Claude Code or Codex do all of this for you
 
-Nothing leaves your machine until `publish`, and that only saves a private
+Nothing leaves your machine until `upload`, and that only saves a private
 draft you review on the site. Stdlib only. `--model` also needs
 `pip install transformers torch` and runs openai/privacy-filter on your CPU.
 """
@@ -14,7 +17,6 @@ from __future__ import annotations
 
 import argparse
 import glob
-import hashlib
 import json
 import math
 import os
@@ -26,7 +28,7 @@ import sys
 import urllib.error
 import urllib.request
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 # ---------------------------------------------------------------------------
 # Redaction rules. The server serves these as /rules.json and the browser
@@ -1259,7 +1261,7 @@ SQLITE_SOURCES = {
 }
 
 
-def discover(include_subagents: bool = False):
+def discover(include_subagents: bool = False, with_time: bool = False):
     found = []
     for harness, pats in SQLITE_SOURCES.items():
         lister = SQLITE[harness][0]
@@ -1273,7 +1275,7 @@ def discover(include_subagents: bool = False):
     for harness, pats in SOURCES.items():
         for pat in pats:
             for p in glob.glob(pat, recursive=True):
-                if not include_subagents and "/subagents/" in p:
+                if not include_subagents and "/subagents/" in p.replace(os.sep, "/"):
                     continue
                 try:
                     st = os.stat(p)
@@ -1281,7 +1283,8 @@ def discover(include_subagents: bool = False):
                     continue
                 if st.st_size > 200:
                     found.append((st.st_mtime, harness, p, st.st_size))
-    return [(h, p, s) for _, h, p, s in sorted(found, reverse=True)]
+    found.sort(key=lambda x: x[0], reverse=True)
+    return [(h, p, s, t) for t, h, p, s in found] if with_time else [(h, p, s) for _, h, p, s in found]
 
 
 def _is_sqlite(path: str) -> bool:
@@ -1306,84 +1309,1334 @@ def prep(path: str, use_model: bool) -> tuple[str, Redactor, str]:
     out = red.apply_structured(sts)
     if use_model:
         out = red.apply_values(out, model_values(out), "privacy-filter")
+    red.original = sts  # for the privacy check, which needs what the rules replaced
     return out, red, harness
 
 
+# ---------------------------------------------------------------------------
+# Privacy check. A local guess at how likely a session is to hold company or
+# personal information its owner wouldn't want public. The redaction rules
+# replace keys and emails; this looks for what they can't replace: a private
+# repo, internal hostnames, links to work tools, "confidential", personal
+# matters. It reads the session and the project's .git/config. The only thing
+# it asks the network is whether the project's repo page is public, and
+# COMMONTRACES_OFFLINE=1 turns that off.
+# ---------------------------------------------------------------------------
+CHECK_VERSION = 3  # bump when the check changes, so cached results are redone
+FREE_MAIL = {"gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "yahoo.com", "icloud.com",
+             "me.com", "proton.me", "protonmail.com", "fastmail.com", "aol.com", "gmx.com", "hey.com", "qq.com",
+             "163.com", "users.noreply.github.com", "noreply.github.com", "github.com", "anthropic.com", "openai.com",
+             "google.com"}
+PUBLIC_GIT = {"github.com", "gitlab.com", "bitbucket.org", "codeberg.org", "git.sr.ht", "huggingface.co"}
+# Folder names that suggest work: whole names like ~/work, and parts of names like acme-internal.
+WORK_FOLDERS = {"work", "company", "corp", "employer", "client", "clients", "customer", "customers", "job"}
+WORK_FOLDER_PARTS = {"internal", "proprietary", "confidential", "private", "nda"}
+# (id, kind, weight, where, what to tell the user, pattern). "typed" patterns only read
+# what the person typed, where words like "the client" mean people and not code.
+PRIVACY_SIGNALS = [
+    ("marked", "company", 3, "any", "text marked confidential",
+     r"(?i)\b(?:(?:strictly|highly|company|business) confidential|confidential (?:and|&) proprietary|"
+     r"proprietary (?:and|&) confidential|internal use only|do not (?:distribute|redistribute|share externally)|"
+     r"not for (?:public |external )?(?:distribution|release)|trade secrets?|attorney[- ]client)\b"),
+    ("said", "company", 3, "typed", "you called something confidential",
+     r"(?i)\b(?:confidential|proprietary|internal[ -]only|under (?:an? )?nda|not public yet|embargo(?:ed)?)\b"),
+    ("internal_host", "company", 3, "any", "internal hostnames",
+     r"(?i)(?:\b(?:https?|wss?|ssh|s?ftp|postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?|amqps?|ldaps?)://(?:[^\s/@\"'<>]*@)?"
+     r"[a-z0-9][a-z0-9.\-]*\.(?:internal|corp|intranet|lan|local|home|private)\b"
+     r"|\b(?:[a-z0-9][a-z0-9\-]*\.)+(?:corp|intranet)\b(?![(\[=])"
+     r"|\b(?:[a-z0-9][a-z0-9\-]*\.){2,}internal\b(?![(\[=])"
+     r"|\b[a-z0-9][a-z0-9.\-]*\.svc\.cluster\.local\b)"),
+    ("work_tools", "company", 2, "any", "links to work tools",
+     r"(?i)\b(?!(?:api|hooks|app|www|status|files|edgeapi|docs|developer|support|community|help|example|your[a-z\-]*|"
+     r"my[a-z\-]*|acme|company|workspace|team|tenant|foo|test)\.)[a-z0-9\-]+\."
+     r"(?:atlassian\.net|slack\.com|sharepoint\.com|zendesk\.com|okta\.com|my\.salesforce\.com|lightning\.force\.com|"
+     r"monday\.com|visualstudio\.com)\b"
+     r"|\b(?:linear\.app/[a-z0-9\-]+/(?:issue|team|project)|app\.asana\.com/\d|dev\.azure\.com/[a-z0-9\-]+|"
+     r"docs\.google\.com/(?:document|spreadsheets|presentation)/d/|drive\.google\.com/(?:file|drive)/|"
+     r"(?:www\.)?notion\.so/[a-z0-9\-]+/|(?:www\.)?figma\.com/(?:file|design)/)"),
+    ("cloud", "company", 2, "any", "cloud account ids",
+     r"\barn:aws[a-z\-]*:[a-z0-9\-]*:[a-z0-9\-]*:(?!123456789012|000000000000|111122223333)\d{12}:"
+     r"|/subscriptions/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/resourceGroups/"),
+    ("customers", "company", 2, "typed", "talk of customers or production data",
+     r"(?i)\bour (?:customers?|clients?)\b|\b(?:customer|client)(?:'s)? (?:data|list|records|names|emails|contracts?)\b"
+     r"|\b(?:prod|production) (?:data|database|db)\b|\bstatement of work\b"),
+    ("employer", "company", 2, "typed", "talk of your employer",
+     r"(?i)\bmy (?:employer|company|boss|manager|coworkers?|colleagues?|job)\b|\bat my work\b|\bour internal\b|"
+     r"\bwork (?:laptop|account|email|repo)\b|\bcompany policy\b"),
+    ("money", "personal", 3, "typed", "personal finances",
+     r"(?i)\b(?:my (?:bank|salary|pay ?stub|tax(?:es| return)|mortgage|rent|loan|debt|credit (?:score|card)|"
+     r"brokerage|net worth|401k|pension)|bank account number|routing number)\b"),
+    ("health", "personal", 3, "typed", "health details",
+     r"(?i)\bmy (?:doctor|therapist|psychiatrist|medication|meds|diagnosis|symptoms|surgery|prescription|"
+     r"medical (?:records?|history)|blood test|health insurance)\b|\bI was diagnosed\b"),
+    ("family", "personal", 2, "typed", "family or legal matters",
+     r"(?i)\bmy (?:wife|husband|girlfriend|boyfriend|partner|ex|kids?|son|daughter|mom|dad|mother|father|landlord|"
+     r"lawyer|divorce|custody|lawsuit|visa|immigration|lease)\b"),
+    ("ids", "personal", 3, "typed", "ID numbers",
+     r"(?i)\b(?:passport (?:no|number)|social security number|my (?:ssn|sin|passport)|driver'?s licen[cs]e number)\b"),
+]
+_PRIVACY_RX = [(i, k, w, wh, d, re.compile(p)) for i, k, w, wh, d, p in PRIVACY_SIGNALS]
+_EMAIL = re.compile(r"(?<![\w.+\-/])([A-Za-z0-9][A-Za-z0-9._%+\-]{0,63})@([A-Za-z0-9.\-]{1,190}\.([A-Za-z]{2,24}))\b(?![(\[])")
+# Only endings real addresses use, so `x@np.linalg.pinv` and `icon@2x.png` aren't read as email.
+_MAIL_TLDS = set("com org net edu gov mil io ai co dev app tech cloud xyz me info biz us uk ca au nz ie de fr es it nl be ch "
+                 "at se no dk fi pl cz pt gr hu ro ru ua tr il in cn jp kr tw hk sg id th vn my ph br mx ar cl za ng ke eu".split())
+_MAIL_USERS = GENERIC_USERS | {"git", "hg", "postgres", "mysql", "redis", "noreply", "no-reply"}
+
+
+def _trace_texts(text: str) -> tuple[str, str]:
+    """(what the person typed, everything) for a trace in the shared format.
+    Anything else is read as typed text."""
+    rows = _lines(text)
+    if not rows or not any(isinstance(r, dict) and r.get("type") == "message" for r in rows):
+        return text, text
+    typed, rest = [], []
+    for r in rows:
+        m = r.get("message") if isinstance(r, dict) else None
+        if not isinstance(m, dict):
+            continue
+        c = m.get("content") if isinstance(m.get("content"), str) else _text_of(m.get("content"))
+        (typed if m.get("role") == "user" else rest).append(c)
+        for call in m.get("toolCalls") or []:  # arguments are JSON in a string: read them decoded
+            a = ((call or {}).get("function") or {}).get("arguments", "")
+            obj = _j(a) if isinstance(a, str) else a
+            rest.append("\n".join(_strings(obj)) if isinstance(obj, (dict, list)) else str(a))
+    t = "\n".join(typed)
+    return t, "\n".join([t] + rest)
+
+
+def git_repo(folder: str | None) -> dict | None:
+    """{"root", "remote", "licensed"} for the git repo a session ran in, read from disk."""
+    if not folder:
+        return None
+    d = pathlib.Path(os.path.expanduser(folder))
+    for _ in range(8):
+        dot = d / ".git"
+        try:
+            cfg = None
+            if dot.is_dir():
+                cfg = dot / "config"
+            elif dot.is_file():  # a worktree or submodule: .git is a pointer
+                g = pathlib.Path(dot.read_text(encoding="utf-8", errors="replace").partition("gitdir:")[2].strip())
+                g = g if g.is_absolute() else d / g
+                cfg = g / "config" if (g / "config").is_file() else g.parent.parent / "config"
+            if cfg is not None:
+                text = cfg.read_text(encoding="utf-8", errors="replace") if cfg.is_file() else ""
+                urls = re.findall(r'^\s*\[remote "([^"]+)"\][^\[]*?^\s*url\s*=\s*(\S+)', text, re.M | re.S)
+                remote = next((u for n, u in urls if n == "origin"), urls[0][1] if urls else None)
+                licensed = any(re.match(r"(?i)(licen[cs]e|copying|unlicense)", f.name) for f in d.iterdir())
+                return {"root": str(d), "remote": remote, "licensed": licensed}
+        except OSError:
+            return None
+        if d.parent == d:
+            break
+        d = d.parent
+    return None
+
+
+def _ssh_host(alias: str) -> str:
+    """The real host behind an ssh config alias such as `github-work`."""
+    try:
+        cur = []
+        for ln in open(os.path.join(HOME, ".ssh", "config"), encoding="utf-8", errors="replace"):
+            k, _, v = ln.strip().partition(" ")
+            if k.lower() == "host":
+                cur = v.split()
+            elif k.lower() == "hostname" and alias in cur:
+                return v.strip().lower()
+    except OSError:
+        pass
+    return next((h for h in sorted(PUBLIC_GIT) if h.split(".")[0] in alias.lower() and not h.startswith("git.")), alias.lower())
+
+
+def parse_remote(url: str) -> tuple[str, str] | None:
+    """(host, "owner/repo") from a git remote URL."""
+    m = re.match(r"^(?:https?|ssh|git)://(?:[^@/\s]+@)?([^/:\s]+)(?::\d+)?/(.+)$", url) or \
+        re.match(r"^(?:[^@/\s]+@)?([^/:\s]{2,}):(?![/\\])(.+)$", url)  # two letters or more: C:\\repo is a path
+    if not m:
+        return None
+    host, path = m.group(1).lower(), re.sub(r"(?:\.git)?/?$", "", m.group(2))
+    return (host if "." in host else _ssh_host(host)), path
+
+
+_MEMO: dict = {}
+
+
+def repo_public(host: str, path: str, cache: dict | None = None) -> bool | None:
+    """Whether a repo's page on a public git host opens without logging in.
+    None when we can't tell: offline, rate limited, or told not to ask."""
+    if os.environ.get("COMMONTRACES_OFFLINE"):
+        return None
+    import time
+    key = f"{host}/{path}"
+    repos = (cache if cache is not None else _MEMO).setdefault("repos", {})
+    if key in repos and time.time() - repos[key][1] < 7 * 86400:
+        return repos[key][0]
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None
+    req = urllib.request.Request(f"https://{key}", method="HEAD", headers={"User-Agent": f"commontraces/{__version__}"})
+    try:
+        with urllib.request.build_opener(NoRedirect).open(req, timeout=4) as r:
+            ans = r.status == 200
+    except urllib.error.HTTPError as e:  # private repos answer 404, or send you to a login page
+        ans = True if e.code == 301 else False if e.code in (302, 401, 403, 404) else None
+    except (urllib.error.URLError, OSError, ValueError):
+        ans = None
+    if ans is not None:
+        repos[key] = [ans, time.time()]
+    return ans
+
+
+def privacy_check(text: str, folder: str | None = None, cache: dict | None = None) -> dict:
+    """Rate a session (its converted text, before redaction) for company and personal
+    information. Returns {"level": low|medium|high, "score", "reasons": [{"kind", "why"}]}."""
+    reasons, score = [], 0
+
+    def add(kind, weight, why):
+        nonlocal score
+        score += weight
+        reasons.append({"kind": kind, "why": why})
+
+    def some(found):  # two examples, shortest first, so the reason says what to look for
+        found = sorted(set(found), key=lambda s: (len(s), s))
+        return ", ".join(found[:2]) + (f" and {len(found) - 2} more" if len(found) > 2 else "")
+    repo = git_repo(folder)
+    where = parse_remote(repo["remote"]) if repo and repo["remote"] else None
+    if where:
+        host, path = where
+        name = f"{host}/{path}"
+        if host not in PUBLIC_GIT:
+            if "." in host:
+                add("company", 5, f"it ran in a repo on {host}, which isn't a public git host")
+        else:
+            public = repo_public(host, path, cache)
+            if public is False:
+                add("company", 5, f"it ran in {name}, which isn't a public repo")
+            elif public is None and not repo["licensed"]:
+                add("company", 2, f"it ran in {name}, which has no license file: check that the repo is public")
+    names = [n for n in re.split(r"[\\/]+", (folder or "").lower()) if n]
+    words = (set(names) & WORK_FOLDERS) | ({w for n in names for w in re.split(r"[^a-z]+", n)} & WORK_FOLDER_PARTS)
+    if words:
+        add("company", 2, f"the folder name says {sorted(words)[0]} ({short_dir(folder)})")
+    typed, everything = _trace_texts(text)
+    everything = everything[:8_000_000]
+    for sid, kind, weight, wh, desc, rx in _PRIVACY_RX:
+        found = [m.group(0) for m in rx.finditer(typed if wh == "typed" else everything)]
+        if sid == "internal_host":
+            found = [re.sub(r"^[a-z+]+://(?:[^@/]*@)?", "", f, flags=re.I).lower() for f in found]
+            found = [f for f in found if not f.endswith(("ec2.internal", "compute.internal"))]
+        if found:
+            add(kind, weight, f"{desc} ({some(found)})" if wh == "any" else f"{desc} (\"{some(x.lower() for x in found)}\")")
+    domains = set()
+    for user, dom, tld in _EMAIL.findall(typed):  # the ones you typed; the agent's are mostly test data
+        dom = dom.lower()
+        if tld.lower() in _MAIL_TLDS and user not in _MAIL_USERS and dom not in FREE_MAIL and not dom.endswith(EXAMPLE_DOMAINS):
+            domains.add(dom)
+    if domains:
+        add("company", 2, f"you typed an email address at {some(domains)}")
+    level = "high" if score >= 5 else "medium" if score >= 2 else "low"
+    return {"level": level, "score": score, "reasons": reasons}
+
+
+# ---------------------------------------------------------------------------
+# Folders: which projects' sessions to show and share. Set with
+# `commontraces include ~/oss` and `commontraces exclude ~/work`.
+# ---------------------------------------------------------------------------
+_DIR_KEY = re.compile(r'"(?:cwd|working_dir|workingDirectory|workspaceRoot|project_root|projectRoot|directory)"\s*:\s*'
+                      r'"((?:/|~/|[A-Za-z]:\\\\)(?:[^"\\]|\\.){0,400})"')
+
+
+def session_folder(ref: str) -> str | None:
+    """The project folder a session ran in, if the harness records it."""
+    db, _, sid = ref.partition("#")
+    if sid and _is_sqlite(db):
+        try:
+            con = _open_db(db)
+            try:
+                for table in ("session_v2", "session", "sessions"):
+                    cols = {r[1] for r in con.execute(f"pragma table_info({table})")}
+                    for col in ("directory", "working_dir"):
+                        if col in cols:
+                            r = con.execute(f"select {col} from {table} where id=?", (sid,)).fetchone()
+                            if r and r[0]:
+                                return str(r[0])
+            finally:
+                con.close()
+        except sqlite3.Error:
+            return None
+        return None
+    try:
+        with open(ref, "rb") as f:
+            head = f.read(256 * 1024).decode("utf-8", "replace")
+    except OSError:
+        return None
+    m = _DIR_KEY.search(head)
+    if not m:
+        return None
+    try:
+        return json.loads('"' + m.group(1) + '"')
+    except ValueError:
+        return m.group(1)
+
+
+def _norm_dir(p: str) -> str:
+    p = os.path.expanduser(p)
+    p = os.path.normcase(os.path.normpath(p)) if p else p
+    return p.replace("\\", "/")
+
+
+def folder_matches(folder: str, pattern: str) -> bool:
+    import fnmatch
+    f, pat = _norm_dir(folder), _norm_dir(pattern)
+    if any(ch in pat for ch in "*?["):
+        return fnmatch.fnmatch(f, pat) or fnmatch.fnmatch(f, pat.rstrip("/") + "/*")
+    return f == pat or f.startswith(pat.rstrip("/") + "/")
+
+
+def folder_allowed(folder: str | None, cfg: dict | None = None) -> bool:
+    cfg = load_config() if cfg is None else cfg
+    inc, exc = cfg.get("include") or [], cfg.get("exclude") or []
+    if folder and any(folder_matches(folder, x) for x in exc):
+        return False
+    if inc:
+        return bool(folder) and any(folder_matches(folder, x) for x in inc)
+    return True
+
+
+def short_dir(folder: str | None) -> str:
+    if not folder:
+        return "?"
+    return "~" + folder[len(HOME):] if folder.startswith(HOME) else folder
+
+
+def _summary_text(path: str) -> tuple[str, str, int]:
+    """(converted text, first user message, message count) without redaction."""
+    if _is_sqlite(path):
+        harness, model, msgs, _t = from_sqlite(path)
+    else:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            harness, model, msgs = detect_and_convert(f.read())
+    first = next((m.get("content") for m in msgs if m.get("role") == "user"
+                  and isinstance(m.get("content"), str) and m["content"].strip()), "") or ""
+    return to_sts(harness, model, msgs), re.sub(r"\s+", " ", first).strip()[:100], len(msgs)
+
+
+def session_info(path: str, check: bool = True, cache: dict | None = None) -> dict:
+    """Folder, first message and privacy level for one session, cached by size and time."""
+    try:
+        st = os.stat(path.partition("#")[0] if "#" in path and not os.path.exists(path) else path)
+        stamp = f"{CHECK_VERSION}:{st.st_size}:{int(st.st_mtime)}"
+    except OSError:
+        stamp = ""
+    key = path
+    if cache is not None and key in cache and cache[key].get("stamp") == stamp and (cache[key].get("privacy") or not check):
+        return cache[key]
+    info = {"stamp": stamp, "folder": session_folder(path)}
+    if check:
+        try:
+            text, first, n = _summary_text(path)
+            info.update(first=first, messages=n, cleaned_bytes=len(text),
+                        privacy=privacy_check(text, info["folder"], cache))
+        except (ValueError, OSError, sqlite3.Error, KeyError, TypeError) as e:
+            info.update(first="", messages=0, privacy={"level": "unknown", "score": 0,
+                                                        "reasons": [{"kind": "error", "why": f"couldn't read it: {e}"}]})
+    if cache is not None:
+        cache[key] = info
+    return info
+
+
+def _cache_file() -> pathlib.Path:
+    return cache_dir() / "sessions.json"
+
+
+def load_cache() -> dict:
+    try:
+        return json.loads(_cache_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_cache(c: dict) -> None:
+    try:
+        fd = os.open(str(_cache_file()), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(c, f)
+    except OSError:
+        pass
+
+
+def sessions(include_sub: bool = False, limit: int = 50, check: bool = True, all_folders: bool = False) -> list[dict]:
+    """Sessions on this machine, newest first, with folder and privacy level, after
+    the include and exclude folders are applied. Numbers match `commontraces list`."""
+    cfg = load_config()
+    cache = load_cache()
+    out = []
+    found = discover(include_sub, with_time=True)
+    # Sessions are sorted by when they last changed, so the order moves while agents
+    # run. Remember this one: a number means what the last list showed.
+    cache["order"] = [p for _, p, _, _ in found]
+    for n, (h, p, size, mtime) in enumerate(found, 1):
+        if len(out) >= limit:
+            break
+        info = session_info(p, check=False, cache=cache)
+        if not all_folders and not folder_allowed(info["folder"], cfg):
+            continue
+        if check:
+            info = session_info(p, check=True, cache=cache)
+        out.append({"n": n, "harness": h, "path": p, "bytes": size, "folder": info.get("folder"),
+                    "first": info.get("first", ""), "messages": info.get("messages"),
+                    "cleaned_bytes": info.get("cleaned_bytes"), "too_big": (info.get("cleaned_bytes") or 0) > MAX_UPLOAD,
+                    "privacy": info.get("privacy"), "modified": mtime})
+    save_cache(cache)
+    return out
+
+
+def _age(t: float) -> str:
+    import time
+    s = max(0, int(time.time() - t))
+    for n, u in ((86400 * 30, "mo"), (86400, "d"), (3600, "h"), (60, "m")):
+        if s >= n:
+            return f"{s // n}{u}"
+    return "now"
+
+
+# ---------------------------------------------------------------------------
+# Talking to the site: config, login (device flow), upload, publish.
+# ---------------------------------------------------------------------------
+DEFAULT_SITE = "https://commontraces.org"
+MAX_UPLOAD = 10 * 1024 * 1024  # the site's limit for one trace
+
+
+def config_path() -> pathlib.Path:
+    if os.name == "nt":
+        base = os.environ.get("APPDATA") or HOME
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+    return pathlib.Path(base) / "commontraces" / "config.json"
+
+
+def load_config() -> dict:
+    try:
+        return json.loads(config_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_config(cfg: dict) -> None:
+    p = config_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    # The token is a password for your account: readable by you only.
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=1)
+    os.replace(tmp, p)
+
+
+def site_of(arg: str | None = None) -> str:
+    return (arg or os.environ.get("COMMONTRACES_SITE") or load_config().get("site") or DEFAULT_SITE).rstrip("/")
+
+
+def token_of(site: str, arg: str | None = None) -> str | None:
+    if arg or os.environ.get("COMMONTRACES_TOKEN"):
+        return arg or os.environ.get("COMMONTRACES_TOKEN")
+    cfg = load_config()
+    if cfg.get("token") and cfg.get("site", DEFAULT_SITE).rstrip("/") == site:
+        return cfg["token"]
+    return finish_login(site)
+
+
+class SiteError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
+def call(site: str, method: str, path: str, body=None, token: str | None = None, timeout: float = 60):
+    """JSON in, JSON out. Raises SiteError with the site's own message."""
+    headers = {"Content-Type": "application/json", "Accept": "application/json",
+               "User-Agent": f"commontraces/{__version__}"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(site + path, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read()).get("error") or e.reason
+        except ValueError:
+            msg = e.reason
+        raise SiteError(e.code, str(msg)) from None
+    except urllib.error.URLError as e:
+        reason = str(e.reason)
+        if "CERTIFICATE_VERIFY_FAILED" in reason:
+            reason += (". Python can't find your system's certificates. On a Mac with Python from python.org, "
+                       "run 'Install Certificates.command' in its Applications folder, or install with uv.")
+        raise SiteError(0, f"couldn't reach {site}: {reason}") from None
+
+
+def device_start(site: str) -> dict:
+    """Ask the site for a login code. It's remembered, so a later command can
+    pick the login up once the code is approved (see finish_login)."""
+    import socket
+    import time
+    host = re.sub(r"[^\w.\-]", "", socket.gethostname())[:40] or "this computer"
+    d = call(site, "POST", "/api/device", {"label": f"commontraces cli on {host}"})
+    d["url"] = site + d["verification_path_complete"]
+    cfg = load_config()
+    cfg["pending"] = {"site": site, "device_code": d["device_code"], "expires": time.time() + d.get("expires_in", 900),
+                      "url": d["url"], "user_code": d["user_code"]}
+    save_config(cfg)
+    return d
+
+
+def finish_login(site: str) -> str | None:
+    """If a login was started here and has been approved since, save its token."""
+    import time
+    cfg = load_config()
+    p = cfg.get("pending")
+    if not p or p.get("site") != site:
+        return None
+    got = None
+    if time.time() < p.get("expires", 0):
+        try:
+            got = call(site, "POST", "/api/device/token", {"device_code": p["device_code"]}, timeout=15)
+        except SiteError as e:
+            if e.status not in (403, 410):  # still waiting, or the site can't be reached right now
+                return None
+    cfg.pop("pending")
+    if got:
+        cfg.update(site=site, token=got["token"], name=got["name"])
+    save_config(cfg)
+    return got["token"] if got else None
+
+
+def device_wait(site: str, d: dict) -> dict:
+    """Poll until the code is approved on the site. Returns {"token", "name"}."""
+    import time
+    end = time.time() + d.get("expires_in", 900)
+    while time.time() < end:
+        time.sleep(d.get("interval", 2))
+        if finish_login(site):
+            return load_config()
+        if not load_config().get("pending"):
+            raise SiteError(403, "the login was cancelled on the site, or the code expired")
+    raise SiteError(410, "the code expired; run `commontraces login` again")
+
+
+def _can_open_browser() -> bool:
+    if os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"):
+        return False
+    return sys.platform in ("darwin", "win32") or bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
+def login(site: str) -> dict:
+    d = device_start(site)
+    print(f"To log in, open this link on any device and approve the code {d['user_code']}:")
+    print(f"\n  {d['url']}\n")
+    if _can_open_browser():
+        try:
+            import webbrowser
+            webbrowser.open(d["url"])
+        except Exception:
+            pass
+    print("Waiting for you to approve it... (Ctrl-C to stop)")
+    got = device_wait(site, d)
+    print(f"Logged in to {site} as {got['name']}.")
+    return got
+
+
+def need_token(site: str, arg: str | None) -> str:
+    tok = token_of(site, arg)
+    if tok:
+        return tok
+    if not sys.stdin.isatty():
+        raise SystemExit("Not logged in. Run `commontraces login` first.")
+    print("You're not logged in yet.")
+    return login(site)["token"]
+
+
+def upload_draft(site: str, token: str, content: str, title: str, notes: str = "", outcome: str = "unsure") -> dict:
+    """Save a private draft. With a bucket, the file goes straight to it and only the
+    metadata goes to the site."""
+    meta = {"title": title, "notes": notes, "outcome": outcome, "kind": "trace"}
+    data = content.encode("utf-8")
+    try:
+        up = call(site, "POST", "/api/upload", {"bytes": len(data)}, token)
+    except SiteError as e:
+        if e.status != 404:
+            raise
+        meta["content"] = content
+    else:
+        put = urllib.request.Request(up["url"], data=data, method="PUT", headers=up["headers"])
+        try:
+            urllib.request.urlopen(put, timeout=300).close()
+        except urllib.error.URLError as e:
+            raise SiteError(0, f"the upload to storage failed: {getattr(e, 'reason', e)}") from None
+        meta["key"] = up["key"]
+    res = call(site, "POST", "/api/draft", meta, token, timeout=300)
+    res["review_url"] = site + res["review_url"]
+    return res
+
+
+def publish_draft(site: str, token: str, iid: int) -> str:
+    res = call(site, "POST", f"/api/item/{iid}/publish", {"confirm": "public"}, token)
+    return site + res["url"]
+
+
+def cache_dir() -> pathlib.Path:
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or HOME
+    else:
+        base = os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache")
+    d = pathlib.Path(base) / "commontraces"
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
+    return d
+
+
+def resolve(target: str, include_sub: bool = False) -> str:
+    """A session's path from a file path or a number from the last `commontraces list`."""
+    if target.isdigit():
+        found = load_cache().get("order") or [p for _, p, _ in discover(include_sub)]
+        n = int(target)
+        if not 1 <= n <= len(found):
+            raise SystemExit(f"There's no session {n}; `commontraces list` shows {len(found)}.")
+        return found[n - 1]
+    return target
+
+
+def default_name(path: str) -> str:
+    base = path.rpartition("#")[2] if "#" in path else os.path.splitext(os.path.basename(path))[0]
+    if os.path.basename(path) == "store.db":  # Cursor CLI: the chat's folder names it
+        base = os.path.basename(os.path.dirname(path))
+    return re.sub(r"[^\w.-]", "_", base.replace(".cleaned", ""))[:40]
+
+
+def prepare(target: str, use_model: bool = False, include_sub: bool = False, out: str | None = None) -> dict:
+    """Clean one session and write it to a file. A .cleaned.jsonl file is taken as it is,
+    so edits you made to it are kept."""
+    path = resolve(target, include_sub)
+    cache = load_cache()
+    made = cache.setdefault("cleaned", {})  # cleaned file -> the session and folder it came from
+    if path.endswith(".cleaned.jsonl") and os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        dest, by, harness, original = path, {}, "cleaned file", text
+        # The folder still counts after you've edited the file: a private repo stays private.
+        source, folder = (made.get(os.path.abspath(path)) or [path, None])[:2]
+    else:
+        text, red, harness = prep(path, use_model)
+        original, source, folder = red.original, path, session_folder(path)
+        by = {}
+        for x in red.findings:
+            by[x["label"].lower()] = by.get(x["label"].lower(), 0) + 1
+        dest = out or str(cache_dir() / (default_name(path) + ".cleaned.jsonl"))
+        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        made[os.path.abspath(dest)] = [path, folder]
+    left = sorted({h["line"] for h in scan_secrets(text)})
+    msgs = [r["message"] for r in _lines(text) or [] if isinstance(r, dict) and isinstance(r.get("message"), dict)]
+    first = next((m.get("content") for m in msgs if m.get("role") == "user" and isinstance(m.get("content"), str)
+                  and m.get("content").strip()), "") or ""
+    title = re.sub(r"\s+", " ", first).strip()
+    if len(title) > 80:  # cut at a word, not through one
+        title = title[:80].rsplit(" ", 1)[0].rstrip(" ,;:.-")
+    privacy = privacy_check(original, folder, cache)
+    save_cache(cache)
+    return {"path": dest, "source": source, "harness": harness, "replaced": by, "secret_lines": left,
+            "messages": len(msgs), "bytes": len(text.encode()), "suggested_title": title, "folder": folder,
+            "privacy": privacy, "text": text}
+
+
+def _ask(q: str, default: str = "") -> str:
+    try:
+        a = input(q).strip()
+    except EOFError:
+        return default
+    return a or default
+
+
+def _pick(include_sub: bool) -> str:
+    found = discover(include_sub)
+    if not found:
+        raise SystemExit("No sessions found on this machine. Pass a file: commontraces upload path/to/session.jsonl")
+    for i, (h, p, sz) in enumerate(found[:15], 1):
+        print(f"{i:4d}  {h:14s} {sz / 1024:8.0f} KB  {p}")
+    a = _ask("Which session? [1] ", "1")
+    if not a.isdigit():
+        raise SystemExit("Pick a number from the list.")
+    return a
+
+
+def setup_agents(site: str, yes: bool = False) -> None:
+    """Give Claude Code and Codex the commontraces skill and MCP server."""
+    import shutil
+    import subprocess
+    try:
+        req = urllib.request.Request(site + "/skill.md", headers={"User-Agent": f"commontraces/{__version__}"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            skill = r.read().decode("utf-8")
+    except (urllib.error.URLError, OSError) as e:
+        raise SystemExit(f"couldn't download the skill from {site}/skill.md: {e}")
+    # The full path, since an agent started from a dock or an IDE may not have ~/.local/bin on its PATH.
+    exe = shutil.which("commontraces")
+    mcp_cmd = [exe, "mcp"] if exe else [sys.executable, os.path.abspath(__file__), "mcp"]
+    if site != DEFAULT_SITE:
+        mcp_cmd[-1:-1] = ["--site", site]
+    agents = [("Claude Code", os.environ.get("CLAUDE_CONFIG_DIR", os.path.join(HOME, ".claude")), "claude",
+               ["mcp", "add", "--scope", "user", "commontraces", "--"]),
+              ("Codex", os.environ.get("CODEX_HOME", os.path.join(HOME, ".codex")), "codex", ["mcp", "add", "commontraces", "--"])]
+    did = False
+    for name, home, cli, add in agents:
+        if not os.path.isdir(home) and not shutil.which(cli):
+            continue
+        if not yes and _ask(f"Add the commontraces skill and MCP server to {name}? [Y/n] ", "y").lower() not in ("y", "yes"):
+            continue
+        d = pathlib.Path(home) / "skills" / "commontraces"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "SKILL.md").write_text(skill, encoding="utf-8")
+        print(f"{name}: skill saved to {d / 'SKILL.md'}")
+        if shutil.which(cli):
+            try:
+                r = subprocess.run([shutil.which(cli)] + add + mcp_cmd, capture_output=True, text=True, timeout=60)
+                why = ((r.stderr or r.stdout).strip().splitlines() or [""])[-1][:120]
+                print(f"{name}: MCP server added" if r.returncode == 0 else f"{name}: MCP server not added ({why})")
+            except (OSError, subprocess.SubprocessError) as e:
+                print(f"{name}: MCP server not added ({e})")
+        did = True
+    print("\nFor other agents, add this MCP server (stdio):", " ".join(mcp_cmd))
+    if did:
+        print("Then ask your agent: \"share my last session on commontraces\".")
+
+
+# ---------------------------------------------------------------------------
+# MCP server: `commontraces mcp` speaks the Model Context Protocol over stdio,
+# so an agent can find, clean, review and upload sessions for you.
+# ---------------------------------------------------------------------------
+MCP_TOOLS = [
+    {"name": "list_sessions",
+     "description": ("List coding-agent sessions on this machine, newest first, numbered for prepare_session. Each has "
+                     "its project folder, first message, and a local privacy check (low, medium or high likelihood of "
+                     "company or personal information, with reasons). The user's include and exclude folders apply."),
+     "inputSchema": {"type": "object", "properties": {
+         "limit": {"type": "integer", "description": "how many to list (default 20)"},
+         "include_subagents": {"type": "boolean"},
+         "all_folders": {"type": "boolean", "description": "ignore the user's include and exclude folders"}}}},
+    {"name": "prepare_session",
+     "description": ("Convert one session to the shared trace format and redact keys, tokens, emails, phone numbers and "
+                     "usernames, all on this machine. Writes a .cleaned.jsonl file and returns its path. Nothing is sent. "
+                     "Before uploading, read the whole file and remove anything private the rules missed: people's names, "
+                     "company or customer names, internal hostnames and URLs, private repo names, file contents that "
+                     "aren't the user's to share. Edit the file in place; upload_draft sends it as it is."),
+     "inputSchema": {"type": "object", "required": ["session"], "properties": {
+         "session": {"type": "string", "description": "a number from list_sessions, a file path, or database#id"},
+         "use_model": {"type": "boolean", "description": "also run openai/privacy-filter locally (needs transformers)"}}}},
+    {"name": "upload_draft",
+     "description": ("Upload a .cleaned.jsonl file as a PRIVATE draft on the user's account and return its review link. "
+                     "Only after you've read the file and the user has agreed to upload it. Drafts aren't public."),
+     "inputSchema": {"type": "object", "required": ["path", "title"], "properties": {
+         "path": {"type": "string"}, "title": {"type": "string", "description": "what the agent was asked to do"},
+         "notes": {"type": "string", "description": "did it work, and where it went wrong"},
+         "outcome": {"type": "string", "enum": ["worked", "partly", "failed", "unsure"]},
+         "force": {"type": "boolean", "description": ("upload even though the privacy check says high. Only if you read the "
+                                                      "file, removed what was private, and the user agreed")}}}},
+    {"name": "publish_draft",
+     "description": ("Make a draft PUBLIC: anyone can read and download it, and that can't be undone. Only call this when "
+                     "the user has looked at the draft and explicitly told you to publish it."),
+     "inputSchema": {"type": "object", "required": ["id"], "properties": {"id": {"type": "integer"}}}},
+    {"name": "folders",
+     "description": ("Show or change which project folders' sessions are shared. include limits sessions to those folders; "
+                     "exclude hides them. Change them only when the user asks."),
+     "inputSchema": {"type": "object", "properties": {
+         "include": {"type": "array", "items": {"type": "string"}, "description": "folders to add to include"},
+         "exclude": {"type": "array", "items": {"type": "string"}, "description": "folders to add to exclude"},
+         "remove": {"type": "array", "items": {"type": "string"}, "description": "folders to take off both lists"}}}},
+    {"name": "account",
+     "description": "Whether this machine is logged in, as whom, and the user's open drafts.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "login",
+     "description": ("Start logging this machine in. Returns a link and a code for the user to approve in any browser; "
+                     "show both to the user. Once they've approved it, the next tool call is logged in."),
+     "inputSchema": {"type": "object", "properties": {}}},
+]
+
+
+def mcp_call(name: str, args: dict) -> str:
+    if name not in {t["name"] for t in MCP_TOOLS}:
+        raise KeyError(name)
+    site = site_of()
+    if name == "list_sessions":
+        rows = sessions(bool(args.get("include_subagents")), int(args.get("limit") or 20),
+                        all_folders=bool(args.get("all_folders")))
+        return json.dumps(rows, indent=1) if rows else "No sessions found (check the folders tool for include/exclude)."
+    if name == "folders":
+        cfg = load_config()
+        for key in ("include", "exclude"):
+            have = list(cfg.get(key) or [])
+            for f in args.get(key) or []:
+                if f not in have:
+                    have.append(f)
+            cfg[key] = [x for x in have if x not in (args.get("remove") or [])]
+        if any(args.get(k) for k in ("include", "exclude", "remove")):
+            save_config(cfg)
+        return json.dumps({"include": cfg.get("include") or [], "exclude": cfg.get("exclude") or []})
+    if name == "prepare_session":
+        r = prepare(str(args["session"]), bool(args.get("use_model")), True)
+        r["folder_allowed"] = folder_allowed(r["folder"])
+        r.pop("text")
+        r["next"] = ("Read the whole file at path. Fix anything private the rules missed by editing the file, "
+                     "tell the user what you found, and ask before calling upload_draft.")
+        return json.dumps(r, indent=1)
+    tok = token_of(site)
+    if name == "login":
+        if tok:
+            return "This machine is already logged in. Use the account tool to see as whom."
+        d = device_start(site)
+        return (f"Ask the user to open {d['url']} in any browser and approve the code {d['user_code']}. It lasts 15 "
+                f"minutes. Once they have, call the account tool: the login completes by itself.")
+    if name == "account":
+        if not tok:
+            p = load_config().get("pending")
+            return ("Not logged in yet: waiting for the user to approve " + p["user_code"] + " at " + p["url"]) if p \
+                else "Not logged in. Use the login tool."
+        me = call(site, "GET", "/api/me", token=tok)
+        me["site"] = site
+        return json.dumps(me, indent=1)
+    if not tok:
+        return "Not logged in. Use the login tool first."
+    if name == "upload_draft":
+        path = str(args["path"])
+        if not path.endswith(".cleaned.jsonl"):
+            return "Upload the .cleaned.jsonl file that prepare_session wrote, after reading it."
+        res = upload_one(site, tok, path, title=str(args["title"]), notes=str(args.get("notes") or ""),
+                         outcome=str(args.get("outcome") or "unsure"), yes=True, force=bool(args.get("force")),
+                         interactive=False, out=lambda *_: None)
+        if not res["uploaded"]:
+            return "Not uploaded: " + res["stopped"].replace("run again with --force", "call again with force")
+        return (f"Saved as private draft {res['id']}. The user can read it and publish it at {res['review_url']}, "
+                f"or tell you to publish it.")
+    if name == "publish_draft":
+        return "Published: " + publish_draft(site, tok, int(args["id"]))
+    raise KeyError(name)
+
+
+def serve_mcp() -> int:
+    out = sys.stdout
+
+    def send(msg):
+        out.write(json.dumps(msg) + "\n")
+        out.flush()
+    sys.stdout = sys.stderr  # anything printed by mistake must not corrupt the protocol
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        try:
+            req = json.loads(line)
+        except ValueError:
+            send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
+            continue
+        mid, method, params = req.get("id"), req.get("method"), req.get("params") or {}
+        if mid is None:
+            continue  # a notification
+        if method == "initialize":
+            res = {"protocolVersion": params.get("protocolVersion", "2025-06-18"),
+                   "capabilities": {"tools": {}},
+                   "serverInfo": {"name": "commontraces", "version": __version__},
+                   "instructions": ("Helps the user share their coding-agent sessions on commontraces, a public "
+                                    "dataset. Always read a prepared file before uploading, and never publish "
+                                    "without the user's explicit go-ahead.")}
+        elif method == "tools/list":
+            res = {"tools": MCP_TOOLS}
+        elif method == "tools/call":
+            try:
+                text = mcp_call(params.get("name", ""), params.get("arguments") or {})
+                res = {"content": [{"type": "text", "text": text}]}
+            except KeyError as e:
+                send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": f"unknown tool or missing argument {e}"}})
+                continue
+            except (SiteError, OSError, ValueError, SystemExit) as e:
+                res = {"content": [{"type": "text", "text": f"Error: {e}"}], "isError": True}
+        elif method == "ping":
+            res = {}
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"no method {method}"}})
+            continue
+        send({"jsonrpc": "2.0", "id": mid, "result": res})
+    return 0
+
+
+def _risk_word(pv: dict | None, too_big: bool = False) -> str:
+    return "too big" if too_big else (pv or {}).get("level", "?")
+
+
+def print_sessions(rows: list[dict]) -> None:
+    for r in rows:
+        print(f"{r['n']:4d}  {_age(r['modified']):>4s}  {r['harness']:13s} {_risk_word(r['privacy'], r.get('too_big')):7s} "
+              f"{short_dir(r['folder'])[:34]:34s}  {r['first'][:60]}")
+
+
+def upload_one(site: str, tok: str, target: str, *, title: str | None = None, notes: str = "", outcome: str = "unsure",
+               yes: bool = False, force: bool = False, model: bool = False, include_sub: bool = False,
+               interactive: bool = True, out=print) -> dict:
+    """Clean, check and upload one session as a private draft. Returns a result dict.
+
+    At the keyboard it asks more the riskier the session looks: nothing for low,
+    Y/n for medium, a typed yes for high. Scripts and agents must pass yes, and
+    force for high. It never uploads a file that still matches a secret rule,
+    is over the size limit, or comes from an excluded folder (without force)."""
+    r = prepare(target, model, include_sub)
+    folder, pv = r["folder"], r["privacy"]
+    res = {"path": r["path"], "source": r["source"], "harness": r["harness"], "replaced": r["replaced"],
+           "privacy": pv, "folder": folder, "uploaded": False}
+
+    def stop(why):
+        res["stopped"] = why
+        return res
+    out(f"Cleaned {r['messages']} messages ({r['harness']}). Replaced: "
+        + (", ".join(f"{k} {v}" for k, v in sorted(r["replaced"].items())) or "nothing"))
+    out(f"The cleaned copy is at {r['path']}")
+    out(f"Privacy check: {pv['level']}" + "".join(f"\n  - {x['why']}" for x in pv["reasons"]))
+    if r["secret_lines"]:
+        return stop(f"lines {r['secret_lines']} still look like secrets; edit the file and upload it again")
+    if r["bytes"] > MAX_UPLOAD:
+        return stop(f"it's {r['bytes'] / 1e6:.0f} MB after cleaning, and the site takes traces up to {MAX_UPLOAD // 2 ** 20} MB")
+    if folder and not folder_allowed(folder) and not force:
+        return stop(f"{short_dir(folder)} is excluded by your folder settings (use --force to upload anyway)")
+    if not interactive:
+        if pv["level"] == "high" and not force:
+            return stop("the privacy check says high. Read the file and take out what's private; "
+                        "if the user agrees it's fine to share, run again with --force")
+        if not yes:
+            return stop("read the file, then run again with --yes to upload it as a private draft")
+    elif pv["level"] == "high" and not force:
+        if _ask("This one looks likely to hold company or personal information. "
+                "Upload it as a private draft anyway? Type yes: ").lower() != "yes":
+            return stop("you said no")
+    elif pv["level"] == "medium" and not yes:
+        if _ask("Upload it as a private draft? [Y/n] ", "y").lower() not in ("y", "yes"):
+            return stop("you said no")
+    title = title or (_ask(f"Title [{r['suggested_title']}]: ", r["suggested_title"]) if interactive else r["suggested_title"])
+    if len((title or "").strip()) < 4:
+        return stop("give it a title of a few words with --title")
+    d = upload_draft(site, tok, r["text"], title.strip()[:120], notes, outcome)
+    res.update(uploaded=True, id=d["id"], review_url=d["review_url"], title=title.strip()[:120])
+    out(f"Saved as private draft {d['id']}: {d['review_url']}")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# TUI: `commontraces` on its own. Arrow keys, space to pick, u to upload.
+# ---------------------------------------------------------------------------
+TUI_HELP = "↑↓ move  space pick  enter details  u upload  x exclude folder  i include folder  a all folders  q quit"
+
+
+def tui(site: str, include_sub: bool = False) -> int:
+    try:
+        import curses
+    except ImportError:  # Windows without the windows-curses package
+        return tui_plain(site, include_sub)
+    state = {"all": False, "msg": "", "picked": set()}
+
+    def load():
+        return sessions(include_sub, limit=300, check=False, all_folders=state["all"])
+    rows = load()
+    cache = load_cache()
+
+    def main(scr):
+        nonlocal rows
+        curses.curs_set(0)
+        curses.use_default_colors()
+        for i, c in enumerate((curses.COLOR_GREEN, curses.COLOR_YELLOW, curses.COLOR_RED), 1):
+            curses.init_pair(i, c, -1)
+        color = {"low": 1, "medium": 2, "high": 3}
+        cur, top, detail = 0, 0, False
+        while True:
+            h, w = scr.getmaxyx()
+            body = max(1, h - 3)
+            cur = max(0, min(cur, len(rows) - 1))
+            top = min(max(top, cur - body + 1), cur)
+            # check the rows on screen, one per pass, so the list shows at once
+            pending = [r for r in rows[top:top + body] if r.get("privacy") is None]
+            scr.erase()
+            scr.addnstr(0, 0, f" commontraces  {len(rows)} sessions" + ("  (all folders)" if state["all"] else "")
+                        + (f"  {len(state['picked'])} picked" if state["picked"] else ""), w - 1, curses.A_BOLD)
+            if detail and rows:
+                r = rows[cur]
+                pv = r.get("privacy") or {}
+                lines = [f"#{r['n']}  {r['harness']}  {_age(r['modified'])} ago  {r['bytes'] // 1024} KB",
+                         f"folder: {short_dir(r['folder'])}", f"file:   {r['path']}", "",
+                         f"first message: {r.get('first') or ''}", "",
+                         f"privacy check: {pv.get('level', 'checking...')}"]
+                lines += [f"  - {x['why']}" for x in pv.get("reasons", [])]
+                lines += ["", "enter: back   u: upload this one   x: exclude this folder"]
+                for k, line in enumerate(lines[:body]):
+                    scr.addnstr(k + 1, 1, line, w - 2)
+            else:
+                for k, r in enumerate(rows[top:top + body]):
+                    y, i = k + 1, top + k
+                    mark = "[x]" if r["path"] in state["picked"] else "[ ]"
+                    lvl = _risk_word(r.get("privacy"), r.get("too_big")) if r.get("privacy") else "…"
+                    attr = curses.A_REVERSE if i == cur else 0
+                    scr.addnstr(y, 0, f" {mark} {r['n']:3d} {_age(r['modified']):>4s} {r['harness'][:12]:12s} ", w - 1, attr)
+                    x = 30
+                    if x < w - 1:
+                        scr.addnstr(y, x, f"{lvl:7s}", w - 1 - x, attr | curses.color_pair(color.get(lvl, 0)))
+                    x += 8
+                    if x < w - 1:
+                        scr.addnstr(y, x, f"{short_dir(r['folder'])[:28]:28s} {(r.get('first') or '')}", w - 1 - x, attr)
+                if not rows:
+                    scr.addnstr(2, 2, "No sessions here. Press a to show all folders, or q to quit.", w - 3)
+            scr.addnstr(h - 1, 0, (state["msg"] or TUI_HELP)[: w - 1], w - 1, curses.A_DIM)
+            scr.refresh()
+            if pending:
+                scr.timeout(0)
+                ch = scr.getch()
+                if ch == -1:
+                    r = pending[0]
+                    info = session_info(r["path"], check=True, cache=cache)
+                    r.update(first=info.get("first", ""), privacy=info.get("privacy"), messages=info.get("messages"),
+                             too_big=(info.get("cleaned_bytes") or 0) > MAX_UPLOAD)
+                    if not any(x.get("privacy") is None for x in rows[top:top + body]):
+                        save_cache(cache)
+                    continue
+            else:
+                scr.timeout(-1)
+                ch = scr.getch()
+            state["msg"] = ""
+            if ch in (ord("q"), 27):
+                return "quit"
+            if ch in (curses.KEY_DOWN, ord("j")):
+                cur += 1
+            elif ch in (curses.KEY_UP, ord("k")):
+                cur -= 1
+            elif ch == curses.KEY_NPAGE:
+                cur += body
+            elif ch == curses.KEY_PPAGE:
+                cur -= body
+            elif ch in (10, 13, curses.KEY_ENTER):
+                detail = not detail
+            elif ch == ord(" ") and rows:
+                state["picked"] ^= {rows[cur]["path"]}
+                cur += 1
+            elif ch == ord("a"):
+                state["all"] = not state["all"]
+                rows = load()
+            elif ch in (ord("x"), ord("i")) and rows:
+                folder = rows[cur]["folder"]
+                if not folder:
+                    state["msg"] = "This harness doesn't record its folder, so it can't be included or excluded by folder."
+                    continue
+                cfg = load_config()
+                key = "exclude" if ch == ord("x") else "include"
+                cfg[key] = sorted(set(cfg.get(key) or []) | {short_dir(folder)})
+                save_config(cfg)
+                rows = load()
+                state["msg"] = f"{'Excluded' if key == 'exclude' else 'Included'} {short_dir(folder)}. `commontraces folders` shows them all."
+            elif ch == ord("u") and rows:
+                picked = [r for r in rows if r["path"] in state["picked"]] or [rows[cur]]
+                return ("upload", picked)
+
+    while True:
+        res = curses.wrapper(main)
+        if res == "quit":
+            return 0
+        _, picked = res
+        tok = need_token(site, None)
+        for r in picked:
+            print(f"\n== #{r['n']} {r['harness']} {short_dir(r['folder'])}")
+            try:
+                res = upload_one(site, tok, r["path"], include_sub=True)
+                if res.get("stopped"):
+                    print(f"Not uploaded: {res['stopped']}")
+            except (SiteError, SystemExit, ValueError, OSError) as e:
+                print(f"Not uploaded: {e}")
+        state["picked"].clear()
+        _ask("\nPress enter to go back to the list.")
+        rows = load()
+
+
+def tui_plain(site: str, include_sub: bool = False) -> int:
+    """For terminals without curses: a numbered list and prompts."""
+    rows = sessions(include_sub, limit=20)
+    if not rows:
+        print("No sessions found. Pass a file: commontraces upload path/to/session.jsonl")
+        return 1
+    print_sessions(rows)
+    a = _ask("Which sessions to upload? Numbers separated by spaces, or enter to quit: ")
+    nums = [x for x in a.split() if x.isdigit()]
+    if not nums:
+        return 0
+    tok = need_token(site, None)
+    for n in nums:
+        print(f"\n== #{n}")
+        try:
+            res = upload_one(site, tok, n, include_sub=include_sub)
+            if res.get("stopped"):
+                print(f"Not uploaded: {res['stopped']}")
+        except (SiteError, SystemExit, ValueError, OSError) as e:
+            print(f"Not uploaded: {e}")
+    return 0
+
+
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        try:  # Windows consoles can't print every character in a path. Line by line, so an
+            stream.reconfigure(errors="replace", line_buffering=True)  # agent reading a pipe sees the login link.
+        except (AttributeError, ValueError):
+            pass
     ap = argparse.ArgumentParser(prog="commontraces", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", action="version", version=f"commontraces {__version__}")
-    sub = ap.add_subparsers(dest="cmd", required=True)
-    ls = sub.add_parser("list", help="list sessions on this machine, newest first")
+    ap.add_argument("--site", help=f"default {DEFAULT_SITE}, or COMMONTRACES_SITE")
+    sub = ap.add_subparsers(dest="cmd")
+    J = {"action": "store_true", "help": "print JSON, never prompt (for scripts and agents)"}
+    sub.add_parser("tui", help="browse sessions and upload them with the keyboard (the default)")
+    lg = sub.add_parser("login", help="log this machine in (works over ssh: you approve a code in any browser)")
+    lg.add_argument("--json", action="store_true", help="print the link and code as JSON and return at once; "
+                                                        "the next command finishes the login once you've approved it")
+    sub.add_parser("logout", help="forget this machine's login")
+    w = sub.add_parser("whoami", help="who this machine is logged in as")
+    w.add_argument("--json", **J)
+    ls = sub.add_parser("list", help="sessions on this machine, newest first, with a privacy check")
     ls.add_argument("--all", action="store_true", help="include subagent runs")
-    ls.add_argument("-n", type=int, default=50, help="how many to show (default 50)")
-    p = sub.add_parser("prep", help="scrub and convert one session into a file you can read")
+    ls.add_argument("--all-folders", action="store_true", help="ignore your include and exclude folders")
+    ls.add_argument("--no-check", action="store_true", help="skip the privacy check (faster)")
+    ls.add_argument("-n", type=int, default=30, help="how many to show (default 30)")
+    ls.add_argument("--json", **J)
+    ck = sub.add_parser("check", help="the privacy check for one session, with its reasons")
+    ck.add_argument("target")
+    ck.add_argument("--json", **J)
+    p = sub.add_parser("prep", help="scrub one session into a file you can read, without uploading")
     p.add_argument("target", help="a file path, the number from `list`, or database#session for Cursor, OpenCode and Goose")
     p.add_argument("--model", action="store_true", help="also run openai/privacy-filter locally")
     p.add_argument("--all", action="store_true", help="count subagent runs, as `list --all` does")
-    p.add_argument("-o", "--out")
-    u = sub.add_parser("publish", help="upload a prepped file as a private draft")
-    u.add_argument("file")
-    u.add_argument("--title", required=True)
+    p.add_argument("-o", "--out", help="where to write the cleaned file (default: the commontraces cache folder)")
+    p.add_argument("--json", **J)
+    u = sub.add_parser("upload", help="scrub, check and upload sessions as private drafts")
+    u.add_argument("targets", nargs="*", help="numbers from `list`, files, or .cleaned.jsonl files you edited; asks if left out")
+    u.add_argument("--title")
     u.add_argument("--notes", default="")
     u.add_argument("--outcome", choices=["worked", "partly", "failed", "unsure"], default="unsure")
-    u.add_argument("--site", default=os.environ.get("COMMONTRACES_SITE", "https://commontraces.org"))
-    u.add_argument("--token", default=os.environ.get("COMMONTRACES_TOKEN"))
+    u.add_argument("--model", action="store_true", help="also run openai/privacy-filter locally")
+    u.add_argument("--all", action="store_true", help="count subagent runs, as `list --all` does")
+    u.add_argument("-y", "--yes", action="store_true", help="don't stop to ask before uploading the draft")
+    u.add_argument("--force", action="store_true", help="upload even if the privacy check says high or the folder is excluded")
+    u.add_argument("--publish", action="store_true", help="make it public right after (asks you to confirm)")
+    u.add_argument("--token")
+    u.add_argument("--json", **J)
+    pb = sub.add_parser("publish", help="make one of your drafts public")
+    pb.add_argument("id", help="the draft's number, from its link")
+    pb.add_argument("-y", "--yes", action="store_true")
+    pb.add_argument("--token")
+    pb.add_argument("--json", **J)
+    fo = sub.add_parser("folders", help="show which folders' sessions are included and excluded")
+    fo.add_argument("--reset", action="store_true", help="forget all include and exclude folders")
+    fo.add_argument("--json", **J)
+    for name, what in (("include", "only show and share sessions from these folders (and below)"),
+                       ("exclude", "never show or share sessions from these folders (and below)")):
+        x = sub.add_parser(name, help=what)
+        x.add_argument("folders", nargs="+", help="folders, ~ and * work, e.g. ~/work or ~/src/acme-*")
+        x.add_argument("--remove", action="store_true", help="take these off the list instead")
+    st = sub.add_parser("setup", help="add the commontraces skill and MCP server to Claude Code and Codex")
+    st.add_argument("-y", "--yes", action="store_true", help="don't ask before each one")
+    sub.add_parser("mcp", help="run the MCP server over stdio, for agents")
     a = ap.parse_args(argv)
+    if a.cmd is None:
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            a.cmd = "tui"
+        else:
+            ap.print_help()
+            return 0
+    site = site_of(a.site)
+    as_json = getattr(a, "json", False)
+    try:
+        return run(a, site)
+    except SiteError as e:
+        if as_json:
+            print(json.dumps({"error": str(e), "status": e.status}))
+            return 1
+        sys.exit(f"Error: {e}")
+    except SystemExit as e:
+        if as_json and isinstance(e.code, str):
+            print(json.dumps({"error": e.code}))
+            return 1
+        raise
+    except KeyboardInterrupt:
+        return 130
 
+
+def run(a, site: str) -> int:
+    as_json = getattr(a, "json", False)
+    say = (lambda *x: None) if as_json else print
+    if a.cmd == "mcp":
+        return serve_mcp()
+    if a.cmd == "tui":
+        return tui(site)
+    if a.cmd == "login":
+        if as_json:  # for agents: start, hand back the link, and let a later command pick the login up
+            d = device_start(site)
+            print(json.dumps({"url": d["url"], "code": d["user_code"], "expires_in": d.get("expires_in", 900),
+                              "next": "Show the user the url and code. When they've approved it, `commontraces whoami --json` says logged_in."}))
+            return 0
+        login(site)
+        print("Next: `commontraces` to pick sessions to share, or `commontraces setup` to let your agent do it.")
+        return 0
+    if a.cmd == "logout":
+        cfg = load_config()
+        cfg.pop("token", None)
+        cfg.pop("name", None)
+        cfg.pop("pending", None)
+        save_config(cfg)
+        print("Logged out on this machine. You can also remove it from your page on the site.")
+        return 0
+    if a.cmd == "whoami":
+        tok = token_of(site)
+        if not tok:
+            p = load_config().get("pending") or {}
+            p = p if p.get("site") == site else {}
+            if as_json:
+                print(json.dumps({"logged_in": False, "site": site,
+                                  **({"waiting_for_approval": {"url": p["url"], "code": p["user_code"]}} if p else {})}))
+            elif p:
+                print(f"Not logged in to {site} yet: waiting for you to approve the code {p['user_code']} at {p['url']}")
+            else:
+                print(f"Not logged in to {site}. Run `commontraces login`.")
+            return 1
+        me = call(site, "GET", "/api/me", token=tok)
+        if as_json:
+            print(json.dumps({"logged_in": True, "site": site, **me}))
+        else:
+            print(f"{me['name']} on {site}: {me['traces']} published, {len(me['drafts'])} draft(s)")
+        return 0
+    if a.cmd == "setup":
+        setup_agents(site, a.yes or not sys.stdin.isatty())
+        return 0
+    if a.cmd in ("include", "exclude"):
+        cfg = load_config()
+        have = list(cfg.get(a.cmd) or [])
+        for f in a.folders:
+            f = f if any(ch in f for ch in "*?[") else short_dir(os.path.abspath(os.path.expanduser(f)))
+            if a.remove:
+                have = [x for x in have if x != f]
+            elif f not in have:
+                have.append(f)
+        cfg[a.cmd] = have
+        save_config(cfg)
+        a.cmd, a.reset, a.json = "folders", False, False
+    if a.cmd == "folders":
+        cfg = load_config()
+        if a.reset:
+            cfg.pop("include", None)
+            cfg.pop("exclude", None)
+            save_config(cfg)
+        inc, exc = cfg.get("include") or [], cfg.get("exclude") or []
+        if as_json:
+            print(json.dumps({"include": inc, "exclude": exc}))
+            return 0
+        print("include:", ", ".join(inc) if inc else "every folder")
+        print("exclude:", ", ".join(exc) if exc else "nothing")
+        if inc:
+            print("Sessions whose folder isn't known (Gemini, Cursor) are hidden while an include is set.")
+        return 0
     if a.cmd == "list":
-        found = discover(a.all)
-        for i, (h, p, s) in enumerate(found[:a.n], 1):
-            print(f"{i:4d}  {h:14s} {s / 1024:8.0f} KB  {p}")
-        if not found:
-            print("No sessions found. Pass a file path to `commontraces prep` instead.")
+        rows = sessions(a.all, a.n, check=not a.no_check, all_folders=a.all_folders)
+        if as_json:
+            print(json.dumps(rows, indent=1))
+            return 0
+        if not rows:
+            print("No sessions found" + (" in your included folders" if load_config().get("include") else "")
+                  + ". Pass a file path to `commontraces upload` instead.")
+            return 0
+        print_sessions(rows)
+        print("\nprivacy: how likely a session is to hold company or personal information. "
+              "`commontraces check <n>` says why.")
+        if any(r.get("too_big") for r in rows):
+            print(f"too big: over {MAX_UPLOAD // 2 ** 20} MB once cleaned, which is more than the site takes.")
+        return 0
+    if a.cmd == "check":
+        path = resolve(a.target)
+        info = session_info(path, check=True, cache=load_cache())
+        res = {"path": path, "folder": info.get("folder"), "allowed": folder_allowed(info.get("folder")),
+               "first": info.get("first"), "privacy": info.get("privacy")}
+        if as_json:
+            print(json.dumps(res, indent=1))
+            return 0
+        pv = res["privacy"] or {}
+        print(f"{path}\nfolder: {short_dir(res['folder'])}" + ("" if res["allowed"] else " (excluded)"))
+        print(f"privacy check: {pv.get('level')}")
+        for x in pv.get("reasons", []):
+            print(f"  - {x['why']}")
+        if not pv.get("reasons"):
+            print("  nothing stood out. Still read it before you share it.")
         return 0
     if a.cmd == "prep":
-        path = a.target
-        if path.isdigit():
-            path = discover(a.all)[int(path) - 1][1]
-        out, red, harness = prep(path, a.model)
-        base = path.rpartition("#")[2] if "#" in path else os.path.splitext(os.path.basename(path))[0]
-        if os.path.basename(path) == "store.db":  # Cursor CLI: the chat's folder names it
-            base = os.path.basename(os.path.dirname(path))
-        dest = a.out or (re.sub(r"[^\w.-]", "_", base)[:40] + ".cleaned.jsonl")
-        with open(dest, "w", encoding="utf-8") as f:
-            f.write(out)
-        by = {}
-        for x in red.findings:
-            by[x["label"]] = by.get(x["label"], 0) + 1
-        print(f"{harness}: wrote {dest}")
-        print("replaced:", ", ".join(f"{k.lower()} {v}" for k, v in sorted(by.items())) or "nothing")
-        left = scan_secrets(out)
-        if left:
-            print("still looks like a secret on lines:", sorted({h['line'] for h in left}))
-        print("Read it before you publish. Once it's public, anyone can download it, and that can't be undone.")
+        r = prepare(a.target, a.model, a.all, a.out)  # without -o it goes in the cache folder, not your repo
+        pv = r["privacy"]
+        if as_json:
+            r.pop("text")
+            print(json.dumps(r, indent=1))
+            return 0
+        print(f"{r['harness']}: wrote {r['path']}")
+        print("replaced:", ", ".join(f"{k} {v}" for k, v in sorted(r["replaced"].items())) or "nothing")
+        if r["secret_lines"]:
+            print("still looks like a secret on lines:", r["secret_lines"])
+        print(f"privacy check: {pv['level']}" + "".join(f"\n  - {x['why']}" for x in pv["reasons"]))
+        print("Read it before you upload it: commontraces upload", r["path"])
         return 0
     if a.cmd == "publish":
-        if not a.token:
-            sys.exit("Set COMMONTRACES_TOKEN to the token on your profile page, or pass --token.")
-        with open(a.file, encoding="utf-8") as f:
-            content = f.read()
-        site = a.site.rstrip("/")
-        auth = {"Content-Type": "application/json", "Authorization": f"Bearer {a.token}"}
-        meta = {"title": a.title, "notes": a.notes, "outcome": a.outcome, "kind": "trace"}
-        data = content.encode("utf-8")
-        try:  # with a bucket, the file goes straight to it and only the metadata goes to the site
-            req = urllib.request.Request(site + "/api/upload", data=json.dumps({"bytes": len(data)}).encode(),
-                                         method="POST", headers=auth)
-            with urllib.request.urlopen(req) as r:
-                up = json.loads(r.read())
-            put = urllib.request.Request(up["url"], data=data, method="PUT", headers=up["headers"])
-            urllib.request.urlopen(put).close()
-            meta["key"] = up["key"]
-        except urllib.error.HTTPError as e:
-            if e.code != 404:
-                raise
-            meta["content"] = content
-        req = urllib.request.Request(site + "/api/draft", data=json.dumps(meta).encode(), method="POST", headers=auth)
-        with urllib.request.urlopen(req) as r:
-            res = json.loads(r.read())
-        print("Saved as a private draft. Read it and publish it here:", a.site.rstrip("/") + res["review_url"])
+        if os.path.exists(a.id):  # `publish file --title` from 0.1
+            sys.exit("To upload a file, use `commontraces upload <file>`. `publish` takes a draft's number.")
+        tok = need_token(site, a.token) if not as_json else (token_of(site, a.token) or sys.exit("not logged in; run `commontraces login`"))
+        if not a.yes:
+            if as_json:
+                sys.exit("publishing makes the trace public for good; pass --yes once the user has said to")
+            if _ask(f"Make draft {a.id} public? Anyone can download it, and that can't be undone. "
+                    "Type yes to publish: ").lower() != "yes":
+                print("Not published.")
+                return 1
+        url = publish_draft(site, tok, int(a.id))
+        print(json.dumps({"published": True, "url": url}) if as_json else f"Published: {url}")
         return 0
+    if a.cmd == "upload":
+        interactive = sys.stdin.isatty() and not as_json
+        tok = need_token(site, a.token) if interactive else (token_of(site, a.token) or sys.exit("not logged in; run `commontraces login`"))
+        targets = a.targets
+        if not targets:
+            if not interactive:
+                sys.exit("say which sessions: commontraces upload <numbers from `list`, or files>")
+            return tui(site, a.all)
+        results = []
+        for t in targets:
+            if len(targets) > 1:
+                say(f"\n== {t}")
+            try:
+                r = upload_one(site, tok, t, title=a.title, notes=a.notes, outcome=a.outcome, yes=a.yes, force=a.force,
+                               model=a.model, include_sub=a.all, interactive=interactive, out=say)
+            except (ValueError, OSError, SiteError) as e:  # one bad session doesn't stop the rest
+                r = {"source": t, "uploaded": False, "stopped": str(e)}
+            if r.get("stopped"):
+                say(f"Not uploaded: {r['stopped']}")
+            results.append(r)
+            if r.get("uploaded") and a.publish:
+                if interactive and _ask("Make it public now? Anyone can download it, and that can't be undone. "
+                                        "Type yes to publish: ").lower() == "yes":
+                    r["url"] = publish_draft(site, tok, int(r["id"]))
+                    say(f"Published: {r['url']}")
+                elif not interactive:
+                    say("Left as a draft: --publish needs you at the keyboard. Use `commontraces publish <id> --yes`.")
+        if as_json:
+            print(json.dumps(results if len(results) > 1 else results[0], indent=1))
+        elif any(r.get("uploaded") for r in results):
+            print("Drafts stay private until you publish them from their links (or `commontraces publish <id>`).")
+        return 0 if all(r.get("uploaded") for r in results) else 1
+    return 1
 
 
 if __name__ == "__main__":

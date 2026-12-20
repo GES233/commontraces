@@ -5,13 +5,42 @@ A public commons for coding-agent traces.
 Share the full log of a Claude Code, Codex or Gemini CLI session, say where it went right or wrong, and it goes into a public-domain dataset that anyone can train on. Traces are scrubbed on your own machine before anything is sent, and they're never shown with your name.
 
 ```sh
-pipx install commontraces
-commontraces list                 # find sessions on this machine
-commontraces prep 1               # scrub and convert one, locally
-commontraces publish 1.cleaned.jsonl --title "Fix the flaky upload test"
+curl -fsSL https://commontraces.org/install.sh | sh      # macOS, Linux
+irm https://commontraces.org/install.ps1 | iex           # Windows PowerShell
+commontraces login     # approve a code in any browser; works over ssh
+commontraces           # pick sessions with the keyboard and upload them as private drafts
 ```
 
-Or skip the cli and upload a session file in the browser; the same scrubbing runs in the page.
+Or ask your agent to do it: `commontraces setup` gives Claude Code and Codex a skill and an MCP server, and they find, clean, review and upload sessions for you to check. You can also skip the cli and upload a file in the browser.
+
+The installer uses [uv](https://docs.astral.sh/uv/) if you have it, and plain Python 3.9+ otherwise. With uv you can also run it without installing: `uvx --from https://commontraces.org/dl/commontraces-0.2.0-py3-none-any.whl commontraces`.
+
+## Commands
+
+| | |
+|---|---|
+| `commontraces` | browse sessions, see each one's privacy check, upload with `u` |
+| `commontraces list` | sessions on this machine, newest first, with folder and privacy check |
+| `commontraces check 3` | why session 3 looks private, or doesn't |
+| `commontraces prep 3` | write session 3's cleaned file without uploading, to read or edit |
+| `commontraces upload 3 5` | clean, check and upload sessions 3 and 5 as private drafts |
+| `commontraces publish 12` | make draft 12 public |
+| `commontraces include ~/oss` | only share sessions from these folders |
+| `commontraces exclude ~/work` | never share sessions from these folders |
+| `commontraces setup` | add the skill and MCP server to Claude Code and Codex |
+| `commontraces mcp` | the MCP server, for any other agent (stdio) |
+
+Every command that agents use takes `--json` and then never prompts. `upload` stops without uploading when a secret is left or the trace is over 10 MB. It also stops when the session's folder is excluded or the privacy check says high, unless you pass `--force`.
+
+## The privacy check
+
+Redaction replaces keys and emails. It can't tell that a whole session is about your employer's code. So before anything is uploaded, each session is rated low, medium or high, with reasons. A high one isn't uploaded unless you insist.
+
+The strongest signal is whether the session ran in a git repo that visitors can't see: a repo on a company's own git server, or a private one on GitHub or GitLab. To check, the cli requests the repo's page once without logging in, and remembers the answer for a week. Set `COMMONTRACES_OFFLINE=1` to skip that request.
+
+It also reads what you typed for things like "confidential", customer or production data, a work email address, and personal matters like money, health or family. And it looks through the whole session for internal hostnames, links into a company's Jira, Slack or Notion, and cloud account ids.
+
+Even a low-rated session can hold private details. Read the draft before you publish it.
 
 ## How it works
 
@@ -76,7 +105,7 @@ See [`server/.env.example`](server/.env.example) for every setting, and [DEPLOY.
 ## Layout
 
 ```
-cli/      commontraces: find, convert, scrub, publish. One file, no dependencies.
+cli/      commontraces: find, convert, scrub, check, upload; TUI and MCP server. One file, no dependencies.
 server/   the site: FastAPI, server-rendered pages, Postgres or SQLite, S3 or local files
 eval/     the redaction comparison above
 ```

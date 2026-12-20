@@ -53,3 +53,11 @@ input, select, textarea { font: inherit; background: var(--bg); color: var(--fg)
 .faq h2 { margin-top: 20px; } .faq p { margin: 4px 0 10px; max-width: 680px; }
 footer form { margin-bottom: 6px; }
 form.search { margin: 4px 0 14px; }
+.contribute { background: var(--soft); padding: 4px 14px 8px; margin: 0 0 16px; }
+.contribute h2 { margin-top: 10px; }
+.steps { padding-left: 22px; margin: 6px 0; }
+.steps li { margin: 6px 0; }
+.steps li.done { color: var(--dim); }
+.steps li.done::after { content: " ✓"; color: var(--accent); }
+.steps code { word-break: break-all; }
+.code { font-size: 15px; letter-spacing: .08em; }

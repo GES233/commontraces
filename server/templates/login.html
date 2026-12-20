@@ -6,7 +6,7 @@
   <p><input name="name" placeholder="username" autocomplete="username" required></p>
   <p><input name="pw" type="password" placeholder="password" autocomplete="current-password" required></p>
   <button>log in</button></form>
-<form method="post" action="/signup"><h2>Create account</h2><input type="hidden" name="next" value="{{ next }}">
+<form method="post" action="/signup" id="signup"><h2>Create account</h2><input type="hidden" name="next" value="{{ next }}">
   <p><input name="name" placeholder="username" autocomplete="username" required></p>
   <p><input name="pw" type="password" placeholder="password, 8+ characters" autocomplete="new-password" required></p>
   {% if turnstile %}<div class="cf-turnstile" data-sitekey="{{ turnstile }}"></div>

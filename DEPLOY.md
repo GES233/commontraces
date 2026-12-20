@@ -55,6 +55,7 @@ In Cloudflare, **Turnstile → Add widget** for `commontraces.org`. Note the sit
    | `CP_PUBLIC_URL` | `https://files.commontraces.org` |
    | `CP_NAME` | `commontraces` |
    | `CP_SOURCE_URL` | this repo's URL |
+   | `CP_SITE_URL` | `https://commontraces.org` (used in install scripts and the agent skill) |
    | `CP_TURNSTILE_SITEKEY`, `CP_TURNSTILE_SECRET` | from step 3, optional |
    | `CP_CLIENT_IP_HEADER` | `CF-Connecting-IP` |
    | `CP_ORIGIN_SECRET` | another `openssl rand -hex 32` |

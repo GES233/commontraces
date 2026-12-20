@@ -11,6 +11,7 @@ def trace(extra=""):
     return "\n".join(json.dumps(r) for r in rows)
 
 def client(name):
+    A._hits.clear()  # every test signs up from the same address
     c = TestClient(A.app)
     r = c.post("/signup", data={"name": name, "pw": "password123"}, follow_redirects=False)
     assert r.status_code == 303
@@ -72,8 +73,8 @@ def test_daily_cap_and_token():
     ids = [c.post("/api/draft", json={"title": f"task {i}", "content": trace(str(i))}, headers={"X-CSRF": cc}).json()["id"] for i in range(4)]
     codes = [c.post(f"/item/{i}/publish", data={"csrf": cc, "ack": "yes"}, follow_redirects=False).status_code for i in ids]
     assert codes == [303, 303, 303, 429]
-    c.post("/user/token", data={"csrf": cc})
-    tok = re.search(r"<code>(ct_[^<]+)</code>", c.get("/user/carol").text).group(1)
+    tok = re.search(r'<code class="code">(ct_[^<]+)</code>', c.post("/user/token", data={"csrf": cc}).text).group(1)
+    assert tok not in c.get("/account").text  # shown once
     anon = TestClient(A.app)
     sts = ct.to_sts("pi", "m", [{"role":"user","content":"a"},{"role":"assistant","content":"b"}])
     r = anon.post("/api/draft", json={"title": "via cli", "content": sts}, headers={"Authorization": f"Bearer {tok}"})
@@ -129,7 +130,7 @@ def test_turnstile(monkeypatch):
     r = c.post("/signup", data={"name": "bot1", "pw": "password123", "cf-turnstile-response": "bad"}, follow_redirects=False)
     assert "bot+check" in r.headers["location"]
     r = c.post("/signup", data={"name": "person1", "pw": "password123", "cf-turnstile-response": "good"}, follow_redirects=False)
-    assert r.headers["location"] == "/"
+    assert r.headers["location"] == "/account"
 
 
 def test_direct_upload(monkeypatch):
@@ -172,3 +173,55 @@ def test_proxy_settings(monkeypatch):
     assert A.client_ip(req({"X-Forwarded-For": "203.0.113.9"})) == "10.0.0.1"  # never trusted
     monkeypatch.setattr(A, "CLIENT_IP_HEADER", "CF-Connecting-IP")
     assert A.client_ip(req({"CF-Connecting-IP": "198.51.100.7"})) == "198.51.100.7"
+
+
+def test_device_login_and_api_publish():
+    A._hits.clear()
+    e, ce = client("devuser")
+    anon = TestClient(A.app)
+    d = anon.post("/api/device", json={"label": "commontraces cli on box<script>"}).json()
+    assert re.fullmatch(r"[A-Z]{4}-[A-Z]{4}", d["user_code"])
+    assert anon.post("/api/device/token", json={"device_code": d["device_code"]}).status_code == 428
+    # the page asks you to log in first, and comes back to the code
+    r = anon.get(d["verification_path_complete"], follow_redirects=False)
+    assert r.status_code == 303 and "next=%2Fdevice%3Fcode%3D" in r.headers["location"]
+    page = e.get("/device?code=" + d["user_code"].lower().replace("-", "")).text
+    assert d["user_code"] in page and "<script>" not in page and "commontraces cli on boxscript" in page
+    assert e.post("/device", data={"code": d["user_code"], "action": "approve"}).status_code == 403  # csrf
+    assert "Done" in e.post("/device", data={"code": d["user_code"], "action": "approve", "csrf": ce}).text
+    got = anon.post("/api/device/token", json={"device_code": d["device_code"]}).json()
+    assert got["name"] == "devuser" and got["token"].startswith("ct_")
+    assert anon.post("/api/device/token", json={"device_code": d["device_code"]}).status_code == 410  # once only
+    h = {"Authorization": f"Bearer {got['token']}"}
+    assert anon.get("/api/me", headers=h).json()["name"] == "devuser"
+    iid = anon.post("/api/draft", json={"title": "from device", "content": trace("dev")}, headers=h).json()["id"]
+    assert anon.post(f"/api/item/{iid}/publish", json={}, headers=h).status_code == 400
+    assert anon.post(f"/api/item/{iid}/publish", json={"confirm": "public"}, headers=h).status_code == 200
+    assert "from device" in anon.get("/").text
+    # a token uploads and publishes; it can't run the rest of the account
+    d3 = anon.post("/api/device", json={}).json()
+    assert anon.post("/device", data={"code": d3["user_code"], "action": "approve"}, headers=h).status_code == 403
+    assert anon.post("/user/token", headers=h, follow_redirects=False).status_code == 403
+    assert anon.post(f"/item/{iid}/delete", headers=h, follow_redirects=False).status_code == 403
+    assert anon.get(f"/item/{iid}").status_code == 200
+    # a denied code can't be used
+    d2 = anon.post("/api/device", json={}).json()
+    e.post("/device", data={"code": d2["user_code"], "action": "deny", "csrf": ce})
+    assert anon.post("/api/device/token", json={"device_code": d2["device_code"]}).status_code == 403
+    # removing the device stops its token
+    tid = re.search(r'/user/token/(\d+)/revoke', e.get("/account").text).group(1)
+    e.post(f"/user/token/{tid}/revoke", data={"csrf": ce})
+    assert anon.get("/api/me", headers=h).status_code == 401
+
+
+def test_install_files():
+    c = TestClient(A.app)
+    sh = c.get("/install.sh")
+    assert sh.status_code == 200 and "__SITE__" not in sh.text and A.WHEEL_NAME in sh.text
+    assert "__WHEEL__" not in c.get("/install.ps1").text
+    assert "name: commontraces" in c.get("/skill.md").text
+    import io, zipfile
+    w = c.get("/dl/" + A.WHEEL_NAME)
+    names = zipfile.ZipFile(io.BytesIO(w.content)).namelist()
+    assert "commontraces.py" in names and any(n.endswith("entry_points.txt") for n in names)
+    assert "Contribute your own traces" in c.get("/").text

@@ -17,3 +17,12 @@ create table if not exists flags(user_id integer, item_id integer, primary key(u
 create index if not exists items_pub on items(published);
 create index if not exists items_user on items(user_id);
 create index if not exists comments_item on comments(item_id);
+-- API tokens, one per device. Only a hash is stored.
+create table if not exists tokens(
+  id integer primary key, user_id integer not null, hash text unique not null, label text default '',
+  created real not null, last_used real);
+-- Pending `commontraces login` requests (device flow), kept for 15 minutes.
+create table if not exists devices(
+  code_hash text primary key, user_code text unique not null, label text default '', created real not null,
+  user_id integer, denied integer default 0);
+create index if not exists tokens_user on tokens(user_id);

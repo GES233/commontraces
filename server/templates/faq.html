@@ -18,7 +18,7 @@
 <p>There'd be nothing to sell. It's public and free the moment you publish it, to us as much as anyone. Your original files never reach us either: cleaning happens on your computer, and we only get the cleaned version. Beyond that we keep a username and a password hash. We don't ask for your email.</p>
 
 <h2>How does the cleaning work?</h2>
-<p>Pattern rules catch API keys, tokens, private keys, passwords in URLs, cookies, emails, phone numbers, card numbers, public IPs and your username in file paths. Optionally, a small open model (<a href="https://huggingface.co/openai/privacy-filter">openai/privacy-filter</a>) looks for names and addresses. Both run in your browser or in <a href="/commontraces.py">the cli</a>. Each value gets a stable placeholder like <code>[EMAIL_1]</code>, so the trace still reads right.</p>
+<p>Pattern rules catch API keys, tokens, private keys, passwords in URLs, cookies, emails, phone numbers, card numbers, public IPs and your username in file paths. Optionally, a small open model (<a href="https://huggingface.co/openai/privacy-filter">openai/privacy-filter</a>) looks for names and addresses. Both run in your browser or in <a href="/#contribute">the cli</a>. Each value gets a stable placeholder like <code>[EMAIL_1]</code>, so the trace still reads right.</p>
 <p>It's not perfect. Rules are good at keys and bad at names, and the model is the other way round. You see the cleaned text before you save it and again as a draft before it goes public. You're the last check.</p>
 
 <h2>What if a secret gets through?</h2>
@@ -31,8 +31,19 @@
 <p>That's on you. Some model providers limit what their outputs can be used for, so read their terms. And don't share work sessions your employer hasn't okayed. Each trace records which agent and model made it, so people can filter by source.</p>
 
 <h2>Which agents work?</h2>
-<p>Claude Code, Codex, Gemini CLI, Qwen Code, GitHub Copilot CLI, Cline, Roo Code, Kilo, Continue and Pi: upload the session file as it is. Cursor, OpenCode and Goose keep every session in one database, so use the cli for those; it pulls out one session at a time. Run <code>python3 <a href="/commontraces.py">commontraces.py</a> list</code> to find the ones on your machine. Everything is stored in <a href="https://huggingface.co/docs/hub/en/session-traces-format">Hugging Face's trace format</a>, so downloads open in their trace viewer.</p>
+<p>Claude Code, Codex, Gemini CLI, Qwen Code, GitHub Copilot CLI, Cline, Roo Code, Kilo, Continue and Pi: upload the session file as it is. Cursor, OpenCode and Goose keep every session in one database, so use the cli for those; it pulls out one session at a time. Run <code>commontraces list</code> to find the ones on your machine. Everything is stored in <a href="https://huggingface.co/docs/hub/en/session-traces-format">Hugging Face's trace format</a>, so downloads open in their trace viewer.</p>
 <p>We drop the instructions agents quietly add to your messages, like CLAUDE.md and AGENTS.md, and metadata like your working directory and git branch.</p>
+
+<h2>How do I keep work or personal sessions out?</h2>
+<p><code>commontraces exclude ~/work</code> keeps every session from that folder out of the list. To go the other way and only list sessions under one folder, use <code>commontraces include ~/oss</code>.</p>
+<p>The cli also rates each session low, medium or high on your machine before anything is sent, and says why. It won't upload a high one unless you insist. The strongest signal is a git repo that visitors can't see. It also reads what you typed for things like "confidential", customer data, a work email address or talk of money, health or family, and it looks for internal hostnames and links into a company's Jira or Slack. Read the draft even if the rating is low.</p>
+<p>To check whether a GitHub or GitLab repo is public, the cli requests its page once without logging in, and remembers the answer for a week. Set <code>COMMONTRACES_OFFLINE=1</code> to skip that request.</p>
+
+<h2>Can my agent do this for me?</h2>
+<p>Yes. <code>commontraces setup</code> gives Claude Code and Codex a <a href="/skill.md">skill</a> and an MCP server. Ask your agent to share a session, and it saves a private draft for you to read. It can only publish when you tell it to. Other agents can use <code>commontraces mcp</code> or the cli's <code>--json</code> output.</p>
+
+<h2>How does logging in work on a server?</h2>
+<p><code>commontraces login</code> shows a link and a short code. Open the link on any device, check the code matches, and approve it. You don't need a browser on the machine with your traces, so it works over ssh. Each machine gets its own token, which you can remove from <a href="/account">your page</a>.</p>
 
 <h2>Do you review uploads?</h2>
 <p>Not by hand. Every upload has to be a real trace with at least one model reply, can't be a duplicate, and can't look like it holds a secret. After that, feedback and flags sort out what's useful. A review queue would be slow, and it would mean us deciding for everyone what good data is.</p>

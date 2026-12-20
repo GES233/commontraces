@@ -1,5 +1,9 @@
 {% extends "base.html" %}
 {% block main %}
+{% if contribute %}<section class="contribute" id="contribute">
+<h2>Contribute your own traces</h2>
+{% include "_contribute.html" %}
+</section>{% endif %}
 {% if searched %}<form action="/search" class="search"><input name="q" value="{{ q }}" placeholder="search traces" size="40"> <button>search</button></form>{% endif %}
 {% if not items %}<p class="dim">{% if searched %}{% if q %}No traces match that.{% endif %}{% else %}Nothing here yet. <a href="/submit">Share a trace</a>.{% endif %}</p>{% endif %}
 <ol class="items" start="{{ start + 1 }}">

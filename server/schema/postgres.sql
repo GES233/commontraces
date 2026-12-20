@@ -27,8 +27,19 @@ create index if not exists items_user on items(user_id);
 create index if not exists items_model on items(harness, model);
 create index if not exists items_tsv on items using gin(tsv);
 create index if not exists comments_item on comments(item_id);
+-- API tokens, one per device. Only a hash is stored.
+create table if not exists tokens(
+  id bigint generated always as identity primary key, user_id bigint not null references users(id) on delete cascade,
+  hash text unique not null, label text default '', created double precision not null, last_used double precision);
+-- Pending `commontraces login` requests (device flow), kept for 15 minutes.
+create table if not exists devices(
+  code_hash text primary key, user_code text unique not null, label text default '', created double precision not null,
+  user_id bigint references users(id) on delete cascade, denied integer default 0);
+create index if not exists tokens_user on tokens(user_id);
 alter table users enable row level security;
 alter table sessions enable row level security;
 alter table items enable row level security;
 alter table comments enable row level security;
 alter table flags enable row level security;
+alter table tokens enable row level security;
+alter table devices enable row level security;

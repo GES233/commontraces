@@ -4,6 +4,8 @@
 {% if draft %}
 <div class="draft">
   <p><b>This is a draft, and only you can see it.</b> Read it as if you were a stranger. Once it's published, anyone can read and download it, and you can't pull back copies people already have. Drafts disappear after 24 hours.</p>
+  {% if privacy %}<p>Privacy check: <b class="{{ 'err' if privacy.level == 'high' else '' }}">{{ privacy.level }}</b>{% if privacy.reasons %}. Look for:{% else %}. Nothing stood out, but read it anyway.{% endif %}</p>
+  {% if privacy.reasons %}<ul>{% for r in privacy.reasons %}<li>{{ r.why }}</li>{% endfor %}</ul>{% endif %}{% endif %}
   <form method="post" action="/item/{{ it.id }}/publish">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <label><input type="checkbox" name="ack" value="yes" required> I've read it, there's nothing private left in it, and it's mine to share. Publish it into the public domain (CC0).</label>
