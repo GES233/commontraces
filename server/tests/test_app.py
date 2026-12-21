@@ -235,6 +235,37 @@ def test_contribute_page_has_the_steps_then_the_upload_form():
     assert "root.dataset.modelRevision" in js and "privacy-filter" not in js and "875" not in page
 
 
+def test_gitleaks_reads_an_upload_after_the_rules(tmp_path, monkeypatch):
+    """Where gitleaks is installed, an upload it still finds a secret in is refused. The
+    cli is told the rows and the rule. The upload page asks for the values too, so it
+    can take them out of the text it holds, and gets them back in the answer only."""
+    fake = "zq-plum-7781-fennel"  # no rule knows this shape: only the stand-in calls it a secret
+    exe = tmp_path / "gitleaks"
+    exe.write_text("#!" + sys.executable + r"""
+import json, re, sys
+out = []
+for n, line in enumerate(sys.stdin.buffer.read().decode("utf-8").split("\n"), 1):
+    for m in re.finditer(r"zq-[a-z]+-\d{4}-[a-z]+", line):
+        out.append({"RuleID": "stand-in", "Secret": m.group(0), "StartLine": n, "StartColumn": m.start() + 1, "EndColumn": m.end()})
+json.dump(out, sys.stdout)
+""")
+    exe.chmod(0o755)
+    a, ca = client("gina")
+    body = {"title": "fix a bug", "content": trace("the box wants " + fake)}
+    assert a.post("/api/draft", json=body, headers={"X-CSRF": ca}).status_code == 200  # without gitleaks, the rules alone decide
+    monkeypatch.setenv("COMMONTRACES_GITLEAKS", str(exe))
+    body["title"] = "fix another bug"
+    r = a.post("/api/draft", json=body, headers={"X-CSRF": ca})
+    assert r.status_code == 422, r.text
+    assert r.json() == {"error": "gitleaks still finds what look like secrets (stand-in) on lines [1]. The cli takes these out "
+                                 "from 0.4.5 on: run `commontraces update`, then clean the session again."}
+    r = a.post("/api/draft", json=dict(body, show_secrets=True), headers={"X-CSRF": ca})
+    assert r.status_code == 422 and r.json()["secrets"] == [{"line": 1, "rule": "stand-in", "value": fake}]
+    r = a.post("/api/draft", json=dict(body, content=trace("the box wants [SECRET_1]"), show_secrets=True), headers={"X-CSRF": ca})
+    assert r.status_code == 200, r.text  # with the value gone, it's a draft
+    assert fake not in a.get(f"/item/{r.json()['id']}.jsonl").text
+
+
 def test_turnstile(monkeypatch):
     import io
     monkeypatch.setattr(A, "TURNSTILE_SECRET", "secret")
@@ -346,6 +377,7 @@ def test_install_files():
         assert "Share a session:" in text and "setup" not in text.replace("astral-sh/setup-uv", "")
         # and both put the privacy model in by default, with a way to skip it
         assert "model install" in text and "COMMONTRACES_NO_MODEL" in text and "Installing the privacy model" in text
+        assert "gitleaks install" in text  # and the secret scanner, so the first clean doesn't wait for it
     assert "name: commontraces" in c.get("/skill.md").text
     import io, zipfile
     w = c.get("/dl/" + A.WHEEL_NAME)
@@ -747,6 +779,9 @@ def test_for_search_engines():
     assert ("<p>Commontraces is a place to share your agent traces, such as your full log of a session with Claude Code, Codex or "
             "another coding agent. Open models need real data to get better, and there is a lot of it sitting on people's laptops.</p>"
             ) in html.unescape(anon.get("/faq").text)
+    faq = html.unescape(anon.get("/faq").text)
+    assert '<h2 id="hugging-face"><a href="#hugging-face">Why not just upload to Hugging Face?</a></h2>' in faq
+    assert "in one place, all under CC0 (public domain). On Hugging Face, agent traces are spread across many separate datasets." in faq
     # the model paragraph names the model the cli installs, and links to it
     assert f'<a href="https://huggingface.co/{ct.DEFAULT_MODEL}">{ct.DEFAULT_MODEL}</a>) made for coding agent traces' in anon.get("/faq").text and "Everything published here is CC0" in front
     assert "<h1>Contribute your agent logs to accelerate open-source LLM development.</h1>" in front
@@ -789,9 +824,6 @@ def test_for_search_engines():
     # the prompt for someone who hasn't installed anything still starts from the instructions
     assert "Read http://testserver/skill.md first." in anon.get("/prompt.txt").text
     robots = anon.get("/robots.txt").text
-    faq = html.unescape(anon.get("/faq").text)
-    assert '<h2 id="hugging-face"><a href="#hugging-face">Why not just upload to Hugging Face?</a></h2>' in faq
-    assert "in one place, all under CC0 (public domain). On Hugging Face, agent traces are spread across many separate datasets." in faq
     assert "Disallow: /api/" in robots and "Sitemap: http://testserver/sitemap.xml" in robots
     assert f"<loc>http://testserver/item/{iid}</loc>" in anon.get("/sitemap.xml").text
     assert '"@type": "Dataset"' in anon.get("/download-data").text

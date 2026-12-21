@@ -64,6 +64,13 @@ if (-not (($env:Path -split ';') -contains $Bin)) { $env:Path = "$Bin;$env:Path"
 # From here on, a message on stderr from commontraces isn't a reason to stop.
 $ErrorActionPreference = 'Continue'
 Write-Host "Installed $(commontraces --version)"
+# gitleaks looks for secrets on this machine, after the pattern rules. If this fails, the
+# cli fetches it the first time it cleans a session.
+commontraces gitleaks install *> $null
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "gitleaks (a secret scanner, 8 MB) couldn't be fetched now. The cli tries again when it first cleans a session."
+}
+
 # The privacy model reads sessions on this machine. Without it, only the pattern rules run.
 if (-not $env:COMMONTRACES_NO_MODEL) {
     Write-Host "Installing the privacy model (about 300 MB, runs on your machine)..."

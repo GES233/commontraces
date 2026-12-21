@@ -49,6 +49,9 @@ EXPORT_HOURS = float(os.environ.get("CP_EXPORT_HOURS", "24") or 0)
 # Optional Cloudflare Turnstile bot check on sign-up. Both empty means off.
 TURNSTILE_SITEKEY = os.environ.get("CP_TURNSTILE_SITEKEY", "")
 TURNSTILE_SECRET = os.environ.get("CP_TURNSTILE_SECRET", "")
+# gitleaks reads every upload after the cli's own rules (see the cli). The image installs
+# the release the cli names; where it's missing, only the rules check an upload.
+print("gitleaks:", ct.gitleaks_bin() or "not installed, so uploads are checked with the rules only", flush=True)
 # Behind a proxy, the header that holds the visitor's address (e.g. CF-Connecting-IP).
 # Only trust it if every request comes through that proxy: see CP_ORIGIN_SECRET.
 CLIENT_IP_HEADER = os.environ.get("CP_CLIENT_IP_HEADER", "")
@@ -95,9 +98,6 @@ async def only_through_proxy(request: Request, call_next):
 app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
 tpl = Jinja2Templates(directory=ROOT / "templates")
 
-db = dblib.from_env(str(DATA / "commontraces.db"))
-db.init()
-store = storage.from_env(str(DATA / "blobs"))
 
 def size_words(n: int) -> str:
     """A number of bytes the way a person says it: 512 bytes, 3.4 KB, 1.2 MB, 5.1 GB, 2.0 TB."""
@@ -113,6 +113,9 @@ def size_words(n: int) -> str:
 
 tpl.env.filters["size"] = size_words
 
+db = dblib.from_env(str(DATA / "commontraces.db"))
+db.init()
+store = storage.from_env(str(DATA / "blobs"))
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -1485,6 +1488,17 @@ async def api_draft(request: Request):
         if leftover:
             lines = sorted({h["line"] for h in leftover})[:10]
             raise HTTPException(422, f"this still looks like it has secrets ({', '.join(sorted({h['rule'] for h in leftover}))}) on lines {lines}. Redact them and try again.")
+        # None where gitleaks isn't installed. It runs here and not in another thread: the
+        # database connection this request holds belongs to this thread until the `with` ends.
+        found = ct.gitleaks_left(content)
+        if found:
+            lines = sorted({h["line"] for h in found})[:10]
+            msg = (f"gitleaks still finds what look like secrets ({', '.join(sorted({h['rule'] for h in found}))}) on lines {lines}. "
+                   "The cli takes these out from 0.4.5 on: run `commontraces update`, then clean the session again.")
+            if d.get("show_secrets") is True:  # the upload page asks, so it can take them out of the text it holds
+                return JSONResponse({"error": msg, "secrets": [{"line": h["line"], "rule": h["rule"], "value": h["value"]} for h in found[:500]]},
+                                    status_code=422)
+            raise HTTPException(422, msg)
         harness = model = prompts = None
         n_msgs = n_tools = n_images = n_turns = n_tokens = 0
         search_text = content[:100_000]

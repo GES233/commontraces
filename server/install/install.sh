@@ -87,6 +87,12 @@ case ":$PATH:" in
      fi ;;
 esac
 
+# gitleaks looks for secrets on this machine, after the pattern rules. If this fails, the
+# cli fetches it the first time it cleans a session.
+if ! "$CT" gitleaks install >/dev/null 2>&1; then
+  say "gitleaks (a secret scanner, 8 MB) couldn't be fetched now. The cli tries again when it first cleans a session."
+fi
+
 # The privacy model reads sessions on this machine. Without it, only the pattern rules run.
 if [ -z "${COMMONTRACES_NO_MODEL:-}" ]; then
   say "Installing the privacy model (about 300 MB, runs on your machine)..."

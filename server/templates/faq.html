@@ -35,19 +35,20 @@
 <p><code>commontraces remind on</code> adds a note to Claude Code and Codex. When you start a session and some finished sessions look safe to share, you see one line saying how many. Antigravity's terminal app doesn't show the line yet. It uploads nothing, and <code>commontraces remind off</code> takes it out again.{% if mail_on %} If you'd rather get an email when you haven't uploaded for a month, tick the box on <a href="/account#email">your page</a>.{% endif %}</p>
 
 <h2 id="cleaning"><a href="#cleaning">How does the cleaning work?</a></h2>
-<p>Our upload CLI runs two cleaning passes to preserve your privacy and prevent leaked credentials and personal information. Both passes run locally on your computer.</p>
+<p>Our upload CLI runs three cleaning passes to preserve your privacy and prevent leaked credentials and personal information. All three run locally on your computer.</p>
 <ol>
 <li>Pattern rules replace API keys, tokens, private keys, passwords in URLs, cookies, emails, phone numbers, card numbers, and public IPs.</li>
+<li><a href="https://github.com/gitleaks/gitleaks">gitleaks</a>, an open-source secret scanner, catches credentials the rules have no pattern for, like a password after <code>curl -u</code>, and the cli replaces them. The cli downloads it once (8 MB) and runs it locally; gitleaks makes no network requests.</li>
 <li>We trained a privacy redaction model (<a href="https://huggingface.co/jonathanli/commontraces-redactor">jonathanli/commontraces-redactor</a>) made for coding agent traces, which reads the session and redacts content not caught by the pattern rules. This model can run on your CPU, is about 72M parameters (a 78 MB file, about 300 MB on disk with the libraries it runs on), and can process 1 MB of traces in about 14 seconds on 4 cores. The installer sets it up. Without the model, only the pattern rules run and the cli tells you so. Run <code>commontraces model install</code> to add it.</li>
 </ol>
 <p>Each value gets a stable placeholder like <code>[EMAIL_1]</code>, so the trace still reads right. To see what was replaced, run <code>commontraces check 3</code> or press enter on a session in the cli, or open "Show what was replaced" on the upload page.</p>
 <p>It's not perfect. We recommend reading the cleaned file yourself, or <a href="/prompt.txt">asking your own agent to</a>.</p>
 
 <h2 id="on-device"><a href="#on-device">Is my session sent anywhere to be cleaned or checked?</a></h2>
-<p>No. The rules and the model run on your computer. If you ask your agent to review the cleaned file, the file goes to wherever your sessions with that agent already go. What reaches {{ site }} is the cleaned draft you chose to upload, and it stays private until you publish it.</p>
+<p>No. All three passes run on your computer. If you ask your agent to review the cleaned file, the file goes to wherever your sessions with that agent already go. What reaches {{ site }} is the cleaned draft you chose to upload, and it stays private until you publish it.</p>
 
 <h2 id="secrets"><a href="#secrets">What if a secret gets through?</a></h2>
-<p>We check every upload for key and token patterns and refuse any that still match. If you spot one in a published trace, flag it, and rotate the key. Once something is public, assume someone has it.</p>
+<p>The site checks every upload with the pattern rules and gitleaks. A match from either blocks the upload. If you spot one in a published trace, flag it, and rotate the key. Once something is public, assume someone has it.</p>
 
 <h2 id="delete"><a href="#delete">Can I delete a trace?</a></h2>
 <p>Yes, at any time: from your page, from the trace's own page, or with <code>commontraces delete 12</code>. However, people may already have downloaded a published trace, and we can't guarantee nobody has any copies.</p>

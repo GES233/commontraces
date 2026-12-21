@@ -11,7 +11,7 @@ The workflow is four steps:
 
 1. **Ask.** Show the user where their sessions are and which ones you'd share, and ask if that's what they want.
 2. **Wait.** Do nothing more until they answer.
-3. **Clean.** Run `commontraces prep` on each session they agreed to. It runs the rules and the privacy model on this machine.
+3. **Clean.** Run `commontraces prep` on each session they agreed to. It runs the rules, gitleaks and the privacy model on this machine.
 4. **Check and upload.** Read each cleaned file and take out anything private the cleaning missed. Upload it as a private draft once nothing private is left. If you can't be sure of that, leave the session out and tell the user why.
 
 A draft is private. Nothing is public until the user publishes it.
@@ -75,7 +75,7 @@ Then, for each session:
 
 `commontraces prep <number or path> --json`
 
-This converts the session to the shared trace format and cleans it in two passes, both on this machine. Rules replace keys, tokens, emails, phone numbers, public IPs and the user's username with placeholders like `[EMAIL_1]`. Then the privacy model, if it's installed, replaces the names and addresses it's sure of. Nothing is sent anywhere, to the site or to any other service.
+This converts the session to the shared trace format and cleans it in three passes, all on this machine. Rules replace keys, tokens, emails, phone numbers, public IPs and the user's username with placeholders like `[EMAIL_1]`. gitleaks, a secret scanner the cli fetches once, finds credentials the rules have no pattern for, and the cli replaces them. Then the privacy model, if it's installed, replaces the names and addresses it's sure of. Nothing is sent anywhere, to the site or to any other service.
 
 For a long session, run `prep` in the background and wait for it. The model takes about 14 seconds for a 1 MB session on 4 cores, and longer on a smaller machine.
 

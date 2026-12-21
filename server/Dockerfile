@@ -3,6 +3,11 @@ WORKDIR /app
 COPY server/requirements.txt server/requirements.txt
 RUN pip install --no-cache-dir -r server/requirements.txt
 COPY cli cli
+# gitleaks reads every upload for secrets. The cli names the release and its checksum,
+# so the site and the cli on people's machines run the same one.
+RUN XDG_CACHE_HOME=/tmp/fetch COMMONTRACES_NO_UPDATE=1 python cli/commontraces.py gitleaks install \
+    && cp /tmp/fetch/commontraces/gitleaks/*/gitleaks /usr/local/bin/gitleaks && rm -rf /tmp/fetch && gitleaks version
+ENV COMMONTRACES_GITLEAKS=/usr/local/bin/gitleaks
 COPY server server
 WORKDIR /app/server
 ENV CP_DATA_DIR=/data

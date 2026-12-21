@@ -39,7 +39,7 @@ import urllib.error
 import urllib.request
 import zlib
 
-__version__ = "0.4.4"
+__version__ = "0.4.5"
 
 # ---------------------------------------------------------------------------
 # Redaction rules. The server serves these as /rules.json and the browser
@@ -270,6 +270,23 @@ class Redactor:
                 self.findings.append({"rule": source, "kind": "pii", "label": label})
                 changed = True
         return _put_back(rows, ["".join(parts) for parts in texts], everywhere) if changed else text
+
+    def apply_secrets(self, text: str, values: list[str], source: str) -> str:
+        """Replace what a secret scanner found, wherever it stands in a trace's text: in
+        the middle of a longer string too, since a key with something stuck to it is
+        still the key."""
+        todo = sorted({v for v in values if not self.unsafe_value(v)}, key=lambda v: (-len(v), v))
+        rows, fields = _text_fields(text)
+        texts = [f[2] for f in fields]
+        changed = False
+        for value in todo:
+            n = sum(t.count(value) for t in texts)
+            if n:
+                ph = self.placeholder(value, "SECRET", "secret", times=n)
+                texts = [t.replace(value, ph) if value in t else t for t in texts]
+                self.findings.append({"rule": source, "kind": "secret", "label": "SECRET"})
+                changed = True
+        return _put_back(rows, texts) if changed else text
 
 
 _WHOLE = object()
@@ -1073,6 +1090,253 @@ def model_step(red, text: str, use_model: bool | None) -> tuple[str, dict]:
     before = len(red.map)
     out = red.apply_values(text, sure, "privacy-filter")
     return out, {"name": name, "ran": True, "replaced": len(red.map) - before, "unsure": unsure[:300]}
+
+
+# ---------------------------------------------------------------------------
+# gitleaks. The rules at the top know a fixed list of key shapes. gitleaks
+# (github.com/gitleaks/gitleaks, MIT) knows a couple of hundred, and it looks for
+# what has no shape of its own: a password after `curl -u`, a long random value
+# given to something named token. It reads the text on this machine, from a pipe,
+# and makes no requests. The cli fetches the release named here the first time it
+# cleans a session, and checks the download against these hashes before running it.
+# The site runs the same release on every upload and refuses what it still finds.
+# COMMONTRACES_GITLEAKS=off turns the pass off; a path there names a copy to run.
+# ---------------------------------------------------------------------------
+GITLEAKS = "8.30.1"
+GITLEAKS_SHA256 = {  # of the release archives, from gitleaks_8.30.1_checksums.txt
+    "darwin_arm64.tar.gz": "b40ab0ae55c505963e365f271a8d3846efbc170aa17f2607f13df610a9aeb6a5",
+    "darwin_x64.tar.gz": "dfe101a4db2255fc85120ac7f3d25e4342c3c20cf749f2c20a18081af1952709",
+    "linux_arm64.tar.gz": "e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080",
+    "linux_armv6.tar.gz": "5c2a4ee657a27614e10352bed2b8f1018ef9b05fc6c037cf737776bbe1255766",
+    "linux_armv7.tar.gz": "8d39f0d94ba0d774b2282187656fb039a2d82893ec1fd6be7d7121aae759a57d",
+    "linux_x32.tar.gz": "a87ba11adab22b4d6c6ea28b2da60f09154d5c2fdb44d4b07015d1e0433daecb",
+    "linux_x64.tar.gz": "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb",
+    "windows_arm64.zip": "b95f5e4f5c425cedca7ee203d9afd29597e692c4924a12ed42f970537c72cc0f",
+    "windows_x32.zip": "190ad53db301eec3e90afe3a1a75270768b8ebf89e731345e19421c32c1ae1a1",
+    "windows_x64.zip": "d29144deff3a68aa93ced33dddf84b7fdc26070add4aa0f4513094c8332afc4e",
+}
+GITLEAKS_URL = "https://github.com/gitleaks/gitleaks/releases/download/v{v}/gitleaks_{v}_{asset}"
+_GITLEAKS_TRIED: set = set()  # a fetch is tried once a run
+
+
+def gitleaks_asset() -> str | None:
+    """The release archive for this machine, or None when gitleaks isn't built for it."""
+    import platform
+    system = {"linux": "linux", "darwin": "darwin", "win32": "windows"}.get(sys.platform)
+    cpu = {"x86_64": "x64", "amd64": "x64", "arm64": "arm64", "aarch64": "arm64", "armv7l": "armv7",
+           "armv6l": "armv6", "i386": "x32", "i686": "x32", "x86": "x32"}.get(platform.machine().lower())
+    name = f"{system}_{cpu}.{'zip' if system == 'windows' else 'tar.gz'}"
+    return name if name in GITLEAKS_SHA256 else None
+
+
+def gitleaks_file() -> pathlib.Path:
+    return cache_dir() / "gitleaks" / GITLEAKS / ("gitleaks.exe" if os.name == "nt" else "gitleaks")
+
+
+def gitleaks_off() -> bool:
+    return os.environ.get("COMMONTRACES_GITLEAKS", "").strip().lower() in ("off", "0", "no", "false")
+
+
+def gitleaks_bin() -> str | None:
+    """The gitleaks this machine runs: the copy COMMONTRACES_GITLEAKS names, or the one
+    the cli fetched. One that happens to be on PATH isn't used: the site runs this
+    release, and another could disagree with it about what a secret is."""
+    named = os.environ.get("COMMONTRACES_GITLEAKS", "").strip()
+    if gitleaks_off():
+        return None
+    if named:
+        return named if os.path.isfile(named) else None
+    return str(gitleaks_file()) if gitleaks_file().is_file() else None
+
+
+def gitleaks_install() -> str:
+    """Fetch the release, check it against its hash, and keep the one file in it that
+    runs. Returns where that is, or raises RuntimeError saying why it couldn't."""
+    import io
+    asset = gitleaks_asset()
+    if not asset:
+        raise RuntimeError("gitleaks isn't built for this kind of machine")
+    req = urllib.request.Request(GITLEAKS_URL.format(v=GITLEAKS, asset=asset), headers={"User-Agent": f"commontraces/{__version__}"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            data = r.read(64 * 2 ** 20)
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f"it couldn't be fetched from github.com ({e})")
+    if hashlib.sha256(data).hexdigest() != GITLEAKS_SHA256[asset]:
+        raise RuntimeError("the download didn't match its checksum, so it wasn't kept")
+    try:
+        if asset.endswith(".zip"):
+            import zipfile
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
+                body = z.read("gitleaks.exe")
+        else:
+            import tarfile
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as t:
+                body = t.extractfile("gitleaks").read()
+    except Exception as e:  # the hash matched, so this is a release laid out some other way
+        raise RuntimeError(f"the download wasn't laid out as expected ({type(e).__name__})")
+    dest = gitleaks_file()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(f"{dest.name}.{os.getpid()}.part")
+    with open(part, "wb") as f:
+        f.write(body)
+    os.chmod(part, 0o755)
+    os.replace(part, dest)
+    return str(dest)
+
+
+def gitleaks_ready() -> tuple[bool, str]:
+    """(whether gitleaks can run here, and why not). Fetches it the first time it's
+    wanted: once a run, and not again for an hour after a fetch that failed, so a
+    machine with no network waits once."""
+    if gitleaks_off():
+        return False, "it's turned off (COMMONTRACES_GITLEAKS)"
+    if gitleaks_bin():
+        return True, ""
+    if os.environ.get("COMMONTRACES_GITLEAKS", "").strip():
+        return False, "COMMONTRACES_GITLEAKS names a file that isn't there"
+    if os.environ.get("COMMONTRACES_OFFLINE"):
+        return False, "it isn't on this machine yet and COMMONTRACES_OFFLINE is set: `commontraces gitleaks` fetches it"
+    failed = gitleaks_file().parent / "failed"
+    try:
+        why = failed.read_text(encoding="utf-8") if time.time() - failed.stat().st_mtime < 3600 else ""
+    except OSError:
+        why = ""
+    if why or GITLEAKS in _GITLEAKS_TRIED:
+        return False, why or "it couldn't be fetched"
+    _GITLEAKS_TRIED.add(GITLEAKS)
+    if not PROGRESS_TO and sys.stderr.isatty():
+        sys.stderr.write(f"Fetching gitleaks {GITLEAKS} (8 MB, one time). It looks for secrets on this machine.\n")
+    try:
+        gitleaks_install()
+        return True, ""
+    except RuntimeError as e:
+        try:
+            failed.parent.mkdir(parents=True, exist_ok=True)
+            failed.write_text(str(e), encoding="utf-8")
+        except OSError:
+            pass
+        return False, str(e)
+
+
+def gitleaks_view(text: str) -> tuple[str, list[int], list[str]]:
+    """(what gitleaks reads, the trace's row for each line of that, each field's text).
+    Every piece of text goes in after the name of the field it stood under, so a value
+    under "api_key" reads as something given to api_key, as it would in a file."""
+    rows, fields = _text_fields(text)
+    out, row_of = [], []
+    for i, path, t in fields:
+        key = next((k for k in reversed(path) if isinstance(k, str)), "")
+        out.append(f"{key}: {t}" if key else t)
+        row_of += [i + 1] * (t.count("\n") + 1) if rows is not None else range(len(row_of) + 1, len(row_of) + t.count("\n") + 2)
+    return "\n".join(out), row_of, [f[2] for f in fields]
+
+
+def _gitleaks_token(line: str, hit: dict, first: bool) -> str:
+    """What stands in the text where gitleaks found a secret after decoding it: the
+    base64 or hex it was packed in. Its columns count bytes, and from the second line
+    on they are one more than they should be, so take the whole run they land in."""
+    raw = line.encode("utf-8")
+    a = max(0, int(hit.get("StartColumn") or 1) - (1 if first else 2))
+    b = min(len(raw), max(a + 1, int(hit.get("EndColumn") or a + 1) - (0 if first else 1)))
+    stop = b" \t\r\n\"'`,;()[]{}<>"
+    while a > 0 and raw[a - 1] not in stop:
+        a -= 1
+    while b < len(raw) and raw[b] not in stop:
+        b += 1
+    return raw[a:b].decode("utf-8", "ignore").strip()
+
+
+def _gitleaks_value(rule: str, value: str) -> str:
+    """The string to take out for one finding. gitleaks reports `curl -u 'name:password'`
+    quotes and all. The password is the secret, and it is often written again with no
+    curl near it, so a password long enough to be safe to look for is taken out by
+    itself, everywhere. A short one goes with its name, where it was found."""
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        value = value[1:-1]
+    if rule == "curl-auth-user" and ":" in value:
+        password = value.split(":", 1)[1].strip("'\"")
+        if len(password) >= 8 and not password.startswith("$"):
+            return password
+    return value
+
+
+def gitleaks_hits(text: str) -> list[dict]:
+    """[{rule, value, line}] for each thing gitleaks flags in a trace's text. value is
+    the text as it stands in the trace, and line is the trace's row. Raises
+    RuntimeError when gitleaks isn't here or stops with an error."""
+    import subprocess
+    exe = gitleaks_bin()
+    if not exe:
+        raise RuntimeError("gitleaks isn't on this machine")
+    view, row_of, texts = gitleaks_view(text)
+    if not view.strip():
+        return []
+    cmd = [exe, "stdin", "--no-banner", "--exit-code", "0", "--log-level", "error", "--ignore-gitleaks-allow",
+           "--report-format", "json", "--report-path", "-"]
+    try:
+        r = subprocess.run(cmd, input=view.encode("utf-8"), capture_output=True, timeout=max(120, len(view) // 100_000))
+    except (OSError, subprocess.SubprocessError) as e:
+        raise RuntimeError(f"gitleaks couldn't be run ({type(e).__name__})")
+    try:
+        found = json.loads(r.stdout.decode("utf-8", "replace") or "[]") or []
+    except ValueError:
+        found = None
+    if r.returncode != 0 or not isinstance(found, list):
+        raise RuntimeError("gitleaks stopped with an error" + (": " + r.stderr.decode("utf-8", "replace").strip()[-200:] if r.stderr.strip() else ""))
+    lines, out, seen = None, [], set()
+    for h in found:
+        if not isinstance(h, dict):
+            continue
+        n = int(h.get("StartLine") or 1)
+        rule = str(h.get("RuleID") or "gitleaks")
+        value = _gitleaks_value(rule, h.get("Secret") or "")
+        if not value or not any(value in t for t in texts):  # found after decoding: take what stands there
+            lines = lines or view.split("\n")
+            value = _gitleaks_token(lines[n - 1], h, n == 1) if 0 < n <= len(lines) else ""
+        # Only what is in a field's own text can be taken out. The name put before it
+        # is there for gitleaks to read, and a placeholder is a secret already gone.
+        if len(value) < 6 or Redactor.unsafe_value(value) or not any(value in t for t in texts):
+            continue
+        row = row_of[n - 1] if 0 < n <= len(row_of) else 1
+        if (rule, value, row) not in seen:
+            seen.add((rule, value, row))
+            out.append({"rule": rule, "value": value, "line": row})
+    return out
+
+
+def gitleaks_step(red, text: str) -> tuple[str, dict]:
+    """The pass after the rules. Returns the text with what gitleaks found replaced,
+    and a report: whether it ran, how many values it took out, and the rows where it
+    still finds something (none, unless a value can't be replaced)."""
+    info = {"name": "gitleaks", "version": GITLEAKS, "ran": False}
+    ok, why = gitleaks_ready()
+    if not ok:
+        return text, dict(info, why=why)
+    before, left = len(red.map), []
+    try:
+        for _ in range(3):  # taking one value out can leave another showing; three rounds is plenty
+            left = gitleaks_hits(text)
+            if not left:
+                break
+            text = red.apply_secrets(text, [h["value"] for h in left], "gitleaks")
+        else:
+            left = gitleaks_hits(text)
+    except RuntimeError as e:
+        return text, dict(info, why=str(e), replaced=len(red.map) - before)
+    return text, dict(info, ran=True, replaced=len(red.map) - before, left=sorted({h["line"] for h in left}),
+                      rules=sorted({h["rule"] for h in left}))
+
+
+def gitleaks_left(text: str) -> list[dict] | None:
+    """What gitleaks still finds in a cleaned trace, as [{rule, value, line}], or None
+    where gitleaks can't run. The site refuses an upload this isn't empty for."""
+    if not gitleaks_bin():
+        return None
+    try:
+        return gitleaks_hits(text)
+    except RuntimeError:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -2712,6 +2976,7 @@ def prep(path: str, use_model: bool | None = None, images: bool | None = None) -
     sts = to_sts(harness, model, msgs)  # convert first: drops cwd, ids, metadata
     red = Redactor()
     out = red.apply_structured(sts)
+    out, red.gitleaks = gitleaks_step(red, out)  # secrets the rules have no pattern for
     out, red.model = model_step(red, out, use_model)  # it doesn't read a picture's bytes (see PACKED)
     red.original = sts  # for the privacy check, which needs what the rules replaced
     return out, red, harness
@@ -3532,7 +3797,7 @@ def write_review(cleaned: str, text: str, info: dict) -> str:
     d = {"about": "What cleaning did to one session, for you or your agent to check before it is uploaded. "
                   "Values that were taken out appear only as their placeholders.",
          "session": info["source"], "cleaned": cleaned, "pictures": info["image_dir"],
-         "privacy": info["privacy"], "model": model,
+         "privacy": info["privacy"], "model": model, "gitleaks": info.get("gitleaks"),
          "replaced": [{"placeholder": x["placeholder"], "kind": x["kind"], "times": x["times"]} for x in info["redacted"]],
          "unsure": unsure, "secret_lines": info["secret_lines"],
          "next": [f"Read {cleaned}. Look hardest at what people typed and at tool output from databases, logs and mail.",
@@ -3597,7 +3862,7 @@ def prepare(target: str, use_model: bool | None = None, include_sub: bool = Fals
         image_dir = picture_folder(path) if os.path.isdir(picture_folder(path)) else None
         text = pictures_in(text, path)  # the pictures are files beside it; one you deleted stays out
         dest, by, harness, original, redacted = path, {}, "cleaned file", pictures_aside(text)[0], []
-        model, on_disk = None, None  # it was cleaned when it was made; what you changed since is kept
+        model, on_disk, gl = None, None, None  # it was cleaned when it was made; what you changed since is kept
         try:  # which model that was is in the file beside it
             with open(review_path(path), encoding="utf-8") as f:
                 cleaned_by = ((json.load(f).get("model") or {}).get("ran") or None) and pii_model_of(path)
@@ -3608,7 +3873,7 @@ def prepare(target: str, use_model: bool | None = None, include_sub: bool = Fals
         source, folder, repos = ((made.get(os.path.abspath(path)) or [path, None]) + [[]])[:3]
     else:
         text, red, harness = prep(path, use_model)
-        model = red.model
+        model, gl = red.model, red.gitleaks
         cleaned_by = model["name"] if model["ran"] else None
         original, source, folder = red.original, path, session_folder(path)
         own = git_repo(folder)
@@ -3622,7 +3887,10 @@ def prepare(target: str, use_model: bool | None = None, include_sub: bool = Fals
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(on_disk)
         made[os.path.abspath(dest)] = [path, folder, repos]
-    left = sorted({h["line"] for h in scan_secrets(text)})
+    # Rows where a secret still shows, to the rules or to gitleaks. A file cleaned earlier is
+    # read by gitleaks again here: it may have been made before gitleaks was a pass.
+    still = (gl.get("left") or []) if gl is not None else [h["line"] for h in (gitleaks_ready()[0] and gitleaks_left(text)) or []]
+    left = sorted({h["line"] for h in scan_secrets(text)} | set(still))
     msgs = [r["message"] for r in _lines(text) or [] if isinstance(r, dict) and isinstance(r.get("message"), dict)]
     first = next((m.get("content") for m in msgs if m.get("role") == "user" and isinstance(m.get("content"), str)
                   and m.get("content").strip()), "") or ""
@@ -3636,11 +3904,11 @@ def prepare(target: str, use_model: bool | None = None, include_sub: bool = Fals
     review = review_path(dest) if dest.endswith(".cleaned.jsonl") else None
     if review and on_disk is not None:
         write_review(dest, on_disk, {"source": source, "image_dir": image_dir, "privacy": privacy, "model": model,
-                                     "redacted": redacted, "secret_lines": left})
+                                     "gitleaks": gl, "redacted": redacted, "secret_lines": left})
     elif review and not os.path.exists(review):
         review = None
     return {"path": dest, "source": source, "harness": harness, "replaced": by, "secret_lines": left,
-            "model": model, "cleaned_by": cleaned_by, "review": review,
+            "model": model, "gitleaks": gl, "cleaned_by": cleaned_by, "review": review,
             "messages": len(msgs), "bytes": size, "text_bytes": words, "suggested_title": title, "folder": folder,
             "privacy": privacy, "text": text, "redacted": redacted,
             "images": len(attachments(msgs)), "image_dir": image_dir if attachments(msgs) else None,
@@ -3924,7 +4192,8 @@ def refusal(r: dict, force: bool = False) -> str | None:
     """Why a cleaned session (what prepare returns) is never uploaded as it stands, or None."""
     folder = r["folder"]
     if r["secret_lines"]:
-        return f"lines {r['secret_lines']} of {r['path']} still look like secrets; edit the file and upload it again"
+        return (f"lines {r['secret_lines']} of {r['path']} still look like secrets to the rules or to gitleaks; "
+                "edit the file and upload it again")
     if r["text_bytes"] > MAX_TEXT or r["bytes"] > MAX_UPLOAD:
         return f"it's {r['text_bytes'] / 1e6:.0f} MB of text after cleaning, and the site takes traces up to {MAX_TEXT // 2 ** 20} MB"
     if r["not_a_session"]:
@@ -3972,6 +4241,10 @@ def upload_one(site: str, tok: str, target: str, *, title: str | None = None, no
     elif mo:
         res["model_skipped"] = mo["why"]
         out(f"The privacy model didn't run ({mo['why']}), so only the rules cleaned this one.")
+    gl = r.get("gitleaks")
+    if gl and not gl["ran"]:
+        res["gitleaks_skipped"] = gl["why"]
+        out(f"gitleaks didn't run ({gl['why']}), so only the cli's own patterns looked for secrets.")
     if r["review"]:
         res["review"] = r["review"]
     if r["images"]:
@@ -4378,11 +4651,12 @@ def _many(n: int, kind: str) -> str:
 
 def replaced_words(res: dict) -> str:
     """What the cleaning replaced in one session, in a line."""
-    by, mo = res["replaced"], res.get("model") or {}
+    by, mo, gl = res["replaced"], res.get("model") or {}, res.get("gitleaks") or {}
     kinds = ", ".join(_many(v, k) for k, v in sorted(by.items()))
+    no_scan = " gitleaks didn't run, so only the cli's own patterns looked for secrets." if gl and not gl.get("ran") else ""
     if not mo.get("ran"):
         return ((f"Replaced: {kinds}." if kinds else "Nothing was replaced.")
-                + " The local model didn't run, so names and addresses weren't checked.")
+                + " The local model didn't run, so names and addresses weren't checked." + no_scan)
     # `replaced` counts everything, by kind; the model's share is the values the rules had missed
     n = mo.get("replaced") or 0
     said = (f"Replaced: {kinds}" + (f" ({n} by the local model)." if n else ".")) if kinds \
@@ -4390,7 +4664,7 @@ def replaced_words(res: dict) -> str:
     if mo.get("unsure"):
         n = len(mo["unsure"])
         said += f" The model left in {n} value{'' if n == 1 else 's'} it wasn't sure of: the review file lists {'it' if n == 1 else 'them'}."
-    return said
+    return said + no_scan
 
 
 def review_detail(it: dict) -> list[str]:
@@ -5726,6 +6000,9 @@ def main(argv=None):
     md.add_argument("action", nargs="?", default="status", choices=["status", "install", "use", "remove"])
     md.add_argument("name", nargs="?", help="for `use`: a Hugging Face repo or a folder; `default` goes back to " + DEFAULT_MODEL)
     md.add_argument("--json", **J)
+    gk = sub.add_parser("gitleaks", help="the secret scanner that reads sessions on this machine after the rules: status, install, remove")
+    gk.add_argument("action", nargs="?", default="status", choices=["status", "install", "remove"])
+    gk.add_argument("--json", **J)
     lg2 = sub.add_parser("log", help="what this machine has uploaded, oldest first")
     lg2.add_argument("-n", type=int, default=20, help="how many of the newest to show (default 20)")
     lg2.add_argument("--json", **J)
@@ -6050,6 +6327,27 @@ def run(a, site: str) -> int:
                                                       "until then sessions are cleaned with the rules only.")
             print("It runs on this machine. Sessions are never sent anywhere to be cleaned.")
         return 0
+    if a.cmd == "gitleaks":
+        trouble = None
+        if a.action == "remove":
+            import shutil
+            shutil.rmtree(gitleaks_file().parent, ignore_errors=True)
+        elif a.action == "install" and not gitleaks_file().is_file():
+            try:
+                gitleaks_install()
+            except RuntimeError as e:
+                trouble = str(e)
+        where = gitleaks_bin()
+        if as_json:
+            print(json.dumps({"gitleaks": GITLEAKS, "installed": bool(where), "where": where, "off": gitleaks_off(), "error": trouble}))
+        else:
+            print(f"gitleaks {GITLEAKS}: " + (where if where else "turned off (COMMONTRACES_GITLEAKS)" if gitleaks_off() else
+                                              "not on this machine yet. The cli fetches it (8 MB) the first time it cleans "
+                                              "a session, or now with `commontraces gitleaks install`."))
+            if trouble:
+                print("It couldn't be installed: " + trouble)
+            print("It looks for secrets after the cli's own rules. It runs on this machine and makes no requests.")
+        return 1 if trouble else 0
     if a.cmd == "log":
         try:
             rows = [json.loads(x) for x in (config_path().parent / "uploads.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
@@ -6084,6 +6382,11 @@ def run(a, site: str) -> int:
             print(f"privacy model ({mo['name']}): replaced {mo['replaced']}, left in {len(mo['unsure'])} it wasn't sure of")
         elif mo:
             print(f"privacy model: didn't run ({mo['why']})")
+        gl = r["gitleaks"]
+        if gl and gl["ran"]:
+            print(f"gitleaks {gl['version']}: replaced {gl['replaced']}")
+        elif gl:
+            print(f"gitleaks: didn't run ({gl['why']})")
         if r["image_dir"]:
             print(f"pictures: {r['images']} in {r['image_dir']}")
         if r["review"]:

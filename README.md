@@ -68,9 +68,11 @@ Every command that agents use takes `--json` and then never prompts. `upload` st
 
 ## Cleaning
 
-Cleaning has two passes, and both run on your computer.
+Cleaning has three passes, and all of them run on your computer.
 
 **Rules.** Patterns replace API keys, tokens, private keys, cookies, passwords in URLs, emails, phone numbers, card numbers, public IPs and your username in file paths. Each value gets a placeholder like `[EMAIL_1]`, the same one every time it appears, so the trace still reads right.
+
+**gitleaks.** [gitleaks](https://github.com/gitleaks/gitleaks) is an open-source secret scanner (MIT). It catches credentials the rules have no pattern for, such as a password after `curl -u`, and the cli replaces what it finds. The cli downloads one fixed release (8.30.1, 8 MB) the first time it cleans a session and checks the download against a SHA-256 that ships with the cli. gitleaks runs locally on piped text and makes no network requests. The site runs the same release on every upload and refuses any upload it flags. Set `COMMONTRACES_GITLEAKS=off` to skip this pass; the cli says so when it didn't run.
 
 **The privacy model.** We trained [jonathanli/commontraces-redactor](https://huggingface.co/jonathanli/commontraces-redactor) for coding-agent traces. It reads the session after the rules and replaces personal details it's sure of, such as names and addresses. The installer sets it up by default (set `COMMONTRACES_NO_MODEL=1` to skip). If you installed with `uv tool install` or `pip`, the cli installs it before your first upload. It takes about 300 MB of disk, and you can run `commontraces model install` at any time. It runs on a CPU. A 1 MB session took about 14 seconds on 4 cores of our test machine. The cli fetches one fixed version of the model, so a change to its repository doesn't change what runs on your machine. Without the model you get the rules alone, and the cli says so. `commontraces model use <hugging face repo or folder>` swaps in another token-classification model, saved for torch or as ONNX.
 
@@ -82,7 +84,7 @@ Cleaning has two passes, and both run on your computer.
 
 To take something else out, run `commontraces redact name.cleaned.jsonl "Acme Corp" --as COMPANY`, or edit the file. Then `commontraces upload name.cleaned.jsonl` sends it as it stands.
 
-Neither pass recognizes a company or a project name, so you or your agent still need to read the cleaned file.
+No pass recognizes a company or a project name, so you or your agent still need to read the cleaned file.
 
 ## Pictures
 
@@ -180,11 +182,13 @@ We planted fake secrets and personal details into 40 real coding-agent sessions 
 |---|---|---|---|---|---|
 | Rules | 100% | 100% | 0% | 0% | ~0.3 s/MB |
 | Rules + the privacy model | 100% | 100% | 100% | 100% | ~14 s/MB on a 4-core CPU |
-| gitleaks | 75% | 0% | 0% | 0% | ~1.4 s/MB |
+| gitleaks alone | 75% | 0% | 0% | 0% | ~1.4 s/MB |
 
 A name here is a first and last name. An address is a street with its town and postcode. The model also took out all 40 streets that had no town after them ("ship it to 606 Wexford Rd").
 
-Rules are precise but don't know what a name is. The model knows names and addresses, but a planted value is easier to find than a real one, so don't read 100% as a promise. Company names, places and links the model tags stay in, since most are public, and go into the review file for you to check. Neither pass is perfect, so read every trace before you publish it. The script is in [`eval/`](eval/).
+The planted keys are kinds our rules were written for, and gitleaks alone missed a quarter of them. So it runs after the rules, not in place of them. What it adds shows up on real sessions. We cleaned 280 of our own (152 MB of text) with the rules, then ran gitleaks over the result. It found 99 more values in 25 sessions. Most were hashes and ids stored under names like `key`, and a few were real credentials, such as a password passed to `curl -u`. With gitleaks as the second pass, a gitleaks re-scan of the cleaned sessions finds nothing.
+
+Rules are precise but don't know what a name is. The model knows names and addresses, but a planted value is easier to find than a real one, so don't read 100% as a promise. Company names, places and links the model tags stay in, since most are public, and go into the review file for you to check. No pass is perfect, so read every trace before you publish it. The script is in [`eval/`](eval/).
 
 To see what the model flags in your own sessions, run `uv run eval/flag_review.py`. It writes one private page per session: the session as the rules left it, every piece of text the model tagged with its label and score, and each place the cli would put a placeholder. You mark the false flags there and download the list.
 

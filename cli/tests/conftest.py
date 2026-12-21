@@ -14,8 +14,10 @@ def _a_machine_of_its_own(tmp_path_factory, monkeypatch):
     for name in ("COMMONTRACES_PII_MODEL", "COMMONTRACES_PII_CUTOFF"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("COMMONTRACES_NO_UPDATE", "1")  # no test starts the daily check for a newer cli
+    monkeypatch.setenv("COMMONTRACES_GITLEAKS", "off")  # and none fetches gitleaks: the tests for it name a stand-in
 
     def nowhere(name):
         raise RuntimeError(f"couldn't look up {name} on Hugging Face (tests don't use the network)")
     monkeypatch.setattr(ct, "_hub_files", nowhere)
     ct._PLANS.clear()
+    ct._GITLEAKS_TRIED.clear()

@@ -346,7 +346,7 @@ $("save").addEventListener("click", async () => {
   $("err").textContent = ""; $("save").disabled = true;
   try {
     const headers = { "Content-Type": "application/json", "X-CSRF": root.dataset.csrf };
-    const meta = { title: $("title").value, notes: $("notes").value, outcome: $("outcome").value, kind: $("kind").value };
+    const meta = { title: $("title").value, notes: $("notes").value, outcome: $("outcome").value, kind: $("kind").value, show_secrets: true };
     const content = putPictures($("out").value, pictures);
     const file = new Blob([content], { type: "application/x-ndjson" });
     // With a bucket, the file goes straight to it and only the metadata comes here.
@@ -364,6 +364,24 @@ $("save").addEventListener("click", async () => {
     }
     const res = await fetch("/api/draft", { method: "POST", headers, body: JSON.stringify(meta) });
     const d = await res.json();
+    if (res.status === 422 && d.secrets && d.secrets.length) {
+      // gitleaks on the site found more than the rules here did. Take those values out of
+      // the text on this page, and let the person look before they save again.
+      let out = $("out").value, n = 0;
+      let next = Math.max(0, ...[...out.matchAll(/\[SECRET_(\d+)\]/g)].map(m => +m[1])) + 1;
+      const values = [...new Set(d.secrets.map(x => x.value).filter(Boolean))].sort((a, b) => b.length - a.length);
+      for (const v of values) {
+        const once = JSON.stringify(v).slice(1, -1);  // as it stands inside a JSON string, and inside JSON kept in one
+        const forms = new Set([v, once, JSON.stringify(once).slice(1, -1)]);
+        let hit = false;
+        for (const f of forms) if (out.includes(f)) { out = out.split(f).join(`[SECRET_${next}]`); hit = true; }
+        if (hit) { n++; next++; }
+      }
+      if (n) {
+        $("out").value = out;
+        throw new Error(`gitleaks found ${n} more value${n === 1 ? "" : "s"} that look${n === 1 ? "s" : ""} like a secret. ${n === 1 ? "It's" : "They're"} replaced in the text above now. Check it and save again.`);
+      }
+    }
     if (!res.ok) throw new Error(d.error || res.statusText);
     location.href = d.review_url;
   } catch (err) { $("err").textContent = err.message; } finally { $("save").disabled = false; }
