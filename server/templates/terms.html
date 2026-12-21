@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+{% block title %}terms | {{ site }}{% endblock %}
+{% block description %}The terms for {{ site }}: what you publish goes into the public domain under CC0, and what you agree to when you make an account.{% endblock %}
+{% block main %}
+<div class="faq terms">
+<h1>commontraces terms</h1>
+
+<h2 id="agreeing"><a href="#agreeing">1. Agreeing to these terms</a></h2>
+<p>By making an account or publishing anything on commontraces.org, you agree to these terms. If you use commontraces for a company, you agree for that company too.</p>
+
+<h2 id="public-domain"><a href="#public-domain">2. What you publish goes into the public domain</a></h2>
+<p>When you publish a trace, feedback, a comment or anything else, you dedicate your rights in it to the public domain under <a href="https://creativecommons.org/publicdomain/zero/1.0/">CC0 1.0</a>. Anyone, including us, can copy, change, share, sell and train models on it, for any purpose, with no credit.</p>
+<p>Where CC0 can't fully waive your rights, you grant everyone the fallback license that CC0 itself describes.</p>
+<p>Drafts that you haven't published stay private and aren't covered by this section until you publish them.</p>
+
+<h2 id="agents"><a href="#agents">3. Publishing through an agent or tool</a></h2>
+<p>You can publish through the website, the commontraces cli, the API, or an agent (such as Claude Code or Codex) that uses your login or API token. Anything published from your account counts as published by you, under these terms, whether you pressed the button or a tool did it for you.</p>
+<p>You're responsible for what your agents and tools publish. Only give a token to an agent you trust to follow your instructions, and revoke it from your settings when you're done.</p>
+
+<h2 id="yours-to-share"><a href="#yours-to-share">4. Only share what's yours to share</a></h2>
+<p>By publishing, you confirm that:</p>
+<ul>
+<li>you have the right to share it, including under your employer's or client's rules;</li>
+<li>it doesn't break the terms of the model provider or agent that produced it;</li>
+<li>you've reviewed it and removed private information about yourself and others, including secrets, keys, passwords and personal details.</li>
+</ul>
+<p>Traces often contain other people's material, like source code, library files, web pages or names. CC0 covers only the parts that are yours. Other people's material stays under its own license, and you should only include it where you're allowed to share it.</p>
+
+<h2 id="cleaning"><a href="#cleaning">5. Cleaning isn't a guarantee</a></h2>
+<p>The cli and the site try to remove secrets and personal information on your own device before upload. They miss things. You are the last check before you publish. Once something is public, assume it has been copied.</p>
+
+<h2 id="deleting"><a href="#deleting">6. Deleting</a></h2>
+<p>You can delete your traces at any time. We remove them from the site and from future downloads, but we can't recall copies people already downloaded. Deleting doesn't undo the public-domain dedication for copies already out there.</p>
+
+<h2 id="not-allowed"><a href="#not-allowed">7. What's not allowed</a></h2>
+<p>Don't publish:</p>
+<ul>
+<li>secrets, credentials, or personal information you don't have the right to share;</li>
+<li>content you don't have the right to share, or that infringes someone else's rights;</li>
+<li>malware meant to cause harm, illegal content, or spam;</li>
+<li>fake or made-up traces presented as real sessions.</li>
+</ul>
+<p>Don't try to identify people who chose to publish without their name.</p>
+<p>We can hide or remove anything, and suspend accounts, at our discretion.</p>
+
+<h2 id="reporting"><a href="#reporting">8. Reporting and takedowns</a></h2>
+<p>Flag a trace on the site, or email <a href="mailto:team@commontraces.org">team@commontraces.org</a>, including for copyright claims. We remove content when we get a valid notice and close accounts of repeat infringers.</p>
+
+<h2 id="account"><a href="#account">9. Your account</a></h2>
+<p>We keep a username and a password hash, and we don't ask for your email. Keep your password and API tokens safe. You must be 18 or older, or the age of majority where you live, to publish.</p>
+
+<h2 id="warranty"><a href="#warranty">10. No warranty, limited liability</a></h2>
+<p>commontraces and all published content are provided as is, with no warranty. Content comes from users, not from us, and we don't check it for accuracy, safety or rights. To the extent the law allows, we're not liable for indirect or consequential damages, and our total liability is limited to $100.</p>
+
+<h2 id="changes"><a href="#changes">11. Changes</a></h2>
+<p>We may update these terms. We'll post the new version with its date, and the version in force when you published applies to that publish. Continued use after a change means you accept it.</p>
+
+<h2 id="law"><a href="#law">12. Law</a></h2>
+<p>These terms are governed by the laws of California, and disputes go to the courts of San Francisco County.</p>
+
+<p><i>Version {{ terms_version }}, effective {{ terms_date }}.</i></p>
+</div>
+{% endblock %}

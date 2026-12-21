@@ -12,6 +12,7 @@
   <p><input name="pw" type="password" placeholder="password, 8+ characters" autocomplete="new-password" required></p>
   {% if mail_on %}<p><input name="email" type="email" placeholder="email (optional)" autocomplete="email"></p>
   <p><label><input type="checkbox" name="news" value="yes"> Email me a reminder if I haven't uploaded in a month, and occasional project news.</label></p>{% endif %}
+  <p><label><input type="checkbox" name="terms" value="yes" required> I agree to the <a href="/terms" target="_blank" rel="noopener">terms</a>.</label></p>
   {% if turnstile %}<div class="cf-turnstile" data-sitekey="{{ turnstile }}"></div>
   <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>{% endif %}
   <button>create account</button>

@@ -738,6 +738,18 @@ def faq(request: Request):
         return render(request, "faq.html", c)
 
 
+# The version of the terms at /terms. An account keeps the version its owner agreed to
+# and when, so a change to the terms shows who agreed to which. Change it with the page.
+TERMS_VERSION = "1"
+TERMS_DATE = "December 20, 2026"  # when that version took effect; change the two together
+
+
+@app.get("/terms", response_class=HTMLResponse)
+def terms_page(request: Request):
+    with db() as c:
+        return render(request, "terms.html", c, terms_version=TERMS_VERSION, terms_date=TERMS_DATE)
+
+
 @app.get("/contribute", response_class=HTMLResponse)
 def contribute_page(request: Request):
     """The same steps as the home page, then the upload form."""
@@ -774,7 +786,7 @@ def sitemap(request: Request):
     with db() as c:
         rows = c.execute("""select id, pid, published from items where published is not null and dead=0
             order by published desc limit 45000""").fetchall()
-    urls = [f"<url><loc>{base}{x}</loc></url>" for x in ("/", "/browse", "/faq", "/download-data")]
+    urls = [f"<url><loc>{base}{x}</loc></url>" for x in ("/", "/browse", "/faq", "/download-data", "/terms")]
     urls += [f"<url><loc>{base}/item/{ref(r)}</loc><lastmod>{time.strftime('%Y-%m-%d', time.gmtime(r['published']))}</lastmod></url>"
              for r in rows]
     return Response('<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
@@ -872,7 +884,7 @@ def human(token: str, ip: str) -> bool:
 
 @app.post("/signup")
 def signup(request: Request, name: str = Form(...), pw: str = Form(...), next: str = Form("/"),
-           email: str = Form(""), news: str = Form(""),
+           email: str = Form(""), news: str = Form(""), terms: str = Form(""),
            cf_turnstile_response: str = Form("", alias="cf-turnstile-response")):
     ip = client_ip(request)
     name = name.strip()
@@ -883,6 +895,8 @@ def signup(request: Request, name: str = Form(...), pw: str = Form(...), next: s
         return login_error("use at least 8 characters for the password", next)
     if email and not good_email(email):
         return login_error("that doesn't look like an email address. Leave it empty if you'd rather not give one", next)
+    if terms != "yes":  # before the limit below: a box left unticked isn't an account made
+        return login_error("tick the box to agree to the terms", next)
     if limited("signup:" + ip, 5, 86400):
         return login_error("too many new accounts from here today", next)
     if not human(cf_turnstile_response, ip):
@@ -891,8 +905,10 @@ def signup(request: Request, name: str = Form(...), pw: str = Form(...), next: s
         if c.execute("select 1 from users where lower(name)=lower(?)", (name,)).fetchone():
             return login_error("that name is taken", next)
         first = c.execute("select count(*) from users").fetchone()[0] == 0
-        uid = c.execute("insert into users(name, pw, created, is_admin, email, email_news) values(?,?,?,?,?,?) returning id",
-                        (name, hash_pw(pw), time.time(), int(first), email or None, int(bool(email and news)))).fetchone()["id"]
+        now = time.time()
+        uid = c.execute("insert into users(name, pw, created, is_admin, email, email_news, terms_version, terms_at) "
+                        "values(?,?,?,?,?,?,?,?) returning id",
+                        (name, hash_pw(pw), now, int(first), email or None, int(bool(email and news)), TERMS_VERSION, now)).fetchone()["id"]
         if email and mail_room(request, uid, email):  # past the limit, the account page can send the link later
             send_confirm(request, c.execute("select * from users where id=?", (uid,)).fetchone())
         # New accounts land on their own page, which walks them through the first upload.

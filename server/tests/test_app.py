@@ -13,7 +13,7 @@ def trace(extra=""):
 def client(name):
     A._hits.clear()  # every test signs up from the same address
     c = TestClient(A.app)
-    r = c.post("/signup", data={"name": name, "pw": "password123"}, follow_redirects=False)
+    r = c.post("/signup", data={"terms": "yes", "name": name, "pw": "password123"}, follow_redirects=False)
     assert r.status_code == 303
     page = c.get("/contribute").text
     csrf = re.search(r'data-csrf="([0-9a-f]+)"', page).group(1)
@@ -272,6 +272,40 @@ json.dump(out, sys.stdout)
     assert fake not in a.get(f"/item/{r.json()['id']}.jsonl").text
 
 
+def test_signing_up_means_agreeing_to_the_terms():
+    """The form has a box to tick, the site refuses a sign-up without it, and the account
+    keeps which version of the terms its owner agreed to, and when."""
+    A._hits.clear()
+    c = TestClient(A.app)
+    form = c.get("/login").text.split('id="signup"')[1]
+    assert ('<label><input type="checkbox" name="terms" value="yes" required> I agree to the '
+            '<a href="/terms" target="_blank" rel="noopener">terms</a>.</label>') in form
+    r = c.post("/signup", data={"name": "noterms", "pw": "password123"}, follow_redirects=False)
+    assert r.status_code == 303 and "tick+the+box+to+agree+to+the+terms" in r.headers["location"]
+    assert c.get("/user/noterms").status_code == 404  # no account was made, and no try was used up
+    for _ in range(6):
+        c.post("/signup", data={"name": "noterms", "pw": "password123"}, follow_redirects=False)
+    before = __import__("time").time()
+    r = c.post("/signup", data={"terms": "yes", "name": "agreed", "pw": "password123"}, follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/account"
+    with A.db() as db:
+        row = db.execute("select terms_version, terms_at from users where name=?", ("agreed",)).fetchone()
+    assert row["terms_version"] == A.TERMS_VERSION == "1" and before <= row["terms_at"] <= __import__("time").time()
+    # the terms are a page of their own, linked from every page's footer
+    page = c.get("/terms")
+    assert page.status_code == 200 and "<title>terms | commontraces</title>" in page.text
+    text = html.unescape(page.text)
+    assert "1. Agreeing to these terms" in text and "you dedicate your rights in it to the public domain under" in text
+    assert "our total liability is limited to $100." in text and "Version 1, effective December 20, 2026." in text
+    assert "You must be 18 or older" in text and "the laws of California, and disputes go to the courts of San Francisco County." in text
+    body = text.split("<main>")[1].split("</main>")[0]
+    assert "[" not in body and "(draft)" not in body and "for counsel" not in body   # nothing left to fill in
+    assert 'email <a href="mailto:team@commontraces.org">team@commontraces.org</a>, including for copyright claims' in text
+    assert "Induction Labs" not in text and "512(c)" not in text
+    assert '<a href="/terms">terms</a>' in c.get("/").text.split("<footer>")[1]
+    assert "/terms</loc>" in c.get("/sitemap.xml").text
+
+
 def test_turnstile(monkeypatch):
     import io
     monkeypatch.setattr(A, "TURNSTILE_SECRET", "secret")
@@ -285,9 +319,9 @@ def test_turnstile(monkeypatch):
     A._hits.clear()  # the signup rate limit is per IP, and every test shares one
     c = TestClient(A.app)
     assert 'data-sitekey="site"' in c.get("/login").text
-    r = c.post("/signup", data={"name": "bot1", "pw": "password123", "cf-turnstile-response": "bad"}, follow_redirects=False)
+    r = c.post("/signup", data={"terms": "yes", "name": "bot1", "pw": "password123", "cf-turnstile-response": "bad"}, follow_redirects=False)
     assert "bot+check" in r.headers["location"]
-    r = c.post("/signup", data={"name": "person1", "pw": "password123", "cf-turnstile-response": "good"}, follow_redirects=False)
+    r = c.post("/signup", data={"terms": "yes", "name": "person1", "pw": "password123", "cf-turnstile-response": "good"}, follow_redirects=False)
     assert r.headers["location"] == "/account"
 
 
@@ -426,7 +460,7 @@ def test_login_keeps_where_you_were_going():
     r = anon.post("/login", data={"name": "nextuser", "pw": "wrong-password", "next": nxt}, follow_redirects=False)
     assert "next=%2Fdevice%3Fcode%3DABCD-EFGH" in r.headers["location"] and "err=" in r.headers["location"]
     assert 'name="next" value="/device?code=ABCD-EFGH"' in anon.get(r.headers["location"]).text
-    r = anon.post("/signup", data={"name": "nextuser", "pw": "password123", "next": nxt}, follow_redirects=False)
+    r = anon.post("/signup", data={"terms": "yes", "name": "nextuser", "pw": "password123", "next": nxt}, follow_redirects=False)
     assert "taken" in r.headers["location"] and "next=%2Fdevice" in r.headers["location"]
     # names log in whatever their case, and next never leaves the site
     r = anon.post("/login", data={"name": "nextUSER", "pw": "password123", "next": nxt}, follow_redirects=False)
@@ -1031,7 +1065,7 @@ def test_email_is_optional(monkeypatch):
     assert "never on traces you share" in page and "turn that on in your profile" not in page
     assert anon.get("/forgot").status_code == 404 and "Do I need to give an email" not in anon.get("/faq").text
     off = TestClient(A.app)
-    off.post("/signup", data={"name": "nomail", "pw": "password123", "email": "kept@example.org", "news": "yes"})
+    off.post("/signup", data={"terms": "yes", "name": "nomail", "pw": "password123", "email": "kept@example.org", "news": "yes"})
     assert row("nomail")["email"] is None and not sent and 'id="email"' not in off.get("/account").text
 
     # with one: the form offers it, with the box unticked
@@ -1042,14 +1076,14 @@ def test_email_is_optional(monkeypatch):
     assert '<h2 id="email"><a href="#email">Do I need to give an email?</a></h2>' in anon.get("/faq").text
     # an account without one works as before
     plain = TestClient(A.app)
-    assert plain.post("/signup", data={"name": "plain", "pw": "password123"}, follow_redirects=False).status_code == 303
+    assert plain.post("/signup", data={"terms": "yes", "name": "plain", "pw": "password123"}, follow_redirects=False).status_code == 303
     assert row("plain")["email"] is None and not sent
-    r = plain.post("/signup", data={"name": "typo", "pw": "password123", "email": "not an address"}, follow_redirects=False)
+    r = plain.post("/signup", data={"terms": "yes", "name": "typo", "pw": "password123", "email": "not an address"}, follow_redirects=False)
     assert "doesn%27t+look+like+an+email" in r.headers["location"] and row("typo") is None
 
     # signing up with an address sends a link, and nothing counts until the button on its page is pressed
     e = TestClient(A.app)
-    e.post("/signup", data={"name": "wren", "pw": "password123", "email": "Wren@Example.org", "news": "yes"})
+    e.post("/signup", data={"terms": "yes", "name": "wren", "pw": "password123", "email": "Wren@Example.org", "news": "yes"})
     u = row("wren")
     assert (u["email"], u["email_ok"], u["email_news"]) == ("Wren@Example.org", 0, 1)
     to, subject, text, headers = sent.pop()

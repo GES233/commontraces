@@ -182,7 +182,8 @@ MIGRATE = (("items", "pid", "text"),
            ("items", "n_turns", "integer"), ("items", "n_tokens", "integer"),
            ("users", "auto_from", "double precision"), ("users", "anon_traces", "integer default 0"),
            ("users", "email", "text"), ("users", "email_ok", "integer default 0"), ("users", "email_news", "integer default 0"),
-           ("users", "news_at", "double precision"), ("users", "news_n", "integer default 0"))
+           ("users", "news_at", "double precision"), ("users", "news_n", "integer default 0"),
+           ("users", "terms_version", "text"), ("users", "terms_at", "double precision"))
 
 
 class Tx:
