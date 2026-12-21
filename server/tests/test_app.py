@@ -297,6 +297,9 @@ def test_signing_up_means_agreeing_to_the_terms():
     text = html.unescape(page.text)
     assert "1. Agreeing to these terms" in text and "you dedicate your rights in it to the public domain under" in text
     assert "our total liability is limited to $100." in text and "Version 1, effective December 20, 2026." in text
+    # the terms say what the site does: an email is optional, and an anonymous trace can't be deleted by its author
+    assert "we don't ask for your email" not in text and "An email address is optional." in text
+    assert "You can delete your traces at any time, except ones you published anonymously." in text
     assert "You must be 18 or older" in text and "the laws of California, and disputes go to the courts of San Francisco County." in text
     body = text.split("<main>")[1].split("</main>")[0]
     assert "[" not in body and "(draft)" not in body and "for counsel" not in body   # nothing left to fill in
