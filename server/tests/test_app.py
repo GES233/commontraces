@@ -394,7 +394,7 @@ def test_install_files():
     faq = c.get("/faq").text
     assert "then scans the result with its own default rules. The cli replaces what it flags, and stops the upload if it can't replace a match safely." in faq
     assert "A session it saw something in is left out until you add it yourself." in faq
-    assert "If the privacy check saw something in the session, or its folder is excluded, leave that session out" in skill
+    assert "If the privacy check saw something in the session, or its folder is excluded, leave it out. Pass `--force` only if" in skill
     for gone in ("rates each session", "--privacy", "safest rating", "no pattern for"):
         assert gone not in faq, gone
     import io, zipfile

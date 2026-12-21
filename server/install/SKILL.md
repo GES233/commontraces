@@ -51,7 +51,7 @@ For example:
 
 If the user's first message already names a folder, ask about that folder: how many of its sessions the check saw nothing in, how many you'd leave out, and that a yes publishes them. A topic needs their OK on the sessions you pick for it, as step 2 says.
 
-Skip the question only when the user names the sessions themselves. For "share this session", find it with `commontraces list --json`: the session you're running in is usually near the top, and it may still be growing. If more than one could be the one they mean, ask which. If the privacy check saw something in it, tell the user what and wait for their answer. Otherwise go on to step 3: asking you to share it is their say-so to publish it.
+Skip the question only when the user names the sessions themselves. For "share this session", find it with `commontraces list --json`: the session you're running in is usually near the top, and it may still be growing. If more than one could be the one they mean, ask which. If the privacy check saw something in a session they named, tell the user what and wait for their answer. Otherwise go on to step 3: asking you to share it is their say-so to publish it.
 
 The user can keep folders out with `commontraces exclude <folder>`. Sessions from those folders aren't listed. Don't go around that.
 
@@ -109,7 +109,7 @@ When nothing private is left in the file, publish it:
 
 Run it on the cleaned file you read, not on a session number. Keep the title and notes free of private names. It prints the trace's `url`.
 
-Don't publish a session that is mostly about something that can't be shared, or one where you aren't sure about something you found. `upload` can also stop by itself. If lines still look like secrets, it names them: take each value out with `redact`, or by hand if `redact` leaves it alone, and run it again. If the privacy check saw something in the session, or its folder is excluded, leave that session out, and add `--force` only if the user says to share that one anyway. If the trace is too big for the site, leave it out. Don't hand the filters to `upload` to skip reading the files.
+Don't publish a session that is mostly about something that can't be shared, or one where you aren't sure about something you found. `upload` can also stop by itself. If lines still look like secrets, it names them: take each value out with `redact`, or by hand if `redact` leaves it alone, and run it again. If the privacy check saw something in the session, or its folder is excluded, leave it out. Pass `--force` only if the user says to share that one anyway. If the trace is too big for the site, leave it out. Don't hand the filters to `upload` to skip reading the files.
 
 When you've been through them all, tell the user which sessions you published, with each trace's link and what you took out of it, and which ones you left out and why. If they change their mind about one, `commontraces delete <id> --yes --json` takes it off the site.
 

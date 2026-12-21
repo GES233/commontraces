@@ -97,9 +97,9 @@ Nothing reads a picture for you. So the privacy check points out a session that 
 
 ```sh
 commontraces upload 3-8 12                         # sessions 3 to 8 and 12 from the list
-commontraces upload --since 7d                     # everything from the last 7 days
+commontraces upload --since 7d                     # sessions from the last 7 days
 commontraces upload --since 2026-12-01 --until 2026-12-07
-commontraces upload --folder ~/oss/tool            # every session that ran in one project
+commontraces upload --folder ~/oss/tool            # sessions that ran in one project
 commontraces upload --folder . --since yesterday   # this project, since yesterday
 commontraces upload --agent codex --since 2w       # Codex sessions from the last two weeks
 ```
@@ -110,9 +110,9 @@ commontraces upload --agent codex --since 2w       # Codex sessions from the las
 - `--folder` takes the folders below it too.
 - `--folder` and `--agent` can be repeated.
 
-A batch shows what matched and asks once before uploading, then titles each draft with the session's first message. It leaves out sessions the privacy check saw something in, so upload those one at a time. Running the same command again skips what's already on the site. When the drafts are saved it asks whether to publish them now. Type yes, or press enter to keep them as drafts and publish later with `commontraces publish <id> <id>`.
+A batch shows what matched and asks once before uploading, then titles each draft with the session's first message. It leaves out sessions the privacy check saw something in. To share one of those, upload it by itself with `commontraces upload <n>`. Running the same command again skips what's already on the site. When the drafts are saved it asks whether to publish them now. Type yes, or press enter to keep them as drafts and publish later with `commontraces publish <id> <id>`.
 
-`commontraces` on its own opens a list of your sessions. Select some and press enter to review them in a table while they are cleaned on your machine. Each row has a progress bar, what the privacy check saw and how many values were replaced, and you can rename a session or leave it out. A session the check saw something in starts left out, and space puts it back. Press `p` then `y` to publish, or `d` to save private drafts and read them on the site first. `e` writes a list for your agent to check and publish, with a prompt to paste into it.
+`commontraces` on its own opens a list of your sessions. Select some and press enter to review them in a table while they are cleaned on your machine. Each row has a progress bar, what the privacy check saw and how many values were replaced, and you can rename a session or leave it out. A session the check saw something in starts left out, and space puts it back, unless it's from a git repo that isn't public. Press `p` then `y` to publish, or `d` to save private drafts and read them on the site first. `e` writes a list for your agent to check and publish, with a prompt to paste into it.
 
 ## Reminders
 
@@ -143,9 +143,9 @@ Your page counts what you've shared, for you alone: the number of traces, and th
 
 ## The privacy check
 
-Cleaning replaces keys and names. It can't tell that a whole session is about your employer's code. So before anything is uploaded, the cli checks each session and tells you what it saw. A session it saw nothing in goes ahead. One it saw something in is left out until you add it yourself: put it back on the review screen, or upload it by itself. A script or an agent has to pass `--force`.
+Cleaning replaces keys and names. It can't tell that a whole session is about your employer's code. So before anything is uploaded, the cli checks each session and tells you what it saw. A session it saw nothing in goes ahead. One it saw something in is left out until you add it yourself: put it back on the review screen, or upload it by itself. A script or an agent has to pass `--force`. Reminders and automatic drafts only take sessions the check saw nothing in.
 
-The strongest sign is a git repo that visitors can't see: a repo on a company's own git server, or a private one on GitHub or GitLab. A session that ran there can't be put back on the review screen. If it's yours to share, `commontraces upload <n>` uploads it after asking you. A session started somewhere else, like your home folder, gets the same check for each repo it read or changed files in. To check, the cli requests the repo's page once without logging in, and remembers the answer for a week. Set `COMMONTRACES_OFFLINE=1` to skip that request. A repo it couldn't check then shows as something to look at.
+One check is stricter: a git repo that visitors can't see, whether it's on a company's own git server or a private one on GitHub or GitLab. That covers a session that ran there, and one started somewhere else, like your home folder, that read or changed files in it. A session like that can't be put back on the review screen. If it's yours to share, `commontraces upload <n>` uploads it after you type yes. To check, the cli requests the repo's page once without logging in, and remembers the answer for a week. Set `COMMONTRACES_OFFLINE=1` to skip that request. A repo it couldn't check still counts, so the session is left out until you add it.
 
 It also reads what you typed for things like "confidential", customer or production data, a work email address, and personal matters like money, health or family. And it looks through the whole session for internal hostnames, links into a company's Jira, Slack or Notion, and cloud account ids. A folder named something like `work` or `client` counts, and so do pictures, since nothing reads a picture for you.
 
