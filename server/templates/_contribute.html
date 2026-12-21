@@ -1,6 +1,6 @@
 {% from "_code.html" import code %}<ol class="steps">
-  <li class="{{ 'done' if me else '' }}"><span class="t">{% if me %}Make an account{% else %}<a href="/login#signup">Make an account</a>{% endif %}. No email needed.</span></li>
-  <li class="{{ 'done' if steps and steps.login else '' }}"><span class="t">Install the cli and log in</span>
+  <li><span class="t">{% if me %}Make an account{% else %}<a href="/login#signup">Make an account</a>{% endif %}. No email needed.</span></li>
+  <li><span class="t">Install the cli and log in</span>
     <div class="tabs">
       <input type="radio" name="how" id="how-curl" checked><label for="how-curl">curl</label>
       <input type="radio" name="how" id="how-uv"><label for="how-uv">uv</label>
@@ -9,7 +9,7 @@
       {{ code(uv_install, "tab-uv") }}
       {{ code("irm " ~ site_url ~ "/install.ps1 | iex", "tab-ps") }}
     </div></li>
-  <li class="{{ 'done' if steps and steps.publish else '' }}"><span class="t">Contribute</span>
+  <li><span class="t">Contribute</span>
     <p>You can ask your agent by pasting this into Claude Code, Codex, Pi, or any other:</p>
     {{ code(agent_prompt, "prompt") }}
     <p>Or upload manually by running the TUI</p>

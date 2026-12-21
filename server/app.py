@@ -400,11 +400,10 @@ def front(request: Request, p: int = 1):
         return RedirectResponse(f"/browse?p={p}", 302)  # the home page had pages of its own once
     with db() as c:
         # The home page is the same for everyone, logged in or not: what this is and how to
-        # contribute, with the steps you've done ticked, then the latest few traces.
+        # contribute, then the latest few traces.
         rows = c.execute(item_row_sql("i.published is not null and i.dead=0") + f" order by i.published desc limit {HOME_LATEST + 1}").fetchall()
-        me = current_user(request, c)
         return render(request, "list.html", c, items=rows[:HOME_LATEST], page=1, more=len(rows) > HOME_LATEST, start=0,
-                      contribute=True, steps=start_steps(c, me) if me else None)
+                      contribute=True)
 
 
 @app.get("/new")
@@ -739,12 +738,11 @@ def faq(request: Request):
 
 @app.get("/contribute", response_class=HTMLResponse)
 def contribute_page(request: Request):
-    """The same steps as the home page, ticked as far as you've got, then the upload form."""
+    """The same steps as the home page, then the upload form."""
     with db() as c:
-        me = current_user(request, c)
-        if not me:
+        if not current_user(request, c):
             return RedirectResponse("/login?next=/contribute", 303)
-        return render(request, "contribute.html", c, steps=start_steps(c, me))
+        return render(request, "contribute.html", c)
 
 
 @app.get("/submit")

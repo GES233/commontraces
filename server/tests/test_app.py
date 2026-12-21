@@ -211,11 +211,11 @@ def test_contribute_page_has_the_steps_then_the_upload_form():
     a, _ = client("carla")
     page = a.get("/contribute").text
     assert "<title>contribute | commontraces</title>" in page
-    # the same box as the home page, first, with the account step ticked
+    # the same box as the home page, first, and no ticks on the steps for someone signed in
     home = a.get("/").text
     box = page.split('<section class="contribute" id="contribute">')[1].split("</section>")[0]
     assert box == home.split('<section class="contribute" id="contribute">')[1].split("</section>")[0]
-    assert '<li class="done"><span class="t">Make an account. No email needed.</span></li>' in box
+    assert '<li><span class="t">Make an account. No email needed.</span></li>' in box and "<li class=" not in box
     assert "Install the cli and log in" in box and "wait for my answer before you clean or upload anything." in html.unescape(box)
     # and under it, the form for uploading from the browser
     rest = page.split("</section>")[1]

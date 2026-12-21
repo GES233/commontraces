@@ -67,8 +67,6 @@ form.search { margin: 0 0 14px; }
 .contribute h2 { margin-top: 10px; }
 .steps { padding-left: 22px; margin: 6px 0; }
 .steps li { margin: 6px 0; }
-.steps li.done > .t { color: var(--dim); }
-.steps li.done > .t::after { content: " ✓"; color: var(--accent); }
 .steps code { word-break: break-all; }
 .steps p { margin: 6px 0; max-width: 680px; }
 .tabs { margin: 4px 0 0; }
