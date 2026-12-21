@@ -16,3 +16,6 @@ patches/
 *.b64.part*
 *.tgz
 .claude/
+# editor swap files (a swap of .env holds a copy of it)
+*.swp
+*.swo
