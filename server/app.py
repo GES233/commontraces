@@ -31,6 +31,7 @@ import commontraces as ct  # noqa: E402  (the cli's redaction rules and importer
 import db as dblib  # noqa: E402
 import mail  # noqa: E402
 import storage  # noqa: E402
+import telemetry  # noqa: E402
 
 DATA = Path(os.environ.get("CP_DATA_DIR", ROOT / "data"))
 SECRET = os.environ.get("CP_SECRET") or secrets.token_hex(32)
@@ -72,6 +73,7 @@ async def lifespan(_app):
     # Only a running server keeps house; tests and export.py import this file without it.
     threading.Thread(target=_housekeeping, daemon=True, name="housekeeping").start()
     yield
+    telemetry.flush()  # the last few seconds of counts, before the process goes
 
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
@@ -86,6 +88,11 @@ async def only_through_proxy(request: Request, call_next):
     if head:
         request.scope["method"] = "GET"
     resp = await call_next(request)
+    if telemetry.on() and not head:
+        try:
+            count(request, resp)
+        except Exception as e:  # counting never gets in the way of an answer
+            print(f"telemetry: {type(e).__name__}", file=sys.stderr, flush=True)
     if head:
         request.scope["method"] = "HEAD"
         async for _ in resp.body_iterator:
@@ -141,6 +148,80 @@ def limited(key: str, n: int, window: float) -> bool:
         return True
     q.append(now)
     return False
+
+
+# ---------------------------------------------------------------------------
+# counting (see telemetry.py: off unless CP_POSTHOG_KEY is set)
+# ---------------------------------------------------------------------------
+# Files whose fetch is a step on the way from the home page to a published trace.
+FETCHES = {
+    "/install.sh": ("installer_fetched", {"script": "sh"}),
+    "/install.ps1": ("installer_fetched", {"script": "ps1"}),
+    "/dl/{name}": ("cli_downloaded", {"how": "install"}),
+    "/commontraces.py": ("cli_downloaded", {"how": "update"}),
+    "/api/cli": ("cli_update_check", {}),  # an installed cli asks once a day
+    "/skill.md": ("skill_read", {}),
+    "/prompt.txt": ("prompt_fetched", {}),
+    "/data/index.jsonl": ("index_downloaded", {}),
+    "/item/{iid}.jsonl": ("trace_downloaded", {}),
+}
+UTM = ("utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term", "ref")
+
+
+def note(request: Request, event: str, **props) -> None:
+    """Something worth counting happened in this request. It's sent after the answer, with
+    the same few facts as every other event and nothing that says whose request it was."""
+    request.scope.setdefault("tel", []).append((event, props))
+
+
+def count(request: Request, resp) -> None:
+    """Queue this request's events: a page view when a browser was given a page, a fetch
+    from the table above, whatever the endpoint noted, and a refusal by the API."""
+    route = getattr(request.scope.get("route"), "path", "")
+    if not route or route.startswith("/static"):
+        return
+    ua = request.headers.get("user-agent", "")[:300]
+    events = list(request.scope.get("tel") or [])
+    if request.method == "GET" and resp.status_code == 200:
+        prefetch = "prefetch" in (request.headers.get("sec-purpose") or request.headers.get("purpose") or "")
+        if route in FETCHES:
+            if not telemetry.crawler(ua):  # a search engine that reads the install script isn't installing
+                events.append(FETCHES[route])
+        elif resp.headers.get("content-type", "").startswith("text/html") and telemetry.browser(ua) and not prefetch:
+            events.append(("$pageview", {}))
+    elif request.method == "POST" and route.startswith("/api/") and resp.status_code >= 400 and resp.status_code != 428:
+        # 428 is the cli asking whether its login was approved yet, every two seconds
+        events.append(("api_refused", {"status": resp.status_code, "why": request.scope.get("tel_why")}))
+    if not events:
+        return
+    # The page is its route, so no username, trace id or token in an address is sent, and
+    # of the query string only the tags that say where a visitor came from.
+    q = urllib.parse.parse_qs(request.url.query)
+    tags = {k: q[k][0][:100] for k in UTM if q.get(k)}
+    site = site_url(request)
+    cli = re.match(r"commontraces/(\d+\.\d+\.\d+)", ua)
+    base = {"$current_url": site + route + ("?" + urllib.parse.urlencode(tags) if tags else ""), "$pathname": route,
+            "$host": urllib.parse.urlsplit(site).netloc, "$raw_user_agent": ua, **tags,
+            "client": "cli" if cli else "browser" if telemetry.browser(ua) else "other", "cli_version": cli.group(1) if cli else None,
+            "signed_in": bool(request.cookies.get("s") or request.headers.get("authorization"))}
+    country = request.headers.get("cf-ipcountry", "").upper()
+    if re.fullmatch(r"[A-Z]{2}", country) and country not in ("XX", "T1"):
+        base["$geoip_country_code"] = country
+    came = urllib.parse.urlsplit(request.headers.get("referer", ""))
+    if not came.netloc:
+        base["$referrer"] = base["$referring_domain"] = "$direct"
+    elif came.netloc != base["$host"]:  # which page on another site, without its query string
+        base["$referrer"], base["$referring_domain"] = f"{came.scheme}://{came.netloc}{came.path}"[:300], came.netloc[:100]
+    who = telemetry.visitor(SECRET, client_ip(request))
+    if limited("count:" + who, 600, 3600):  # one address in a loop can't run up the bill for events
+        return
+    for event, props in events:
+        if props.get("anonymous"):
+            # The site keeps no record of who published a trace anonymously, so its count is
+            # tied to no visitor either, and carries the hour, as the trace's own page does.
+            telemetry.capture(event, "anonymous", props, now=time.time() // 3600 * 3600)
+        else:
+            telemetry.capture(event, who, {**base, **props})
 
 
 def hash_pw(pw: str, salt: bytes | None = None) -> str:
@@ -247,7 +328,7 @@ def render(request: Request, name: str, c, **ctx):
                site_url=site_url(request), v=STATIC_V, csrf=csrf_for(request.cookies.get("s", "")) if u else "",
                turnstile=TURNSTILE_SITEKEY, agent_prompt=agent_prompt(request),
                uv_install=uv_install(request),
-               mail_on=mail.on(),
+               mail_on=mail.on(), counting=telemetry.on(),
                path=request.url.path)
     return tpl.TemplateResponse(request, name, ctx)
 
@@ -866,6 +947,7 @@ def login(request: Request, name: str = Form(...), pw: str = Form(...), next: st
         u = c.execute("select * from users where lower(name)=lower(?)", (name.strip(),)).fetchone()
         if not u or not check_pw(pw, u["pw"]):
             return login_error("wrong name or password", next)
+        note(request, "logged_in")
         return start_session(c, u["id"], next)
 
 
@@ -912,6 +994,7 @@ def signup(request: Request, name: str = Form(...), pw: str = Form(...), next: s
                         (name, hash_pw(pw), now, int(first), email or None, int(bool(email and news)), TERMS_VERSION, now)).fetchone()["id"]
         if email and mail_room(request, uid, email):  # past the limit, the account page can send the link later
             send_confirm(request, c.execute("select * from users where id=?", (uid,)).fetchone())
+        note(request, "signed_up", gave_email=bool(email))
         # New accounts land on their own page, which walks them through the first upload.
         return start_session(c, uid, next if next.startswith("/device") else "/account")
 
@@ -1230,6 +1313,7 @@ async def device_token(request: Request):
         # Approved. Make the token now and hand it over once; we only ever store its hash.
         c.execute("delete from devices where code_hash=?", (d["code_hash"],))
         name = c.execute("select name from users where id=?", (d["user_id"],)).fetchone()["name"]
+        note(request, "cli_logged_in")
         return {"token": new_token(c, d["user_id"], d["label"]), "name": name}
 
 
@@ -1268,6 +1352,7 @@ def device_answer(request: Request, code: str = Form(""), action: str = Form("")
         else:
             c.execute("update devices set denied=1 where code_hash=?", (d["code_hash"],))
             done = "denied"
+        note(request, "cli_login_" + done)
         return render(request, "device.html", c, code=d["user_code"], d=None, tried=False, done=done)
 
 
@@ -1336,6 +1421,20 @@ def install_sh(request: Request):
 @app.get("/install.ps1")
 def install_ps1(request: Request):
     return _script(request, "install.ps1", "text/plain")
+
+
+# Which block a copy button belongs to, by the id the page gives it.
+COPIED = {"tab-curl": "install (curl)", "tab-uv": "install (uv)", "tab-ps": "install (powershell)",
+          "prompt": "prompt", "tui": "tui command"}
+
+
+@app.post("/e")
+def page_event(request: Request, n: str = Form(""), what: str = Form("")):
+    """What a page tells the server so it can be counted. Today that's one thing: a copy
+    button was pressed. The page only sends it when counting is on."""
+    if n == "copied" and not limited("e:" + client_ip(request), 60, 3600):
+        note(request, "copied", what=COPIED.get(what, "other"))
+    return Response(status_code=204)
 
 
 @app.get("/prompt.txt")
@@ -1487,12 +1586,14 @@ async def api_draft(request: Request):
         outcome = d.get("outcome") if d.get("outcome") in ("worked", "partly", "failed", "unsure") else "unsure"
         leftover = ct.scan_secrets(content)
         if leftover:
+            request.scope["tel_why"] = "secrets (rules)"
             lines = sorted({h["line"] for h in leftover})[:10]
             raise HTTPException(422, f"this still looks like it has secrets ({', '.join(sorted({h['rule'] for h in leftover}))}) on lines {lines}. Redact them and try again.")
         # None where gitleaks isn't installed. It runs here and not in another thread: the
         # database connection this request holds belongs to this thread until the `with` ends.
         found = ct.gitleaks_left(content)
         if found:
+            request.scope["tel_why"] = "secrets (gitleaks)"
             lines = sorted({h["line"] for h in found})[:10]
             msg = (f"gitleaks still finds what look like secrets ({', '.join(sorted({h['rule'] for h in found}))}) on lines {lines}. "
                    "The cli takes these out from 0.4.5 on: run `commontraces update`, then clean the session again.")
@@ -1516,6 +1617,7 @@ async def api_draft(request: Request):
                 raise HTTPException(400, "a trace needs at least one user message and one model reply")
             junk = ct.not_a_session(ct.session_text(msgs))
             if junk:
+                request.scope["tel_why"] = "not a session"
                 raise HTTPException(422, f"this doesn't read like an agent session: {junk}")
             harness = str(d.get("harness") or harness)[:40]
             sha = ct.msgs_sha(msgs)  # the messages, whatever the title says
@@ -1548,6 +1650,7 @@ async def api_draft(request: Request):
             c.execute("update users set auto_from=? where id=?", (time.time(), u["id"]))
         if u["email_news"]:  # someone who just uploaded doesn't need reminding for a month
             c.execute("update users set news_at=?, news_n=0 where id=?", (time.time(), u["id"]))
+        note(request, "draft_saved", kind=kind, harness=harness, auto=auto, anonymous=d.get("anonymous") is True)
         return {"id": api_id(request, new), "review_url": f"/item/{ref(new)}"}
 
 
@@ -1558,7 +1661,7 @@ def publish(request: Request, iid: int = Depends(item_ref), csrf: str = Form("")
     if ack != "yes":
         raise HTTPException(400, "tick the box to confirm this becomes public")
     with db() as c:
-        do_publish(c, u, iid, anonymous == "yes")
+        note(request, "published", anonymous=do_publish(c, u, iid, anonymous == "yes"))
         return RedirectResponse(path_of(c, iid), 303)
 
 
@@ -1600,6 +1703,7 @@ async def api_publish(request: Request, iid: int = Depends(item_ref)):
         u = require_user(request, c)
         anon = do_publish(c, u, iid, d["anonymous"] if isinstance(d.get("anonymous"), bool) else None)
         it = c.execute("select id, pid from items where id=?", (iid,)).fetchone()
+    note(request, "published", anonymous=anon)
     return {"id": api_id(request, it), "url": f"/item/{ref(it)}", "anonymous": anon}
 
 
@@ -1667,7 +1771,7 @@ def do_delete(c, u, iid: int) -> dict:
 def delete(request: Request, iid: int = Depends(item_ref), csrf: str = Form("")):
     with db() as c:
         u = require_user(request, c, csrf)
-        do_delete(c, u, iid)
+        note(request, "deleted", was="draft" if do_delete(c, u, iid)["published"] is None else "published")
         return RedirectResponse(f"/user/{u['name']}", 303)
 
 
@@ -1676,6 +1780,7 @@ async def api_delete(request: Request, iid: int = Depends(item_ref)):
     """Delete one of your traces from the cli: a draft, or one you published under your account."""
     with db() as c:
         it = do_delete(c, require_user(request, c), iid)
+    note(request, "deleted", was="draft" if it["published"] is None else "published")
     return {"id": api_id(request, it), "deleted": True, "was": "draft" if it["published"] is None else "published"}
 
 
@@ -1710,6 +1815,7 @@ def comment(request: Request, iid: int = Depends(item_ref), text: str = Form(...
         vd = verdict if verdict in ("good", "bad", "fix") else None
         c.execute("insert into comments(item_id, user_id, step, verdict, text, created) values(?,?,?,?,?,?)",
                   (iid, u["id"], st, vd, text, time.time()))
+        note(request, "feedback_left", verdict=vd, on_a_step=st is not None)
         return RedirectResponse(path_of(c, iid) + "#comments", 303)
 
 
@@ -1737,6 +1843,7 @@ def flag(request: Request, iid: int = Depends(item_ref), csrf: str = Form("")):
                 store.delete(it["blob_key"])
                 c.execute("update items set blob_key=? where id=?", (key, iid))
             _export_due.set()
+        note(request, "flagged", hidden=bool(it["dead"]))
         return RedirectResponse("/", 303)
 
 

@@ -59,6 +59,7 @@ In Cloudflare, **Turnstile → Add widget** for `commontraces.org`. Note the sit
    | `CP_SITE_URL` | `https://commontraces.org` (used in install scripts and the agent skill) |
    | `CP_TURNSTILE_SITEKEY`, `CP_TURNSTILE_SECRET` | from step 3, optional |
    | `CP_RESEND_KEY`, `CP_MAIL_FROM` | optional: a [Resend](https://resend.com) API key, and a From address on a domain Resend has verified. They turn on the optional email field, password resets and reminders |
+   | `CP_POSTHOG_KEY` | optional: a [PostHog](https://posthog.com) project key. With a key set, the server sends individual events to PostHog, including browser page views and requests for the CLI download. For a project outside PostHog's US cloud, also set `CP_POSTHOG_HOST` (`https://eu.i.posthog.com` for the EU cloud) |
    | `CP_CLIENT_IP_HEADER` | `CF-Connecting-IP` |
    | `CP_ORIGIN_SECRET` | another `openssl rand -hex 32` |
 

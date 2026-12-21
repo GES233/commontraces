@@ -23,7 +23,7 @@
 <link rel="stylesheet" href="/static/style.css?v={{ v }}">
 {% block head %}{% endblock %}
 </head>
-<body>
+<body{% if counting %} data-counting{% endif %}>
 <header>
   <a href="/" class="name">{{ site }}</a>
   <a href="/browse">browse</a>
