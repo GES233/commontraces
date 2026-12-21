@@ -768,7 +768,7 @@ def test_for_search_engines():
     assert "then saved on our servers as a private draft. After you review and publish, the trace will be in the public domain." in front
     was, A.PYPI_OK = A.PYPI_OK, True
     try:
-        assert f'id="tab-uv"><pre>uv tool install commontraces && commontraces --site http://testserver login</pre>' in html.unescape(anon.get("/").text)
+        assert 'id="tab-uv"><pre>uv tool install commontraces && commontraces --site http://testserver login</pre>' in html.unescape(anon.get("/").text)
         os.environ["CP_SITE_URL"] = "https://commontraces.org"
         try:
             assert 'id="tab-uv"><pre>uv tool install commontraces && commontraces login</pre>' in html.unescape(anon.get("/").text)
