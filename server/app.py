@@ -723,14 +723,6 @@ def account(request: Request):
         return user(request, u["name"])
 
 
-@app.post("/user/about")
-def set_about(request: Request, about: str = Form(""), csrf: str = Form("")):
-    with db() as c:
-        u = require_user(request, c, csrf)
-        c.execute("update users set about=? where id=?", (about[:500], u["id"]))
-        return RedirectResponse(f"/user/{u['name']}", 303)
-
-
 @app.post("/user/password")
 def set_password(request: Request, old: str = Form(""), new: str = Form(""), csrf: str = Form("")):
     """Change your password. Your other browsers are logged out. Devices keep their

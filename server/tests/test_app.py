@@ -219,7 +219,13 @@ def test_contribute_page_has_the_steps_then_the_upload_form():
     home = a.get("/").text
     box = page.split('<section class="contribute" id="contribute">')[1].split("</section>")[0]
     assert box == home.split('<section class="contribute" id="contribute">')[1].split("</section>")[0]
-    assert '<li><span class="t">Make an account. No email needed.</span></li>' in box and "<li class=" not in box
+    # someone signed in has an account, so that step is only there for a visitor
+    assert "Make an account" not in box and "<li class=" not in box and box.count("<li>") == 2
+    assert '<li><span class="t"><a href="/login#signup">Make an account</a>. No email needed.</span></li>' in anon.get("/").text
+    # the account page has no "about" box to fill in
+    mine = a.get("/account").text
+    assert "<td>user</td>" in mine and "about</td>" not in mine and 'name="about"' not in mine
+    assert a.post("/user/about", data={"about": "hello"}).status_code in (404, 405)
     assert "Install the cli and log in" in box and "wait for my answer before you clean or upload anything." in html.unescape(box)
     # and under it, the form for uploading from the browser
     rest = page.split("</section>")[1]

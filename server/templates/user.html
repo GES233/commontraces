@@ -13,7 +13,6 @@
 <tr><td>under your account</td><td>{{ '{:,}'.format(stats.turns) }} turn{{ '' if stats.turns == 1 else 's' }} and about {{ stats.tokens_about }} tokens{% if stats.anonymous %}
   <div class="dim">The count of traces includes the ones you published anonymously. Their turns and tokens are left out here, so these totals can't give away which traces were yours.</div>{% endif %}</td></tr>
 <tr><td>feedback</td><td>{{ stats.feedback }} note{{ '' if stats.feedback == 1 else 's' }} on other people's traces</td></tr>{% endif %}
-<tr><td>about</td><td>{% if own %}<form method="post" action="/user/about"><input type="hidden" name="csrf" value="{{ csrf }}"><textarea name="about" rows="2" cols="50">{{ u.about }}</textarea> <button>save</button></form>{% else %}{{ u.about }}{% endif %}</td></tr>
 {% if own %}<tr><td>devices</td><td>{% for t in tokens %}<div>{{ t.label }} <span class="dim">added {{ ago(t.created) }}{% if t.last_used %}, last used {{ ago(t.last_used) }}{% endif %} |</span>
     <form class="inline" method="post" action="/user/token/{{ t.id }}/revoke"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">remove</button></form></div>
   {% else %}<span class="dim">None yet. Run <code>commontraces login</code> on the machine with your traces.</span>{% endfor %}

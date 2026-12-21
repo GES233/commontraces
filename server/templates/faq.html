@@ -38,7 +38,7 @@
 <p>Our upload CLI runs three cleaning passes to preserve your privacy and prevent leaked credentials and personal information. All three run locally on your computer.</p>
 <ol>
 <li>Pattern rules replace API keys, tokens, private keys, passwords in URLs, cookies, emails, phone numbers, card numbers, and public IPs.</li>
-<li><a href="https://github.com/gitleaks/gitleaks">gitleaks</a>, an open-source secret scanner, catches credentials the rules have no pattern for, like a password after <code>curl -u</code>, and the cli replaces them. The cli downloads it once (8 MB) and runs it locally; gitleaks makes no network requests.</li>
+<li><a href="https://github.com/gitleaks/gitleaks">gitleaks</a>, an open-source secret scanner, catches credentials the rules have no pattern for, like a password after <code>curl -u</code>, and the cli replaces them.</li>
 <li>We trained a privacy redaction model (<a href="https://huggingface.co/jonathanli/commontraces-redactor">jonathanli/commontraces-redactor</a>) made for coding agent traces, which reads the session and redacts content not caught by the pattern rules. This model can run on your CPU, is about 72M parameters (a 78 MB file, about 300 MB on disk with the libraries it runs on), and can process 1 MB of traces in about 14 seconds on 4 cores. The installer sets it up. Without the model, only the pattern rules run and the cli tells you so. Run <code>commontraces model install</code> to add it.</li>
 </ol>
 <p>Each value gets a stable placeholder like <code>[EMAIL_1]</code>, so the trace still reads right. To see what was replaced, run <code>commontraces check 3</code> or press enter on a session in the cli, or open "Show what was replaced" on the upload page.</p>

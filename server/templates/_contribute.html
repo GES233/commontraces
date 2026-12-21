@@ -1,6 +1,6 @@
 {% from "_code.html" import code %}<ol class="steps">
-  <li><span class="t">{% if me %}Make an account{% else %}<a href="/login#signup">Make an account</a>{% endif %}. No email needed.</span></li>
-  <li><span class="t">Install the cli and log in</span>
+  {% if not me %}<li><span class="t"><a href="/login#signup">Make an account</a>. No email needed.</span></li>
+  {% endif %}  <li><span class="t">Install the cli and log in</span>
     <div class="tabs">
       <input type="radio" name="how" id="how-curl" checked><label for="how-curl">curl</label>
       <input type="radio" name="how" id="how-uv"><label for="how-uv">uv</label>
