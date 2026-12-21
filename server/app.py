@@ -99,6 +99,21 @@ db = dblib.from_env(str(DATA / "commontraces.db"))
 db.init()
 store = storage.from_env(str(DATA / "blobs"))
 
+def size_words(n: int) -> str:
+    """A number of bytes the way a person says it: 512 bytes, 3.4 KB, 1.2 MB, 5.1 GB, 2.0 TB."""
+    n = max(0, int(n or 0))
+    if n < 1000:
+        return f"{n} byte{'' if n == 1 else 's'}"
+    for unit in ("KB", "MB", "GB"):
+        n /= 1000
+        if n < 999.95:  # 999.96 KB would print as 1000.0 KB
+            return f"{n:.1f} {unit}"
+    return f"{n / 1000:,.1f} TB"
+
+
+tpl.env.filters["size"] = size_words
+
+
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------

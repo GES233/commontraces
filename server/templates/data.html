@@ -11,7 +11,7 @@
 {% block main %}
 <div class="faq">
 <h1>The data</h1>
-<p>{{ '{:,}'.format(n) }} trace{{ '' if n == 1 else 's' }} so far, {{ '%.1f' % (size / 1000000) }} MB of text. All of it is CC0: use it for anything, no account or permission needed.</p>
+<p>{{ '{:,}'.format(n) }} trace{{ '' if n == 1 else 's' }} so far, {{ size|size }} of text. All traces are CC0, meaning they can be used for anything, with no account or permission needed.</p>
 
 <h2>The index</h2>
 <p>One file lists every trace, a JSON object on each line: its title and notes, the agent and model, how many steps, the feedback people left, and <code>file</code>, the address of the trace itself.</p>
@@ -20,7 +20,6 @@
 <h2>The traces</h2>
 <p>Each trace is its own JSONL file in <a href="https://huggingface.co/docs/hub/en/session-traces-format">Hugging Face's trace format</a>{% if gz %}, served straight from the bucket{% endif %}. To get them all:</p>
 {{ code("python3 -c 'import json; [print(json.loads(l)[\"file\"]) for l in open(\"index.jsonl\")]' \\\n  | xargs -P 8 -I{} sh -c 'curl -s --compressed -o \"$(basename {} .gz)\" {}'") }}
-<p>There's no single archive on purpose. One file of everything would grow with every trace, and a trace that's deleted has to stop being handed out. This way the index is small, you can fetch only what's new, and a deleted trace is gone from the index and the bucket within minutes.</p>
 
 <h2>Keeping a copy</h2>
 <p>The index is rewritten a few minutes after a trace is published or removed. If you keep a copy, fetch the index again now and then and drop what's no longer in it: when someone takes a trace down, it's usually because something private was in it.</p>

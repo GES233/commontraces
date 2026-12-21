@@ -21,7 +21,11 @@
 {% if mail_on %}<h2 id="email"><a href="#email">Do I need to give an email?</a></h2>
 <p>No. An account is a username and password. If you add and confirm an email, we only use it for password resets. If you also tick the box, we send a reminder when you haven't uploaded for a month (at most three in a row) and occasional project news. Your email is never shown on the site or in the dataset, and you can take it off your account from <a href="/account#email">your page</a>.</p>
 
-{% endif %}<h2 id="closed-models"><a href="#closed-models">Won't this help closed models too?</a></h2>
+{% endif %}<h2 id="hugging-face"><a href="#hugging-face">Why not just upload to Hugging Face?</a></h2>
+<p>{{ site|capitalize }} puts real sessions from Claude Code, Codex and other agents in one place, all under CC0 (public domain). On Hugging Face, agent traces are spread across many separate datasets. Formats and licenses vary, and many of the traces are synthetic.</p>
+<p>We convert every session to <a href="https://huggingface.co/docs/hub/en/session-traces-format">Hugging Face's trace format</a>, whichever agent it came from, and anyone can <a href="/download-data">download all of it</a> without an account.</p>
+
+<h2 id="closed-models"><a href="#closed-models">Won't this help closed models too?</a></h2>
 <p>Yes. Anyone can use public data, including closed model labs. However, they already have far more private data than this will ever hold. Open models and academic labs mostly don't, so it matters more to them.</p>
 
 <h2 id="sell"><a href="#sell">How do I know you won't sell my data?</a></h2>

@@ -7,11 +7,11 @@
 
 commontraces is a crowdsourced collection of real coding agent traces. Contributors upload their agent traces under CC0 (public domain), after which any person or organization can [download and use](https://commontraces.org/download-data) them for free.
 
-Current closed-source AI labs see an enormous number of real sessions through their own products, and can mine them for training data. The open-source community and the open-weight labs have almost none of these real sessions. The goal of commontraces is to give everyone access to that data to accelerate open-source LLM capability.
+Current closed-source AI labs see an enormous number of real sessions through their own products, and can mine them for training data. The open-source community and the open-weight labs have almost none of these real sessions. The goal of commontraces is to give everyone access to that data to accelerate open-source LLM research.
 
 **Privacy.** Our upload CLI redacts keys and personal details locally, on your device. You can also flag sessions that shouldn't be uploaded at all using your own coding agent. You don't need an email to start contributing, and you can publish anonymously, in which case we don't store who the author was at all.
 
-The [FAQ](https://commontraces.org/faq) has more on how we protect your privacy.
+The [FAQ](https://commontraces.org/faq#cleaning) has more on how we protect your privacy.
 
 ```sh
 curl -fsSL https://commontraces.org/install.sh | sh      # macOS, Linux. It logs you in: approve a code in any browser
@@ -190,7 +190,7 @@ To see what the model flags in your own sessions, run `uv run eval/flag_review.p
 
 ## Getting the data
 
-Everything published is CC0, and you don't need an account to download it. [commontraces.org/download-data](https://commontraces.org/download-data) has an index with one line for each trace: its title, agent, model, steps, pictures, feedback and the address of its file. Each trace is its own JSONL file. There's no single archive, because one file of everything would grow with every trace.
+Everything published is CC0, and you don't need an account to download it. [commontraces.org/download-data](https://commontraces.org/download-data) has an index with one line for each trace: its title, agent, model, steps, pictures, feedback and the address of its file. Each trace is its own JSONL file.
 
 ## Run the site
 

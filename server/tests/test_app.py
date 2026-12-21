@@ -67,6 +67,10 @@ def test_flow():
     assert d[0]["file"].endswith(f"/item/{iid}.jsonl") and "content" not in d[0]
     assert TestClient(A.app).get(d[0]["file"]).status_code == 200
     assert "/data/index.jsonl" in b.get("/download-data").text and "1 trace so far" in b.get("/download-data").text
+    # the size is said in the unit that fits it, from bytes up
+    assert re.search(r"1 trace so far, \d+ bytes of text\.", b.get("/download-data").text)
+    assert [A.size_words(n) for n in (0, 1, 999, 1000, 34_567, 999_949, 999_960, 1_234_567, 5_100_000_000, 2_000_000_000_000, 3_210_000_000_000_000)] == [
+        "0 bytes", "1 byte", "999 bytes", "1.0 KB", "34.6 KB", "999.9 KB", "1.0 MB", "1.2 MB", "5.1 GB", "2.0 TB", "3,210.0 TB"]
     assert b.get("/dump.jsonl", follow_redirects=False).headers["location"] == "/download-data"
     r = a.post("/api/draft", json={"title": "fix a bug", "content": trace()}, headers={"X-CSRF": ca})
     assert r.status_code == 409  # duplicate
@@ -732,7 +736,7 @@ def test_for_search_engines():
     front = anon.get("/").text
     assert "<title>commontraces: real coding-agent traces in the public domain</title>" in front
     assert ("have almost none of these real sessions. The goal of commontraces is to give everyone access to that data "
-            "to accelerate open-source LLM capability.</p>") in front
+            "to accelerate open-source LLM research.</p>") in front
     assert "<p><b>Privacy.</b> Our upload CLI redacts keys and personal details locally, on your device." in front
     assert ("<p>Commontraces is a place to share your agent traces, such as your full log of a session with Claude Code, Codex or "
             "another coding agent. Open models need real data to get better, and there is a lot of it sitting on people's laptops.</p>"
@@ -742,7 +746,7 @@ def test_for_search_engines():
     assert "<h1>Contribute your agent logs to accelerate open-source LLM development.</h1>" in front
     assert ("Contributors upload their agent traces under CC0 (public domain), after which any person or organization can "
             '<a href="/download-data">download and use</a> them for free.</p>') in front and "the open-weight labs have almost none" in front
-    assert "The <a href=\"/faq\">FAQ</a> has more on how we protect your privacy.</p>" in front
+    assert "The <a href=\"/faq#cleaning\">FAQ</a> has more on how we protect your privacy.</p>" in front
     assert "source</a>" not in front and "The code for" not in front  # only once the repository is public
     # no search bar at the foot of the page: a link, and the box is on the search page itself
     assert '<input name="q"' not in front and '<a href="/search">search</a>' in front
@@ -779,6 +783,9 @@ def test_for_search_engines():
     # the prompt for someone who hasn't installed anything still starts from the instructions
     assert "Read http://testserver/skill.md first." in anon.get("/prompt.txt").text
     robots = anon.get("/robots.txt").text
+    faq = html.unescape(anon.get("/faq").text)
+    assert '<h2 id="hugging-face"><a href="#hugging-face">Why not just upload to Hugging Face?</a></h2>' in faq
+    assert "in one place, all under CC0 (public domain). On Hugging Face, agent traces are spread across many separate datasets." in faq
     assert "Disallow: /api/" in robots and "Sitemap: http://testserver/sitemap.xml" in robots
     assert f"<loc>http://testserver/item/{iid}</loc>" in anon.get("/sitemap.xml").text
     assert '"@type": "Dataset"' in anon.get("/download-data").text
