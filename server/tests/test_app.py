@@ -1212,3 +1212,25 @@ def test_mail_goes_to_the_service(monkeypatch):
         raise OSError("unreachable")
     monkeypatch.setattr(M.urllib.request, "urlopen", down)
     assert M.send("a@example.org", "s", "t") is False and "example.org" not in err.getvalue()
+
+
+def test_a_link_to_the_site_shows_a_card():
+    """What X, LinkedIn, Slack and the like draw for a link: a 1200 by 630 picture with the
+    home page's headline, named by an absolute address on every public page."""
+    import re, struct
+    c = TestClient(A.app)
+    home = c.get("/").text
+    m = re.search(r'<meta property="og:image" content="([^"]+)">', home)
+    assert m and m.group(1).startswith("http://testserver/static/card.png?v=")
+    assert f'<meta name="twitter:image" content="{m.group(1)}">' in home
+    assert '<meta name="twitter:card" content="summary_large_image">' in home
+    assert '<meta property="og:image:width" content="1200">' in home and '<meta property="og:image:height" content="630">' in home
+    for path in ("/faq", "/browse", "/download-data"):
+        assert m.group(0) in c.get(path).text
+    png = c.get(m.group(1).replace("http://testserver", ""))
+    assert png.status_code == 200 and png.headers["content-type"] == "image/png" and len(png.content) < 300_000
+    assert png.content[:8] == b"\x89PNG\r\n\x1a\n" and struct.unpack(">II", png.content[16:24]) == (1200, 630)
+    # the picture is drawn from static/card.html, whose headline is the home page's
+    headline = re.search(r"<h1>(.*?)</h1>", home).group(1)
+    card = (A.ROOT / "static" / "card.html").read_text(encoding="utf-8")
+    assert f"<h1>{headline}</h1>" in card and headline in home.split("og:image:alt")[1].split(">")[0]
