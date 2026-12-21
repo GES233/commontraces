@@ -38,14 +38,14 @@
 <p>Our upload CLI runs three cleaning passes to preserve your privacy and prevent leaked credentials and personal information. All three run locally on your computer.</p>
 <ol>
 <li>Pattern rules replace API keys, tokens, private keys, passwords in URLs, cookies, emails, phone numbers, card numbers, and public IPs.</li>
-<li><a href="https://github.com/gitleaks/gitleaks">gitleaks</a>, an open-source secret scanner, catches credentials the rules have no pattern for, like a password after <code>curl -u</code>, and the cli replaces them.</li>
+<li><a href="https://github.com/gitleaks/gitleaks">gitleaks</a>, an open-source secret scanner, then scans the result with its own default rules. The cli replaces what it flags, and stops the upload if it can't replace a match safely.</li>
 <li>We trained a privacy redaction model (<a href="https://huggingface.co/jonathanli/commontraces-redactor">jonathanli/commontraces-redactor</a>) made for coding agent traces, which reads the session and redacts content not caught by the pattern rules. This model can run on your CPU, is about 72M parameters (a 78 MB file, about 300 MB on disk with the libraries it runs on), and can process 1 MB of traces in about 14 seconds on 4 cores. The installer sets it up. Without the model, only the pattern rules run and the cli tells you so. Run <code>commontraces model install</code> to add it.</li>
 </ol>
 <p>Each value gets a stable placeholder like <code>[EMAIL_1]</code>, so the trace still reads right. To see what was replaced, run <code>commontraces check 3</code> or press enter on a session in the cli, or open "Show what was replaced" on the upload page.</p>
 <p>It's not perfect. We recommend reading the cleaned file yourself, or <a href="/prompt.txt">asking your own agent to</a>.</p>
 
 <h2 id="on-device"><a href="#on-device">Is my session sent anywhere to be cleaned or checked?</a></h2>
-<p>No. All three passes run on your computer. If you ask your agent to review the cleaned file, the file goes to wherever your sessions with that agent already go. What reaches {{ site }} is the cleaned draft you chose to upload, and it stays private until you publish it.</p>
+<p>No. All three passes run on your computer. If you ask your agent to review the cleaned file, the file goes to wherever your sessions with that agent already go. What reaches {{ site }} is the cleaned trace you chose to share. If you save it as a draft, it stays private until you publish it.</p>
 
 <h2 id="secrets"><a href="#secrets">What if a secret gets through?</a></h2>
 <p>The site checks every upload with the pattern rules and gitleaks. A match from either blocks the upload. If you spot one in a published trace, flag it, and rotate the key. Once something is public, assume someone has it.</p>
@@ -63,14 +63,14 @@
 
 <h2 id="exclude"><a href="#exclude">How do I keep work or personal sessions out?</a></h2>
 <p><code>commontraces exclude ~/work</code> keeps every session from that folder out of the list. To go the other way and only list sessions under one folder, use <code>commontraces include ~/oss</code>.</p>
-<p>The cli also rates each session low, medium or high on your machine before anything is sent, and says why. It won't upload a high one unless you insist. The strongest signal is a git repo that isn't public, even if the session only touched files there. It also reads what you typed for things like "confidential", customer data, a work email address or talk of money, health or family, and it looks for internal hostnames and links into a company's Jira or Slack.</p>
+<p>The cli also checks each session on your machine before it uploads anything, and tells you what it saw. A session it saw something in is left out until you add it yourself. The strongest sign is a git repo that isn't public, even if the session only touched files there. It also reads what you typed for things like "confidential", customer data, a work email address or talk of money, health or family, and it looks for internal hostnames and links into a company's Jira or Slack.</p>
 <p>To check whether a GitHub or GitLab repo is public, the cli requests its page once without logging in, and remembers the answer for a week. Set <code>COMMONTRACES_OFFLINE=1</code> to skip that request.</p>
 
 <h2 id="batch"><a href="#batch">Can I share several sessions at once?</a></h2>
-<p>Yes. <code>commontraces upload --since 7d</code> takes everything from the last week, <code>--folder ~/oss/tool</code> everything from one project, and <code>commontraces upload 3-8</code> a range from the list. Add <code>--privacy low</code> to take only the sessions rated low. It shows what matched and asks once.</p>
+<p>Yes. <code>commontraces upload --since 7d</code> takes everything from the last week, <code>--folder ~/oss/tool</code> everything from one project, and <code>commontraces upload 3-8</code> a range from the list. A batch takes the sessions the privacy check saw nothing in. It shows what matched and asks once before uploading, then asks whether to publish the drafts.</p>
 
 <h2 id="automatic"><a href="#automatic">Does anything get uploaded or published by itself?</a></h2>
-<p>Nothing is ever published by itself. Nothing is uploaded by itself either, unless you turn on automatic drafts with <code>commontraces auto on</code>. With that on, starting Claude Code, Codex or Antigravity queues finished sessions that the privacy check rates "low", its safest rating. The cli cleans them on your computer in the background and uploads at most five per start as private drafts.</p>
+<p>Nothing is ever published by itself: a trace goes public when you publish it, or when your agent does after you've agreed to its list. Nothing is uploaded by itself either, unless you turn on automatic drafts with <code>commontraces auto on</code>. With that on, starting Claude Code, Codex or Antigravity queues finished sessions that the privacy check saw nothing in. The cli cleans them on your computer in the background and uploads at most five per start as private drafts.</p>
 <p>Only you can see the drafts. A draft you don't publish is deleted after 7 days. The site pauses automatic uploads when 20 drafts are waiting, or when you haven't opened your drafts in two weeks. Publish or delete some, or open your drafts, and they start again.</p>
 
 <h2 id="screenshots"><a href="#screenshots">Are screenshots uploaded?</a></h2>

@@ -66,13 +66,33 @@ def test_a_finding_names_the_row_of_the_trace(tmp_path, monkeypatch, stand_in):
 
 
 @script
-def test_only_what_stands_in_the_text_is_taken_out(tmp_path, stand_in):
-    """The name of a field goes in front of its text for gitleaks to read. A finding
-    there isn't in the trace's text, and a placeholder is a secret already gone."""
+def test_nothing_gitleaks_flags_is_dropped(tmp_path, stand_in):
+    """gitleaks reads each piece of text after the name of its field. A finding that
+    starts in that name is taken out from where the trace's own text begins. Only a
+    finding that is nothing but placeholders is passed over: that secret is already gone."""
     stand_in.write_text(stand_in.read_text().replace(r'r"zq-[a-z]+-\d{4}-[a-z]+"', r'r"zq-[a-z]+-\d{4}-[a-z]+|command: \./deploy|\[USER_1\]"'))
     text, red, _harness = ct.prep(str(session(tmp_path, typed="look in /home/jane/oss/tool for it")), False)
-    assert "./deploy" in text and "[USER_1]" in text and FAKE not in text
-    assert red.gitleaks["ran"] and red.gitleaks["left"] == []
+    assert "./deploy" not in text and "[USER_1]" in text and FAKE not in text
+    assert red.map["./deploy"].startswith("[SECRET_") and red.gitleaks["ran"] and red.gitleaks["left"] == []
+
+
+@script
+def test_what_cannot_be_replaced_safely_blocks_the_upload(tmp_path, stand_in):
+    """A value under 6 characters isn't looked for everywhere: that would cut into
+    ordinary words. It stays, the review says which row, and the session isn't uploaded."""
+    stand_in.write_text(stand_in.read_text().replace(r'r"zq-[a-z]+-\d{4}-[a-z]+"', r'r"zq-[a-z]+-\d{4}-[a-z]+|\bqx7\b"'))
+    f = session(tmp_path, command="./deploy --pass qx7")
+    text, red, _harness = ct.prep(str(f), False)
+    assert "--pass qx7" in text and FAKE not in text and red.gitleaks["replaced"] == 1
+    row = next(i for i, line in enumerate(text.splitlines(), 1) if "qx7" in line)
+    assert red.gitleaks["left"] == [row] and red.gitleaks["rules"] == ["stand-in"]
+    assert ct.gitleaks_left(text) == [{"rule": "stand-in", "value": "qx7", "line": row, "replace": False}]
+    r = ct.prepare(str(f), False, out=str(tmp_path / "s.cleaned.jsonl"))
+    assert r["secret_lines"] == [row] and "still look like secrets to the rules or to gitleaks" in ct.refusal(r)
+    # a password next to a name the rules already replaced is still a password
+    stand_in.write_text(stand_in.read_text().replace(r"\bqx7\b", r"\[USER_1\]:[a-z0-9]+"))
+    text, red, _harness = ct.prep(str(session(tmp_path, command="curl -u [USER_1]:hunter2zz https://example.org")), False)
+    assert "hunter2zz" not in text and red.gitleaks["left"] == [] and "[USER_1]:hunter2zz" in red.map
 
 
 @script

@@ -52,59 +52,61 @@ def test_ordinary_code_is_low():
             'GLM-4 RTX-4090 SHA-256 at work on it; diagnosed the bug; proprietary license; 10.0.0.5; ec2.internal\n'
             'https://api.slack.com/methods https://example.slack.com ubuntu@ec2-1-2-3-4.compute.amazonaws.com')
     pv = ct.privacy_check(trace("fix the failing test in parser.py, then run pytest", tool=code, agent=code))
-    assert pv == {"level": "low", "score": 0, "reasons": []}
+    assert pv == {"held": None, "reasons": []}
 
 
 def test_company_signals():
     pv = ct.privacy_check(trace("This doc is confidential. Deploy to https://api.payments.internal:8443/v1 and email "
                                 "bob@acme-corp.com about it. Our customers need it."))
-    assert pv["level"] == "high"
+    # each thing it saw has a word for a list and a sentence. Nothing is scored, and only a repo holds a session back
+    assert pv["held"] is None and [r["tag"] for r in pv["reasons"]] == ["confidential", "intranet", "customers", "work email"]
+    assert ct._tag(pv) == "confidential" and not ct._clear(pv)
     for s in ("confidential", "api.payments.internal", "acme-corp.com", "our customers"):
         assert s in why(pv)
     tools = ct.privacy_check(trace("look at this", tool="see https://bigbank.atlassian.net/browse/PAY-12 and "
                                                          "arn:aws:iam::482910374651:role/deploy on db1.prod.acme.corp"))
-    assert tools["level"] == "high" and "atlassian" in why(tools) and "arn:aws" in why(tools) and "db1.prod.acme.corp" in why(tools)
+    assert {r["tag"] for r in tools["reasons"]} == {"intranet", "work links", "cloud ids"} and "atlassian" in why(tools) and "arn:aws" in why(tools) and "db1.prod.acme.corp" in why(tools)
     marked = ct.privacy_check(trace("summarize the file", tool="ACME CORP. STRICTLY CONFIDENTIAL. Internal use only."))
-    assert marked["level"] == "medium" and "marked confidential" in why(marked)
+    assert marked["held"] is None and "marked confidential" in why(marked)
 
 
 def test_personal_signals():
     pv = ct.privacy_check(trace("help me write to my landlord about the lease, and work out my taxes from my salary"))
-    assert pv["level"] == "high" and {r["kind"] for r in pv["reasons"]} == {"personal"}
+    assert pv["held"] is None and {r["kind"] for r in pv["reasons"]} == {"personal"}
     # the same words in a file the agent read aren't the user's own life
-    assert ct.privacy_check(trace("read notes.txt", tool="my landlord and my salary"))["level"] == "low"
+    assert ct._clear(ct.privacy_check(trace("read notes.txt", tool="my landlord and my salary")))
 
 
 def test_where_it_ran(tmp_path, monkeypatch):
     t = trace("fix the build")
     private_host = ct.privacy_check(t, repo(tmp_path, "git@git.acme.io:platform/billing.git", name="a"))
-    assert private_host["level"] == "high" and "git.acme.io, which isn't a public git host" in why(private_host)
+    assert "git.acme.io, which isn't a public git host" in private_host["held"] and ct._tag(private_host) == "private repo"
     # offline, a repo on github is only a question, and a license file answers it
     unlicensed = ct.privacy_check(t, repo(tmp_path, "https://github.com/acme/billing.git", name="b"))
-    assert unlicensed["level"] == "medium" and "github.com/acme/billing" in why(unlicensed)
-    assert ct.privacy_check(t, repo(tmp_path, "https://github.com/acme/tool", license=True, name="c"))["level"] == "low"
+    assert unlicensed["held"] is None and "github.com/acme/billing" in why(unlicensed) and ct._tag(unlicensed) == "check repo"
+    assert ct._clear(ct.privacy_check(t, repo(tmp_path, "https://github.com/acme/tool", license=True, name="c")))
     # online, the repo's page says
     monkeypatch.delenv("COMMONTRACES_OFFLINE")
     asked = []
     monkeypatch.setattr(ct, "repo_public", lambda host, path, cache=None: asked.append((host, path)) or False)
     priv = ct.privacy_check(t, repo(tmp_path, "git@github.com:acme/billing.git", license=True, name="d"))
-    assert priv["level"] == "high" and "github.com/acme/billing, which isn't a public repo" in why(priv)
+    assert "github.com/acme/billing, which isn't a public repo" in priv["held"]
     assert asked == [("github.com", "acme/billing")]
     monkeypatch.setattr(ct, "repo_public", lambda host, path, cache=None: True)
-    assert ct.privacy_check(t, repo(tmp_path, "git@github.com:acme/open.git", name="e"))["level"] == "low"
+    assert ct._clear(ct.privacy_check(t, repo(tmp_path, "git@github.com:acme/open.git", name="e")))
     # a subfolder of the repo, and a worktree whose .git is a pointer
     sub = tmp_path / "a" / "src" / "deep"
     sub.mkdir(parents=True)
-    assert ct.privacy_check(t, str(sub))["level"] == "high"
+    assert ct.privacy_check(t, str(sub))["held"]
     wt = tmp_path / "wt"
     wt.mkdir()
     (tmp_path / "a" / ".git" / "worktrees" / "wt").mkdir(parents=True)
     (wt / ".git").write_text(f"gitdir: {tmp_path / 'a' / '.git' / 'worktrees' / 'wt'}\n")
-    assert ct.privacy_check(t, str(wt))["level"] == "high"
+    assert ct.privacy_check(t, str(wt))["held"]
     # folder names
     assert "folder name says work" in why(ct.privacy_check(t, "/home/jane/work/api"))
     assert "folder name says internal" in why(ct.privacy_check(t, "/home/jane/acme-internal"))
-    assert ct.privacy_check(t, "/home/jane/homework/network-tools")["level"] == "low"
+    assert ct._clear(ct.privacy_check(t, "/home/jane/homework/network-tools"))
 
 
 def test_remote_urls(tmp_path, monkeypatch):
@@ -146,9 +148,9 @@ def test_prepare_reports_privacy_before_redaction(tmp_path):
 
 
 def test_upload_rules(tmp_path, monkeypatch):
-    sent, rated = [], []
-    monkeypatch.setattr(ct, "upload_draft", lambda site, tok, content, title, notes="", outcome="unsure", privacy=None, anonymous=False:
-                        (rated.append(privacy), sent.append(title))[0] or {"id": len(sent), "review_url": f"{site}/item/{len(sent)}"})
+    sent = []
+    monkeypatch.setattr(ct, "upload_draft", lambda site, tok, content, title, notes="", outcome="unsure", anonymous=False:
+                        sent.append(title) or {"id": len(sent), "review_url": f"{site}/item/{len(sent)}"})
     up = lambda target, **kw: ct.upload_one("http://site", "tok", str(target), interactive=False, out=lambda *_: None, **kw)
     plain = tmp_path / "plain.jsonl"
     plain.write_text(raw("refactor the parser"))
@@ -158,12 +160,11 @@ def test_upload_rules(tmp_path, monkeypatch):
     work = tmp_path / "work.jsonl"
     work.write_text(raw("refactor the billing parser", cwd=work_dir))
     r = up(work, yes=True)
-    assert "privacy check says high" in r["stopped"] and len(sent) == 1
+    assert "git.acme.io, which isn't a public git host" in r["stopped"] and "--force" in r["stopped"] and len(sent) == 1
     # editing the cleaned file doesn't make a private repo public
     r2 = up(r["path"], yes=True)
-    assert "privacy check says high" in r2["stopped"] and r2["folder"] == work_dir and len(sent) == 1
+    assert "isn't a public git host" in r2["stopped"] and r2["folder"] == work_dir and len(sent) == 1
     assert up(r["path"], yes=True, force=True, title="Refactor a parser")["uploaded"] and sent[-1] == "Refactor a parser"
-    assert rated == ["low", "high"]                               # the draft's page gets the rating, one word
     # an excluded folder stops it too
     ct.save_config({"exclude": ["/home/jane/oss"]})
     assert "excluded" in up(plain, yes=True)["stopped"]
@@ -179,7 +180,7 @@ def test_numbers_mean_the_last_list(tmp_path, monkeypatch):
     order = [("claude-code", str(a), 300, 2.0), ("claude-code", str(b), 300, 1.0)]
     monkeypatch.setattr(ct, "discover", lambda sub=False, with_time=False: order if with_time else [x[:3] for x in order])
     rows = ct.sessions()
-    assert [r["n"] for r in rows] == [1, 2] and rows[0]["first"] == "first task" and rows[0]["privacy"]["level"] == "low"
+    assert [r["n"] for r in rows] == [1, 2] and rows[0]["first"] == "first task" and rows[0]["privacy"] == {"held": None, "reasons": []}
     order.reverse()  # another agent touched b, so it's now the newest
     assert ct.resolve("1") == str(a)
     assert ct.sessions()[0]["path"] == str(b) and ct.resolve("1") == str(b)
@@ -203,11 +204,11 @@ def test_mcp_and_json(tmp_path):
     assert out[0]["result"]["serverInfo"]["name"] == "commontraces"
     assert {t["name"] for t in out[1]["result"]["tools"]} >= {"list_sessions", "prepare_session", "upload_draft", "publish_draft", "folders", "login"}
     prepared = json.loads(out[2]["result"]["content"][0]["text"])
-    assert prepared["privacy"]["level"] == "low" and prepared["path"].endswith(".cleaned.jsonl")
+    assert prepared["privacy"] == {"held": None, "reasons": []} and prepared["path"].endswith(".cleaned.jsonl")
     assert "Not logged in" in out[3]["result"]["content"][0]["text"]
     assert out[4]["error"]["code"] == -32602
     j = subprocess.run(cli + ["check", str(f), "--json"], capture_output=True, text=True, env=env)
-    assert json.loads(j.stdout)["privacy"]["level"] == "low"
+    assert json.loads(j.stdout)["privacy"] == {"held": None, "reasons": []}
     w = subprocess.run(cli + ["whoami", "--json"], capture_output=True, text=True, env=env)
     assert json.loads(w.stdout) == {"logged_in": False, "site": "http://127.0.0.1:9"}
     u = subprocess.run(cli + ["upload", str(f), "--json"], capture_output=True, text=True, env=env)
@@ -288,16 +289,16 @@ def test_repos_a_session_touched(tmp_path, monkeypatch):
     said = f"cat {company}/src/export.py and compare it with {public}/README.md and {home}/.cache/x and {home}/notes.txt"
     assert [r["root"] for r in ct.touched_repos(said)] == [company, public]
     pv = ct.privacy_check(trace("tidy up", tool=said), folder=home, local=True)
-    assert pv["level"] == "high" and "touches files in ~/billing (a repo on git.acme-corp.io)" in why(pv)
-    assert ct.privacy_check(trace("tidy up", tool=said))["level"] == "low"       # the site never looks at its own disk
+    assert "touches files in ~/billing (a repo on git.acme-corp.io)" in pv["held"]
+    assert ct._clear(ct.privacy_check(trace("tidy up", tool=said)))              # the site never looks at its own disk
     assert ct.privacy_check(trace("tidy up", tool=said), folder=company, local=True)["reasons"][0]["why"].startswith("it ran in")
     assert len(ct.privacy_check(trace("tidy up", tool=said), folder=company, local=True)["reasons"]) == 1
-    # A cleaned file has the home path redacted, so prep records the repos and upload rates them again.
+    # A cleaned file has the home path redacted, so prep records the repos and upload looks at them again.
     p = tmp_path / "s.jsonl"
     p.write_text(raw(said, cwd=home))
     r = ct.prepare(str(p))
-    assert r["privacy"]["level"] == "high"
-    assert ct.prepare(r["path"])["privacy"]["level"] == "high"
+    assert r["privacy"]["held"]
+    assert ct.prepare(r["path"])["privacy"]["held"]
 
 
 def test_login_started_elsewhere_names_the_site(tmp_path, monkeypatch):
@@ -351,7 +352,7 @@ def test_narrowing_the_list(tmp_path, monkeypatch):
     assert first(until=now - 2 * 86400) == ["write the docs", "bump the version", "refactor billing"]
     assert first(since=now - 3 * 86400, until=now - 86400) == ["add retries", "write the docs"]
     assert first(agents=["codex"]) == ["add retries"] and len(first(agents=["claude"])) == 4
-    assert first(levels=["high"]) == ["refactor billing"] and "refactor billing" not in first(levels=["low"])
+    assert "refactor billing" in first() and "refactor billing" not in first(clear=True) and len(first(clear=True)) == 4
     assert first(folders=["/home/jane/oss/tool"], agents=["claude"], since=now - 86400) == ["fix the parser"]
     # the numbers are still the ones from the whole list, so `upload 2` means the same session
     assert [r["n"] for r in ct.sessions(limit=None, agents=["codex"])] == [2]
@@ -359,8 +360,8 @@ def test_narrowing_the_list(tmp_path, monkeypatch):
     ct.save_config({"exclude": ["/home/jane/oss/other"]})
     assert first(folders=["/home/jane/oss"]) == ["fix the parser", "add retries", "write the docs"]
     # from the command line
-    ask = lambda **kw: type("A", (), dict(dict(folder=None, since=None, until=None, agent=None, privacy=None), **kw))()
-    assert ct.filters_of(ask(folder=["."], privacy=["low"])) == {"folders": ["."], "levels": ["low"]}
+    ask = lambda **kw: type("A", (), dict(dict(folder=None, since=None, until=None, agent=None, clear=False), **kw))()
+    assert ct.filters_of(ask(folder=["."], clear=True)) == {"folders": ["."], "clear": True}
     with pytest.raises(SystemExit, match="no agent called nope"):
         ct.filters_of(ask(agent=["nope"]))
     with pytest.raises(SystemExit, match="later than"):
@@ -371,12 +372,14 @@ def test_sessions_counted_by_folder(tmp_path, monkeypatch, capsys):
     """Where someone's sessions are, in a few lines: what an agent shows before it asks which ones to share."""
     some_sessions(tmp_path, monkeypatch)
     s = ct.by_folder(ct.sessions(limit=None))
-    assert (s["sessions"], s["low"], s["high"], s["more_folders"]) == (5, 4, 1, 0)
-    assert s["low"] + s["medium"] + s["high"] + s["too_big"] == 5
+    # clear: the check saw nothing. held: the session ran in a repo that isn't public. There is no rating.
+    assert (s["sessions"], s["clear"], s["held"], s["too_big"], s["more_folders"]) == (5, 4, 1, 0, 0)
+    assert not {"low", "medium", "high"} & set(s) and not {"low", "medium", "high"} & set(s["folders"][0])
     # the folder with the most sessions first, then the one used most recently
     assert [(os.path.basename(g["folder"]), g["sessions"]) for g in s["folders"]] == [("tool", 2), ("docs", 1), ("other", 1), ("billing", 1)]
     tool, billing = s["folders"][0], s["folders"][3]
-    assert tool["latest"] == "fix the parser" and tool["low"] == 2 and billing["high"] == 1 and billing["low"] == 0
+    assert tool["latest"] == "fix the parser" and tool["clear"] == 2 and tool["seen"] == {}
+    assert billing["held"] == 1 and billing["clear"] == 0 and billing["seen"] == {"private repo": 1}
     assert tool["last_active"] > s["folders"][1]["last_active"]
     # past the first few folders, the rest are counted, not listed
     few = ct.by_folder(ct.sessions(limit=None), 1)
@@ -384,12 +387,12 @@ def test_sessions_counted_by_folder(tmp_path, monkeypatch, capsys):
     # from the command line: a table, or the same numbers as JSON
     assert ct.main(["list", "--by-folder", "-n", "2"]) == 0
     out = capsys.readouterr().out
-    assert out.startswith("5 sessions in 4 folders. The privacy check rated 4 low, 0 medium and 1 high.")
+    assert out.startswith("5 sessions in 4 folders. The privacy check saw nothing in 4, and 1 ran in a repo that isn't public.")
     assert "/home/jane/oss/tool " in out and "fix the parser" in out and "billing" not in out
     assert "2 more folders hold 2 sessions. `-n 4` shows every folder." in out
     assert ct.main(["list", "--by-folder", "--folder", "/home/jane/oss", "--json"]) == 0
     got = json.loads(capsys.readouterr().out)
-    assert got["sessions"] == 4 and [g["sessions"] for g in got["folders"]] == [2, 1, 1] and got["high"] == 0
+    assert got["sessions"] == 4 and [g["sessions"] for g in got["folders"]] == [2, 1, 1] and got["held"] == 0 and got["clear"] == 4
     assert ct.main(["list", "--by-folder", "--since", "1h"]) == 0 and capsys.readouterr().out == "No sessions match.\n"
     # and for an agent that uses the MCP tools
     got = json.loads(ct.mcp_call("list_sessions", {"by_folder": True, "limit": 1}))
@@ -404,11 +407,11 @@ def test_ranges():
         ct.expand_targets(["8-3"])
 
 
-def test_a_batch_leaves_out_high_and_stops_at_the_limit(tmp_path, monkeypatch):
+def test_a_batch_leaves_out_a_private_repo_and_stops_at_the_limit(tmp_path, monkeypatch):
     order, _ = some_sessions(tmp_path, monkeypatch)
     sent, said = [], []
 
-    def fake(site, tok, content, title, notes="", outcome="unsure", privacy=None, anonymous=False):
+    def fake(site, tok, content, title, notes="", outcome="unsure", anonymous=False):
         if title == "write the docs":
             raise ct.SiteError(409, "you've already uploaded this one: http://site/item/7")
         if title == "bump the version":
@@ -421,7 +424,7 @@ def test_a_batch_leaves_out_high_and_stops_at_the_limit(tmp_path, monkeypatch):
     assert sent == [("fix the parser", True), ("add retries", True)]
     assert [r["uploaded"] for r in res] == [True, True, False, False, False]
     assert res[2]["status"] == 409 and res[3]["status"] == 429
-    assert "privacy check says high" in res[4]["stopped"]            # never tried, limit or not
+    assert "isn't a public" in res[4]["stopped"] and "--force" in res[4]["stopped"]   # never tried, limit or not
     assert any("draft 1" in x for x in said) and any("stopped taking uploads" in x for x in said)
     assert any("commontraces publish 1 2" in x for x in said)
     # a script has to say yes, as for one session
@@ -637,3 +640,155 @@ def test_a_tag_loses_the_punctuation_round_it_and_agents_are_not_people(monkeypa
     assert not ct.model_kept("Devin", "PERSON")   # an agent, and a first name: a missed name costs more
     out = ct.Redactor().apply_values(text, ct.model_values(text), "privacy-filter")
     assert out == "Claude asked [PERSON_1], then [PERSON_2]. See ([URL_1]) on 2026-01-05."
+
+
+def site_that_publishes(monkeypatch):
+    """A stand-in site: every upload is a draft with a ten-letter id, and publishing gives it a link."""
+    sent, published = [], []
+    monkeypatch.setattr(ct, "upload_draft", lambda site, tok, content, title, notes="", outcome="unsure", anonymous=False:
+                        sent.append(title) or {"id": f"k7mq2x9d4{len(sent)}", "review_url": f"{site}/item/k7mq2x9d4{len(sent)}"})
+
+    def publish(site, tok, iid, anonymous=False):
+        published.append((iid, anonymous))
+        return {"url": f"{site}/item/{iid}", "anonymous": anonymous}
+    monkeypatch.setattr(ct, "publish_draft", publish)
+    return sent, published
+
+
+def test_an_agent_publishes_with_one_command(tmp_path, monkeypatch, capsys):
+    """What skill.md tells an agent to run once the user has agreed and the file reads clean:
+    `upload <file> --publish --yes --json`. Nobody opens the draft on the site."""
+    sent, published = site_that_publishes(monkeypatch)
+    said = []
+    f = tmp_path / "s.jsonl"
+    f.write_text(raw("refactor the parser"))
+    up = lambda **kw: ct.upload_one("http://site", "tok", str(f), interactive=False, out=said.append, **kw)
+    # without --publish it's a private draft, as before
+    r = up(yes=True)
+    assert r["uploaded"] and "url" not in r and not published and any("Saved as private draft k7mq2x9d41" in x for x in said)
+    # with it, the draft is published right away, under its ten-letter id
+    r = up(yes=True, publish=True)
+    assert r["published"] is True and r["url"] == "http://site/item/k7mq2x9d42" and published == [("k7mq2x9d42", False)]
+    assert said[-1] == "Published: http://site/item/k7mq2x9d42"
+    # --publish is no yes: a script still has to say it
+    assert up(publish=True)["stopped"] == "read the file, then run again with --yes to upload it and publish it" and len(sent) == 2
+    # anonymously, the account comes off as it goes public, and the cli says what that means
+    r = up(yes=True, publish=True, anonymous=True)
+    assert published[-1] == ("k7mq2x9d43", True) and "you can't delete it" in said[-1]
+    # a session from a repo that isn't public is never published this way
+    work = tmp_path / "work.jsonl"
+    work.write_text(raw("refactor billing", cwd=repo(tmp_path, "git@git.acme.io:platform/billing.git")))
+    r = ct.upload_one("http://site", "tok", str(work), interactive=False, out=said.append, yes=True, publish=True)
+    assert not r["uploaded"] and "--force" in r["stopped"] and len(published) == 2
+    # if the site won't publish, the draft stays, and the result says why
+    monkeypatch.setattr(ct, "publish_draft", lambda *a, **k: (_ for _ in ()).throw(ct.SiteError(429, "slow down a little")))
+    r = up(yes=True, publish=True)
+    assert r["uploaded"] and "url" not in r and r["not_published"] == "slow down a little"
+    assert said[-1] == "It wasn't published: slow down a little" and any("Saved as private draft k7mq2x9d44" in x for x in said)
+    # from the command line: the same thing as JSON, and a failed publish is a failed run
+    monkeypatch.setattr(ct, "token_of", lambda site, token=None: "tok")
+    assert ct.main(["upload", str(f), "--publish", "--yes", "--json", "--title", "Refactor a parser"]) == 1
+    assert json.loads(capsys.readouterr().out)["not_published"] == "slow down a little"
+    sent2, published2 = site_that_publishes(monkeypatch)
+    assert ct.main(["upload", str(f), "--publish", "--yes", "--json", "--title", "Refactor a parser"]) == 0
+    got = json.loads(capsys.readouterr().out)
+    assert got["published"] is True and got["url"].endswith("/item/k7mq2x9d41") and sent2 == ["Refactor a parser"]
+    assert ct.main(["upload", str(f), "--yes", "--json", "--title", "Refactor a parser"]) == 0   # no --publish: a draft
+    assert "url" not in json.loads(capsys.readouterr().out) and len(published2) == 1
+
+
+def test_at_the_keyboard_publishing_is_one_typed_yes(monkeypatch):
+    sent, published = site_that_publishes(monkeypatch)
+    drafts = lambda: [{"uploaded": True, "id": "k7mq2x9d41", "anonymous": False}, {"uploaded": True, "id": "k7mq2x9d42", "anonymous": True},
+                      {"uploaded": False, "stopped": "you said no"}]
+    asked, said = [], []
+    answer = [""]
+    monkeypatch.setattr(ct, "_ask", lambda q, default="": asked.append(q) or answer[0] or default)
+    # enter keeps them as drafts
+    rs = drafts()
+    ct.ask_to_publish("http://site", "tok", rs, said.append)
+    assert not published and len(asked) == 1
+    assert asked[0] == ("Publish these 2 now? They become public domain, and copies people download can't be pulled back. "
+                        "1 of them goes up anonymously, so you can't delete it later. "
+                        "Type yes to publish, or press enter to keep them as private drafts: ")
+    assert ct.after_words(rs).endswith("They are private drafts for now. Publish them from their links, or with "
+                                       "`commontraces publish k7mq2x9d41 k7mq2x9d42`. A draft that isn't published is deleted after 7 days.")
+    # a y is not a yes
+    answer[0] = "y"
+    ct.ask_to_publish("http://site", "tok", rs, said.append)
+    assert not published
+    # yes publishes each one, the anonymous one anonymously
+    answer[0] = "yes"
+    ct.ask_to_publish("http://site", "tok", rs, said.append)
+    assert published == [("k7mq2x9d41", False), ("k7mq2x9d42", True)] and said == ["Published: http://site/item/k7mq2x9d41", "Published: http://site/item/k7mq2x9d42"]
+    # each "Published:" line has said it, so what's left to say is thanks
+    assert ct.after_words(rs).startswith("Thank you for sharing") and "\n" not in ct.after_words(rs)
+    mixed = rs[:2] + [{"uploaded": True, "id": "k7mq2x9d49"}]
+    assert "2 are public now.\n1 is still a private draft. Publish it from its link, or with `commontraces publish k7mq2x9d49`." in ct.after_words(mixed)
+    # nothing to publish, nothing asked
+    asked.clear()
+    ct.ask_to_publish("http://site", "tok", rs, said.append)
+    ct.ask_to_publish("http://site", "tok", [{"uploaded": False, "stopped": "x"}], said.append)
+    assert not asked and ct.after_words([{"uploaded": False}]) == ""
+    # one session reads as one
+    one = [{"uploaded": True, "id": "k7mq2x9d43", "anonymous": False}]
+    answer[0] = ""
+    ct.ask_to_publish("http://site", "tok", one, said.append)
+    assert asked == ["Publish it now? It becomes public domain, and copies people download can't be pulled back. "
+                     "Type yes to publish, or press enter to keep it as a private draft: "]
+    assert "It is a private draft for now. Publish it from its link, or with `commontraces publish k7mq2x9d43`." in ct.after_words(one)
+
+
+def test_what_the_check_saw_leaves_a_session_out_until_someone_adds_it(tmp_path, monkeypatch):
+    """There is no rating. A session the check saw nothing in goes ahead, and one it saw
+    anything in waits for a person: --force from a script or an agent, a yes at the keyboard."""
+    sent, published = site_that_publishes(monkeypatch)
+    f = tmp_path / "said.jsonl"
+    f.write_text(raw("this spec is strictly confidential, turn it into a parser for our customers"))
+    up = lambda **kw: ct.upload_one("http://site", "tok", str(f), interactive=False, out=lambda *_: None, **kw)
+    r = up(yes=True, publish=True)
+    assert not r["uploaded"] and not sent and r["stopped"].startswith("the privacy check saw something in it: text marked confidential")
+    assert r["stopped"].endswith("A session like that is left out. If the user says this one is fine to share, run again with --force")
+    assert up(yes=True, publish=True, force=True)["published"] and len(published) == 1
+    # on the review screen the person saw what the check saw and put the session back: that is the say-so
+    assert up(yes=True, seen_ok=True)["uploaded"]
+    # but it doesn't stand in for --force on a repo that isn't public
+    work = tmp_path / "work.jsonl"
+    work.write_text(raw("refactor billing", cwd=repo(tmp_path, "git@git.acme.io:platform/billing.git")))
+    r = ct.upload_one("http://site", "tok", str(work), interactive=False, out=lambda *_: None, yes=True, seen_ok=True)
+    assert not r["uploaded"] and "isn't a public git host" in r["stopped"]
+    # at the keyboard it says what it saw and asks, and no is the end of it
+    asked = []
+    monkeypatch.setattr(ct, "offer_model", lambda: None)
+    monkeypatch.setattr(ct, "_ask", lambda q, default="": asked.append(q) or "n")
+    said = []
+    r = ct.upload_one("http://site", "tok", str(f), interactive=True, out=said.append, model=False)
+    assert r["stopped"] == "you said no" and asked == ["Upload it as a private draft? [Y/n] "]
+    assert any(x.startswith("Before you share it:") and "text marked confidential" in x for x in said)
+
+
+def test_a_batch_takes_only_what_the_check_saw_nothing_in(tmp_path, monkeypatch, capsys):
+    sent, published = site_that_publishes(monkeypatch)
+    order = []
+    for i, text in enumerate(["fix the parser", "this is strictly confidential: fix the importer", "write the docs"]):
+        f = tmp_path / f"{i}.jsonl"
+        f.write_text(raw(text))
+        order.append(("claude-code", str(f), 300, 1000.0 - i))
+    monkeypatch.setattr(ct, "discover", lambda sub=False, with_time=False: order if with_time else [x[:3] for x in order])
+    res = ct.upload_batch("http://site", "tok", ct.sessions(limit=None), interactive=False, yes=True, publish=True, say=lambda *_: None)
+    assert [r["uploaded"] for r in res] == [True, False, True] and sent == ["fix the parser", "write the docs"]
+    assert res[1]["stopped"].startswith("the privacy check saw something in it (text marked confidential") and "upload it by itself" in res[1]["stopped"]
+    assert len(published) == 2
+    # --force takes it too, and so does naming it on the review screen
+    sent.clear()
+    res = ct.upload_batch("http://site", "tok", ct.sessions(limit=None), interactive=False, yes=True, force=True, say=lambda *_: None)
+    assert [r["uploaded"] for r in res] == [True, True, True]
+    res = ct.upload_batch("http://site", "tok", [dict(ct.sessions(limit=None)[1], picked=True)], interactive=False, yes=True, say=lambda *_: None)
+    assert res[0]["uploaded"]
+    # at the keyboard it says which ones it leaves out, and how to share one
+    monkeypatch.setattr(ct, "offer_model", lambda: None)
+    monkeypatch.setattr(ct, "_ask", lambda q, default="": "n")
+    capsys.readouterr()
+    ct.upload_batch("http://site", "tok", ct.sessions(limit=None), interactive=True, model=False)
+    out = capsys.readouterr().out
+    assert "Leaving out 2: the privacy check saw something in it. `commontraces check 2` says what, and `commontraces upload 2` uploads one after asking you." in out

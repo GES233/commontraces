@@ -369,7 +369,8 @@ $("save").addEventListener("click", async () => {
       // the text on this page, and let the person look before they save again.
       let out = $("out").value, n = 0;
       let next = Math.max(0, ...[...out.matchAll(/\[SECRET_(\d+)\]/g)].map(m => +m[1])) + 1;
-      const values = [...new Set(d.secrets.map(x => x.value).filter(Boolean))].sort((a, b) => b.length - a.length);
+      // A value too short to look for everywhere is left for the person to take out by hand.
+      const values = [...new Set(d.secrets.filter(x => x.replace !== false).map(x => x.value).filter(Boolean))].sort((a, b) => b.length - a.length);
       for (const v of values) {
         const once = JSON.stringify(v).slice(1, -1);  // as it stands inside a JSON string, and inside JSON kept in one
         const forms = new Set([v, once, JSON.stringify(once).slice(1, -1)]);

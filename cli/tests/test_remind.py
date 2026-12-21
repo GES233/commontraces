@@ -212,7 +212,7 @@ def test_too_big_to_read_unasked(home, monkeypatch):
     ct.remind_catch_up(cold)
     monkeypatch.setattr(ct, "REMIND_NOW", (0.3, 1 << 20))
     assert ct.remind_line(T0 + 60) == ("", [])            # left for `commontraces list` to rate
-    assert [r["privacy"]["level"] for r in ct.sessions()] == ["low"]
+    assert [r["privacy"] for r in ct.sessions()] == [{"held": None, "reasons": []}]
     assert "1 finished session looks" in line(T0 + 3600)
 
 
@@ -655,7 +655,7 @@ def test_the_uploader_takes_a_few_at_a_run_and_says_so_once_a_day(auto, capsys, 
     assert line() == "" and len(state(auto)["auto"]["queue"]) == 7
     done = []
 
-    def one(path):   # the third isn't rated low after a full look, and the rest upload
+    def one(path):   # the check sees something in the third after a full look, and the rest upload
         done.append(path)
         return {"stopped": "the privacy check says medium"} if path == paths[2] else {"uploaded": True, "id": 100 + len(done)}
     monkeypatch.setattr(ct, "_auto_one", one)
@@ -705,14 +705,15 @@ def test_the_uploader_stops_when_the_site_says_drafts_go_unread(auto, monkeypatc
     assert au["queue"] == [extra] and extra not in au["tried"] and au["paused"] == ""
 
 
-def test_only_a_session_rated_low_is_uploaded_unwatched(home, monkeypatch):
+def test_only_a_session_the_check_sees_nothing_in_is_uploaded_unwatched(home, monkeypatch):
     sent = []
     monkeypatch.setattr(ct, "upload_draft", lambda *x, **k: sent.append(k) or {"id": 9, "review_url": "u"})
     fine, work = session(home, "fine"), session(home, "work", cwd="/home/jane/acme-internal/api")
-    res = ct.upload_one("http://127.0.0.1:9", "tok", work, yes=True, interactive=False, out=lambda *x: None, only_low=True, auto=True)
-    assert not res["uploaded"] and "only sessions it rates low are uploaded without you" in res["stopped"] and not sent
-    res = ct.upload_one("http://127.0.0.1:9", "tok", fine, yes=True, interactive=False, out=lambda *x: None, only_low=True, auto=True)
-    assert res["uploaded"] and sent[0]["auto"] is True and sent[0]["privacy"] == "low"
+    res = ct.upload_one("http://127.0.0.1:9", "tok", work, yes=True, interactive=False, out=lambda *x: None, only_clear=True, auto=True)
+    assert not res["uploaded"] and not sent
+    assert res["stopped"] == "the folder name says internal (/home/jane/acme-internal/api), and a session like that isn't uploaded without you"
+    res = ct.upload_one("http://127.0.0.1:9", "tok", fine, yes=True, interactive=False, out=lambda *x: None, only_clear=True, auto=True)
+    assert res["uploaded"] and sent[0] == {"anonymous": False, "auto": True} and "url" not in res   # a draft, never published
     assert res["title"].startswith("please fix test number 0")   # nobody was there to name it: its first request does
 
 

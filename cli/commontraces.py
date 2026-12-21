@@ -2,21 +2,21 @@
 """commontraces: find your agent traces, scrub them on your own machine, and share them.
 
   commontraces login          log in (approve a code in any browser; works over ssh)
-  commontraces                select sessions, review them cleaned, and upload them as private drafts
-  commontraces list           sessions on this machine, with a privacy check for each
-  commontraces upload 3       clean session 3 here and upload it as a private draft
-  commontraces upload --since 7d --folder .   several at once: by date, folder, agent or rating
-  commontraces check 3        why session 3 looks private, and each value that gets replaced
+  commontraces                select sessions, review them cleaned, and publish them
+  commontraces list           sessions on this machine, with what to know about each before you share it
+  commontraces upload 3       clean session 3 here, upload it as a private draft, and publish it if you say so
+  commontraces upload --since 7d --folder .   several at once: by date, folder or agent
+  commontraces check 3        what to know about session 3 before you share it, and each value that gets replaced
   commontraces publish <id>   make a draft public (--anonymous: with no account on it)
   commontraces exclude ~/work never show or share sessions from a folder
   commontraces remind on      one line when you start an agent, if finished sessions look safe to share
-  commontraces auto on        upload finished sessions that rate low as private drafts, by itself
+  commontraces auto on        upload finished sessions as private drafts, by itself, when the check sees nothing in them
   commontraces delete <id>    delete one of your traces from the site
   commontraces update off     stop the cli from updating itself once a day
 
 Nothing leaves your machine until `upload`, or by itself once you've turned
-`auto` on. Either way it's only a private draft, which you read on the site
-before you publish it. Stdlib only. A privacy model also reads each
+`auto` on. Nothing is public until you say so: at the keyboard, to your agent,
+or on the site. Stdlib only. A privacy model also reads each
 session, on this machine, once `commontraces model install` has added it.
 """
 from __future__ import annotations
@@ -39,7 +39,7 @@ import urllib.error
 import urllib.request
 import zlib
 
-__version__ = "0.4.5"
+__version__ = "0.4.6"
 
 # ---------------------------------------------------------------------------
 # Redaction rules. The server serves these as /rules.json and the browser
@@ -275,7 +275,7 @@ class Redactor:
         """Replace what a secret scanner found, wherever it stands in a trace's text: in
         the middle of a longer string too, since a key with something stuck to it is
         still the key."""
-        todo = sorted({v for v in values if not self.unsafe_value(v)}, key=lambda v: (-len(v), v))
+        todo = sorted({v for v in values if v}, key=lambda v: (-len(v), v))
         rows, fields = _text_fields(text)
         texts = [f[2] for f in fields]
         changed = False
@@ -1219,17 +1219,20 @@ def gitleaks_ready() -> tuple[bool, str]:
         return False, str(e)
 
 
-def gitleaks_view(text: str) -> tuple[str, list[int], list[str]]:
-    """(what gitleaks reads, the trace's row for each line of that, each field's text).
-    Every piece of text goes in after the name of the field it stood under, so a value
-    under "api_key" reads as something given to api_key, as it would in a file."""
+def gitleaks_view(text: str) -> tuple[str, list[int], list[str], list[str]]:
+    """(what gitleaks reads, the trace's row for each line of that, each field's text,
+    and for each line the name that was put in front of it). Every piece of text goes
+    in after the name of the field it stood under, so a value under "api_key" reads as
+    something given to api_key, as it would in a file."""
     rows, fields = _text_fields(text)
-    out, row_of = [], []
+    out, row_of, lead = [], [], []
     for i, path, t in fields:
         key = next((k for k in reversed(path) if isinstance(k, str)), "")
         out.append(f"{key}: {t}" if key else t)
-        row_of += [i + 1] * (t.count("\n") + 1) if rows is not None else range(len(row_of) + 1, len(row_of) + t.count("\n") + 2)
-    return "\n".join(out), row_of, [f[2] for f in fields]
+        more = t.count("\n")
+        row_of += [i + 1] * (more + 1) if rows is not None else range(len(row_of) + 1, len(row_of) + more + 2)
+        lead += [f"{key}: " if key else ""] + [""] * more
+    return "\n".join(out), row_of, [f[2] for f in fields], lead
 
 
 def _gitleaks_token(line: str, hit: dict, first: bool) -> str:
@@ -1261,15 +1264,25 @@ def _gitleaks_value(rule: str, value: str) -> str:
     return value
 
 
+# A placeholder cut in two, like "/home/[USER_": taking that out would leave half of one behind.
+_HALF_PLACEHOLDER = re.compile(r"\[[A-Z][A-Z_]*\d*$|^[A-Z_]*_\d+\]")
+
+
 def gitleaks_hits(text: str) -> list[dict]:
-    """[{rule, value, line}] for each thing gitleaks flags in a trace's text. value is
-    the text as it stands in the trace, and line is the trace's row. Raises
-    RuntimeError when gitleaks isn't here or stops with an error."""
+    """[{rule, value, line, replace}] for each thing gitleaks flags in a trace's text.
+    gitleaks runs as it ships, with every one of its rules, and nothing it flags is
+    dropped here, except a finding that is only placeholders: that secret is already gone.
+
+    value is the text as it stands in the trace, and line is the trace's row. replace
+    says whether the cli can take the value out everywhere by itself. It can't when the
+    value is under 6 characters (that would cut into ordinary words) or can't be found
+    in the text as gitleaks gave it. Those stay, and block the upload until a person
+    has edited the file. Raises RuntimeError when gitleaks isn't here or stops with an error."""
     import subprocess
     exe = gitleaks_bin()
     if not exe:
         raise RuntimeError("gitleaks isn't on this machine")
-    view, row_of, texts = gitleaks_view(text)
+    view, row_of, texts, lead = gitleaks_view(text)
     if not view.strip():
         return []
     cmd = [exe, "stdin", "--no-banner", "--exit-code", "0", "--log-level", "error", "--ignore-gitleaks-allow",
@@ -1291,24 +1304,31 @@ def gitleaks_hits(text: str) -> list[dict]:
         n = int(h.get("StartLine") or 1)
         rule = str(h.get("RuleID") or "gitleaks")
         value = _gitleaks_value(rule, h.get("Secret") or "")
-        if not value or not any(value in t for t in texts):  # found after decoding: take what stands there
+        here = lambda v: bool(v) and any(v in t for t in texts)  # noqa: E731
+        if not here(value) and 0 < n <= len(lead) and lead[n - 1]:
+            # It starts in the name that was put in front of the text: the rest is the trace's own.
+            for k in range(len(lead[n - 1]), 0, -1):
+                if value.startswith(lead[n - 1][-k:]) and here(value[k:]):
+                    value = value[k:]
+                    break
+        if not here(value):  # found after decoding: take what stands there
             lines = lines or view.split("\n")
-            value = _gitleaks_token(lines[n - 1], h, n == 1) if 0 < n <= len(lines) else ""
-        # Only what is in a field's own text can be taken out. The name put before it
-        # is there for gitleaks to read, and a placeholder is a secret already gone.
-        if len(value) < 6 or Redactor.unsafe_value(value) or not any(value in t for t in texts):
-            continue
+            token = _gitleaks_token(lines[n - 1], h, n == 1) if 0 < n <= len(lines) else ""
+            value = token if here(token) else value
+        if value and not re.sub(r"[\W_]+", "", PLACEHOLDER.sub("", value)):
+            continue  # nothing but placeholders: the secret that stood there is already gone
         row = row_of[n - 1] if 0 < n <= len(row_of) else 1
         if (rule, value, row) not in seen:
             seen.add((rule, value, row))
-            out.append({"rule": rule, "value": value, "line": row})
+            out.append({"rule": rule, "value": value, "line": row,
+                        "replace": len(value) >= 6 and here(value) and not _HALF_PLACEHOLDER.search(value)})
     return out
 
 
 def gitleaks_step(red, text: str) -> tuple[str, dict]:
     """The pass after the rules. Returns the text with what gitleaks found replaced,
     and a report: whether it ran, how many values it took out, and the rows where it
-    still finds something (none, unless a value can't be replaced)."""
+    still finds something. Those rows keep the session from being uploaded."""
     info = {"name": "gitleaks", "version": GITLEAKS, "ran": False}
     ok, why = gitleaks_ready()
     if not ok:
@@ -1317,9 +1337,10 @@ def gitleaks_step(red, text: str) -> tuple[str, dict]:
     try:
         for _ in range(3):  # taking one value out can leave another showing; three rounds is plenty
             left = gitleaks_hits(text)
-            if not left:
-                break
-            text = red.apply_secrets(text, [h["value"] for h in left], "gitleaks")
+            todo = [h["value"] for h in left if h["replace"]]
+            if not todo:
+                break  # nothing found, or only what a person has to take out
+            text = red.apply_secrets(text, todo, "gitleaks")
         else:
             left = gitleaks_hits(text)
     except RuntimeError as e:
@@ -2983,15 +3004,16 @@ def prep(path: str, use_model: bool | None = None, images: bool | None = None) -
 
 
 # ---------------------------------------------------------------------------
-# Privacy check. A local guess at how likely a session is to hold company or
-# personal information its owner wouldn't want public. The redaction rules
-# replace keys and emails; this looks for what they can't replace: a private
-# repo, internal hostnames, links to work tools, "confidential", personal
-# matters. It reads the session and the project's .git/config. The only thing
-# it asks the network is whether the project's repo page is public, and
-# COMMONTRACES_OFFLINE=1 turns that off.
+# Privacy check. What someone should know about a session before they share
+# it. The redaction rules replace keys and emails; this looks for what they
+# can't replace: a private repo, internal hostnames, links to work tools,
+# "confidential", personal matters. It gives no score. It says what it saw,
+# and it holds a session back when the session ran in, or touched files in, a
+# repo that isn't public. It reads the session and the project's .git/config.
+# The only thing it asks the network is whether the project's repo page is
+# public, and COMMONTRACES_OFFLINE=1 turns that off.
 # ---------------------------------------------------------------------------
-CHECK_VERSION = 7  # bump when the check changes, so cached results are redone
+CHECK_VERSION = 8  # bump when the check changes, so cached results are redone
 FREE_MAIL = {"gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "yahoo.com", "icloud.com",
              "me.com", "proton.me", "protonmail.com", "fastmail.com", "aol.com", "gmx.com", "hey.com", "qq.com",
              "163.com", "users.noreply.github.com", "noreply.github.com", "github.com", "anthropic.com", "openai.com",
@@ -3000,22 +3022,22 @@ PUBLIC_GIT = {"github.com", "gitlab.com", "bitbucket.org", "codeberg.org", "git.
 # Folder names that suggest work: whole names like ~/work, and parts of names like acme-internal.
 WORK_FOLDERS = {"work", "company", "corp", "employer", "client", "clients", "customer", "customers", "job"}
 WORK_FOLDER_PARTS = {"internal", "proprietary", "confidential", "private", "nda"}
-# (id, kind, weight, where, what to tell the user, pattern). "typed" patterns only read
+# (id, kind, the word for it in a list, where, what to tell the user, pattern). "typed" patterns only read
 # what the person typed, where words like "the client" mean people and not code.
 PRIVACY_SIGNALS = [
-    ("marked", "company", 3, "any", "text marked confidential",
+    ("marked", "company", "confidential", "any", "text marked confidential",
      r"(?i)\b(?:(?:strictly|highly|company|business) confidential|confidential (?:and|&) proprietary|"
      r"proprietary (?:and|&) confidential|internal use only|do not (?:distribute|redistribute|share externally)|"
      r"not for (?:public |external )?(?:distribution|release)|trade secrets?|attorney[- ]client)\b"),
-    ("said", "company", 3, "typed", "you called something confidential",
+    ("said", "company", "confidential", "typed", "you called something confidential",
      r"(?i)\b(?:confidential|proprietary|internal[ -]only|under (?:an? )?nda|not public yet|embargo(?:ed)?)\b"),
-    ("internal_host", "company", 3, "any", "internal hostnames",
+    ("internal_host", "company", "intranet", "any", "internal hostnames",
      r"(?i)(?:\b(?:https?|wss?|ssh|s?ftp|postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?|amqps?|ldaps?)://(?:[^\s/@\"'<>]*@)?"
      r"[a-z0-9][a-z0-9.\-]*\.(?:internal|corp|intranet|lan|local|home|private)\b"
      r"|\b(?:[a-z0-9][a-z0-9\-]*\.)+(?:corp|intranet)\b(?![(\[=])"
      r"|\b(?:[a-z0-9][a-z0-9\-]*\.){2,}internal\b(?![(\[=])"
      r"|\b[a-z0-9][a-z0-9.\-]*\.svc\.cluster\.local\b)"),
-    ("work_tools", "company", 2, "any", "links to work tools",
+    ("work_tools", "company", "work links", "any", "links to work tools",
      r"(?i)\b(?!(?:api|hooks|app|www|status|files|edgeapi|docs|developer|support|community|help|example|your[a-z\-]*|"
      r"my[a-z\-]*|acme|company|workspace|team|tenant|foo|test)\.)[a-z0-9\-]+\."
      r"(?:atlassian\.net|slack\.com|sharepoint\.com|zendesk\.com|okta\.com|my\.salesforce\.com|lightning\.force\.com|"
@@ -3023,28 +3045,28 @@ PRIVACY_SIGNALS = [
      r"|\b(?:linear\.app/[a-z0-9\-]+/(?:issue|team|project)|app\.asana\.com/\d|dev\.azure\.com/[a-z0-9\-]+|"
      r"docs\.google\.com/(?:document|spreadsheets|presentation)/d/|drive\.google\.com/(?:file|drive)/|"
      r"(?:www\.)?notion\.so/[a-z0-9\-]+/|(?:www\.)?figma\.com/(?:file|design)/)"),
-    ("cloud", "company", 2, "any", "cloud account ids",
+    ("cloud", "company", "cloud ids", "any", "cloud account ids",
      r"\barn:aws[a-z\-]*:[a-z0-9\-]*:[a-z0-9\-]*:(?!123456789012|000000000000|111122223333)\d{12}:"
      r"|/subscriptions/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/resourceGroups/"),
-    ("customers", "company", 2, "typed", "talk of customers or production data",
+    ("customers", "company", "customers", "typed", "talk of customers or production data",
      r"(?i)\bour (?:customers?|clients?)\b|\b(?:customer|client)(?:'s)? (?:data|list|records|names|emails|contracts?)\b"
      r"|\b(?:prod|production) (?:data|database|db)\b|\bstatement of work\b"),
-    ("employer", "company", 2, "typed", "talk of your employer",
+    ("employer", "company", "employer", "typed", "talk of your employer",
      r"(?i)\bmy (?:employer|company|boss|manager|coworkers?|colleagues?|job)\b|\bat my work\b|\bour internal\b|"
      r"\bwork (?:laptop|account|email|repo)\b|\bcompany policy\b"),
-    ("money", "personal", 3, "typed", "personal finances",
+    ("money", "personal", "finances", "typed", "personal finances",
      r"(?i)\b(?:my (?:bank|salary|pay ?stub|tax(?:es| return)|mortgage|rent|loan|debt|credit (?:score|card)|"
      r"brokerage|net worth|401k|pension)|bank account number|routing number)\b"),
-    ("health", "personal", 3, "typed", "health details",
+    ("health", "personal", "health", "typed", "health details",
      r"(?i)\bmy (?:doctor|therapist|psychiatrist|medication|meds|diagnosis|symptoms|surgery|prescription|"
      r"medical (?:records?|history)|blood test|health insurance)\b|\bI was diagnosed\b"),
-    ("family", "personal", 2, "typed", "family or legal matters",
+    ("family", "personal", "family", "typed", "family or legal matters",
      r"(?i)\bmy (?:wife|husband|girlfriend|boyfriend|partner|ex|kids?|son|daughter|mom|dad|mother|father|landlord|"
      r"lawyer|divorce|custody|lawsuit|visa|immigration|lease)\b"),
-    ("ids", "personal", 3, "typed", "ID numbers",
+    ("ids", "personal", "id numbers", "typed", "ID numbers",
      r"(?i)\b(?:passport (?:no|number)|social security number|my (?:ssn|sin|passport)|driver'?s licen[cs]e number)\b"),
 ]
-_PRIVACY_RX = [(i, k, w, wh, d, re.compile(p)) for i, k, w, wh, d, p in PRIVACY_SIGNALS]
+_PRIVACY_RX = [(i, k, tag, wh, d, re.compile(p)) for i, k, tag, wh, d, p in PRIVACY_SIGNALS]
 _EMAIL = re.compile(r"(?<![\w.+\-/])([A-Za-z0-9][A-Za-z0-9._%+\-]{0,63})@([A-Za-z0-9.\-]{1,190}\.([A-Za-z]{2,24}))\b(?![(\[])")
 # Only endings real addresses use, so `x@np.linalg.pinv` and `icon@2x.png` aren't read as email.
 _MAIL_TLDS = set("com org net edu gov mil io ai co dev app tech cloud xyz me info biz us uk ca au nz ie de fr es it nl be ch "
@@ -3189,17 +3211,23 @@ def repo_public(host: str, path: str, cache: dict | None = None) -> bool | None:
 
 def privacy_check(text: str, folder: str | None = None, cache: dict | None = None, local: bool = False,
                   repos: list | None = None, pictures: int | None = None) -> dict:
-    """Rate a session (its converted text, before redaction) for company and personal
-    information. Returns {"level": low|medium|high, "score", "reasons": [{"kind", "why"}]}.
-    local says the text's paths are this machine's, so the repos they point into are
-    rated too; repos names those repos instead, for a cleaned file whose paths are
-    already redacted. The site passes none of these: it never looks at its own disk."""
-    reasons, score = [], 0
+    """What to know about a session (its converted text, before redaction) before it
+    is shared. Returns {"held": why or None, "reasons": [{"kind", "tag", "why"}]}.
 
-    def add(kind, weight, why):
-        nonlocal score
-        score += weight
-        reasons.append({"kind": kind, "why": why})
+    Each reason is one thing that was seen: why says it in a sentence, tag in a word
+    or two for a list. There is no score. held is set when the session ran in, or
+    touched files in, a repo that isn't public: the cli doesn't share that session
+    unless it's told to (--force).
+
+    local says the text's paths are this machine's, so the repos they point into are
+    looked at too; repos names those repos instead, for a cleaned file whose paths are
+    already redacted. The site passes none of these: it never looks at its own disk."""
+    reasons, held = [], []
+
+    def add(kind, tag, why, hold=False):
+        reasons.append({"kind": kind, "tag": tag, "why": why})
+        if hold:
+            held.append(why)
 
     def some(found):  # two examples, shortest first, so the reason says what to look for
         found = sorted(set(found), key=lambda s: (len(s), s))
@@ -3212,47 +3240,46 @@ def privacy_check(text: str, folder: str | None = None, cache: dict | None = Non
         name = f"{host}/{path}"
         if host not in PUBLIC_GIT:
             if "." in host:
-                add("company", 5, (f"it touches files in {touched} (a repo on {host})" if touched else f"it ran in a repo on {host}")
-                    + ", which isn't a public git host")
+                add("company", "private repo", (f"it touches files in {touched} (a repo on {host})" if touched
+                                                else f"it ran in a repo on {host}") + ", which isn't a public git host", hold=True)
             return
         did = f"it touches files in {touched} ({name})" if touched else f"it ran in {name}"
         public = repo_public(host, path, cache)
         if public is False:
-            add("company", 5, f"{did}, which isn't a public repo")
+            add("company", "private repo", f"{did}, which isn't a public repo", hold=True)
         elif public is None and not repo["licensed"]:
-            add("company", 2, f"{did}, which has no license file: check that the repo is public")
+            add("company", "check repo", f"{did}, which has no license file: check that the repo is public")
     repo = git_repo(folder)
     rate_repo(repo)
     names = [n for n in re.split(r"[\\/]+", (folder or "").lower()) if n]
     words = (set(names) & WORK_FOLDERS) | ({w for n in names for w in re.split(r"[^a-z]+", n)} & WORK_FOLDER_PARTS)
     if words:
-        add("company", 2, f"the folder name says {sorted(words)[0]} ({short_dir(folder)})")
+        add("company", "work folder", f"the folder name says {sorted(words)[0]} ({short_dir(folder)})")
     typed, everything = _trace_texts(text)
     everything = everything[:8_000_000]
     if repos is None and local:  # on the machine the session ran on: other repos it read or changed files in
         repos = [r["root"] for r in touched_repos(everything, skip=repo["root"] if repo else None)]
     for root in (repos or [])[:6]:
         rate_repo(git_repo(root), short_dir(root))
-    for sid, kind, weight, wh, desc, rx in _PRIVACY_RX:
+    for sid, kind, tag, wh, desc, rx in _PRIVACY_RX:
         found = [m.group(0) for m in rx.finditer(typed if wh == "typed" else everything)]
         if sid == "internal_host":
             found = [re.sub(r"^[a-z+]+://(?:[^@/]*@)?", "", f, flags=re.I).lower() for f in found]
             found = [f for f in found if not f.endswith(("ec2.internal", "compute.internal"))]
         if found:
-            add(kind, weight, f"{desc} ({some(found)})" if wh == "any" else f"{desc} (\"{some(x.lower() for x in found)}\")")
+            add(kind, tag, f"{desc} ({some(found)})" if wh == "any" else f"{desc} (\"{some(x.lower() for x in found)}\")")
     domains = set()
     for user, dom, tld in _EMAIL.findall(typed):  # the ones you typed; the agent's are mostly test data
         dom = dom.lower()
         if tld.lower() in _MAIL_TLDS and user not in _MAIL_USERS and dom not in FREE_MAIL and not dom.endswith(EXAMPLE_DOMAINS):
             domains.add(dom)
     if domains:
-        add("company", 2, f"you typed an email address at {some(domains)}")
+        add("company", "work email", f"you typed an email address at {some(domains)}")
     pics = count_pictures(text) if pictures is None else pictures  # the list reads sessions without their pictures
-    if pics:  # a screenshot can show anything, and no rule reads one: never low until someone has looked
-        add("pictures", 2, f"it has {pics} picture{'' if pics == 1 else 's'}, and nothing reads a picture for you: "
+    if pics:  # a screenshot can show anything, and no rule reads one: it needs someone to look
+        add("pictures", "pictures", f"it has {pics} picture{'' if pics == 1 else 's'}, and nothing reads a picture for you: "
                            f"look at {'it' if pics == 1 else 'each one'} before you share it")
-    level = "high" if score >= 5 else "medium" if score >= 2 else "low"
-    return {"level": level, "score": score, "reasons": reasons}
+    return {"held": held[0] if held else None, "reasons": reasons}
 
 
 # ---------------------------------------------------------------------------
@@ -3354,7 +3381,7 @@ def _summary_text(path: str) -> tuple[str, str, int, int]:
 
 
 def session_info(path: str, check: bool = True, cache: dict | None = None) -> dict:
-    """Folder, first message and privacy level for one session, cached by size and time."""
+    """Folder, first message and what the privacy check saw for one session, cached by size and time."""
     try:
         st = os.stat(path.partition("#")[0] if "#" in path and not os.path.exists(path) else path)
         stamp = f"{CHECK_VERSION}:{st.st_size}:{int(st.st_mtime)}"
@@ -3371,8 +3398,8 @@ def session_info(path: str, check: bool = True, cache: dict | None = None) -> di
                         privacy=privacy_check(text, info["folder"], cache, local=True, pictures=pics))
             info["turns"] = _turns(text)  # for the reminder
         except (ValueError, OSError, sqlite3.Error, KeyError, TypeError) as e:
-            info.update(first="", messages=0, privacy={"level": "unknown", "score": 0,
-                                                        "reasons": [{"kind": "error", "why": f"couldn't read it: {e}"}]})
+            info.update(first="", messages=0, privacy={"held": None, "reasons": [
+                {"kind": "error", "tag": "unreadable", "why": f"couldn't read it: {e}"}]})
     if cache is not None:
         cache[key] = info
     return info
@@ -3431,14 +3458,14 @@ def agent_matches(harness: str, name: str) -> bool:
 
 
 def sessions(include_sub: bool = False, limit: int | None = 50, check: bool = True, all_folders: bool = False, *,
-             folders=None, since: float | None = None, until: float | None = None, agents=None, levels=None,
+             folders=None, since: float | None = None, until: float | None = None, agents=None, clear: bool = False,
              progress=None) -> list[dict]:
-    """Sessions on this machine, newest first, with folder and privacy level, after
-    the include and exclude folders are applied. Numbers match `commontraces list`.
+    """Sessions on this machine, newest first, with folder and what the privacy check
+    saw, after the include and exclude folders are applied. Numbers match `commontraces list`.
 
-    folders, since, until, agents and levels narrow it: sessions that ran in one of
+    folders, since, until, agents and clear narrow it: sessions that ran in one of
     these folders (or below), were last active in that time, came from one of these
-    agents, and were rated one of these privacy levels. progress(n) is called before
+    agents, and (clear) that the check saw nothing in. progress(n) is called before
     each privacy check, which is the slow part on a first run."""
     cfg = load_config()
     cache = load_cache()
@@ -3464,13 +3491,13 @@ def sessions(include_sub: bool = False, limit: int | None = 50, check: bool = Tr
                 continue
             if want and not (info["folder"] and any(folder_matches(info["folder"], w) for w in want)):
                 continue
-            if check or levels:
+            if check or clear:
                 checked += 1
                 if progress:
                     progress(checked)
                 info = session_info(p, check=True, cache=cache)
             too_big = (info.get("cleaned_bytes") or 0) > MAX_TEXT
-            if levels and _risk_word(info.get("privacy"), too_big) not in levels:
+            if clear and (too_big or not _clear(info.get("privacy"))):
                 continue
             out.append({"n": n, "harness": h, "path": p, "bytes": size, "folder": info.get("folder"),
                         "first": info.get("first", ""), "messages": info.get("messages"),
@@ -3648,18 +3675,15 @@ def need_token(site: str, arg: str | None) -> str:
 
 
 def upload_draft(site: str, token: str, content: str, title: str, notes: str = "", outcome: str = "unsure",
-                 privacy: str | None = None, anonymous: bool = False, auto: bool = False) -> dict:
+                 anonymous: bool = False, auto: bool = False) -> dict:
     """Save a private draft. With a bucket, the file goes straight to it and only the
-    metadata goes to the site. privacy is the check's rating, one word, so the draft's
-    page shows the same one; the reasons name folders and repos and aren't sent.
-    anonymous marks the draft to be published without your account on it. auto says
+    metadata goes to the site. What the privacy check saw names folders and repos, and
+    isn't sent. anonymous marks the draft to be published without your account on it. auto says
     nobody chose this session (`commontraces auto on`): the draft's page says so, and
     the site refuses it when earlier ones are going unread."""
     meta = {"title": title, "notes": notes, "outcome": outcome, "kind": "trace"}
     if auto:
         meta["auto"] = True
-    if privacy:
-        meta["privacy"] = privacy
     if anonymous:
         meta["anonymous"] = True
     data = content.encode("utf-8")
@@ -3838,7 +3862,7 @@ def record_upload(res: dict) -> None:
     """Keep a line on this machine for each upload, so you can always see what left it
     (`commontraces log`)."""
     line = {"time": int(time.time()), "session": res.get("source"), "draft": res.get("id"), "url": res.get("review_url"),
-            "title": res.get("title"), "privacy": (res.get("privacy") or {}).get("level"), "replaced": res.get("replaced"),
+            "title": res.get("title"), "published": res.get("url"), "replaced": res.get("replaced"),
             "model": res.get("model"), "pictures": res.get("images") or 0, "anonymous": bool(res.get("anonymous"))}
     try:
         dest = config_path().parent / "uploads.jsonl"
@@ -3953,19 +3977,19 @@ def _ask(q: str, default: str = "") -> str:
 MCP_TOOLS = [
     {"name": "list_sessions",
      "description": ("List coding-agent sessions on this machine, newest first, numbered for prepare_session. Each has "
-                     "its project folder, first message, and a local privacy check (low, medium or high likelihood of "
-                     "company or personal information, with reasons). The user's include and exclude folders apply."),
+                     "its project folder, first message, and what a local privacy check saw in it: a repo that isn't "
+                     "public, a work folder, pictures and the like, each with a reason. The user's include and exclude "
+                     "folders apply."),
      "inputSchema": {"type": "object", "properties": {
          "limit": {"type": "integer", "description": "how many to list (default 20, or 100 when you narrow it)"},
-         "by_folder": {"type": "boolean", "description": ("count the sessions by folder instead of listing them, with how each "
-                                                          "folder's were rated. Start here: it shows where the user's "
-                                                          "sessions are, so you can ask which ones they want to share")},
+         "by_folder": {"type": "boolean", "description": ("count the sessions by folder instead of listing them, with what "
+                                                          "the check saw in each folder's. Start here: it shows where the "
+                                                          "user's sessions are, so you can ask which ones they want to share")},
          "folder": {"type": "string", "description": "only sessions that ran in this folder or below"},
          "since": {"type": "string", "description": "only sessions active since then: 7d, 12h, yesterday, or 2026-12-01"},
          "until": {"type": "string", "description": "only sessions last active before then; a date includes that day"},
          "agent": {"type": "string", "description": "only this agent's sessions, e.g. codex or claude-code"},
-         "privacy": {"type": "string", "enum": ["low", "medium", "high"],
-                     "description": "only sessions the privacy check rated this"},
+         "clear": {"type": "boolean", "description": "only sessions the privacy check saw nothing in"},
          "include_subagents": {"type": "boolean"},
          "all_folders": {"type": "boolean", "description": "ignore the user's include and exclude folders"}}}},
     {"name": "prepare_session",
@@ -3981,7 +4005,7 @@ MCP_TOOLS = [
     {"name": "upload_draft",
      "description": ("Upload a .cleaned.jsonl file as a PRIVATE draft on the user's account and return its review link. "
                      "Only for a session the user agreed to share, and after you've read the file and found nothing "
-                     "private left in it. Drafts aren't public."),
+                     "private left in it. Drafts aren't public: publish_draft makes one public."),
      "inputSchema": {"type": "object", "required": ["path", "title"], "properties": {
          "path": {"type": "string"}, "title": {"type": "string", "description": "what the agent was asked to do"},
          "notes": {"type": "string", "description": "did it work, and where it went wrong"},
@@ -3989,11 +4013,13 @@ MCP_TOOLS = [
          "anonymous": {"type": "boolean", "description": ("mark the draft to be published without the user's account on "
                                                           "it. Only if the user asked for that: they can't delete it "
                                                           "once it's public")},
-         "force": {"type": "boolean", "description": ("upload even though the privacy check says high. Only if you read the "
-                                                      "file, removed what was private, and the user agreed")}}}},
+         "force": {"type": "boolean", "description": ("upload even though the privacy check saw something in the session. "
+                                                      "Only if you read the file, removed what was private, and the user "
+                                                      "agreed to share this one")}}}},
     {"name": "publish_draft",
-     "description": ("Make a draft PUBLIC: anyone can read and download it, and that can't be undone. Only call this when "
-                     "the user has looked at the draft and explicitly told you to publish it."),
+     "description": ("Make a draft PUBLIC: anyone can read and download it, and that can't be undone. Only for a session "
+                     "the user agreed to publish. Their yes to the list of sessions you proposed counts, if you told them "
+                     "the sessions would be published. Otherwise ask first."),
      "inputSchema": {"type": "object", "required": ["id"], "properties": {
          "id": {"type": "string", "description": "the draft's id, as upload_session gave it"},
          "anonymous": {"type": "boolean", "description": ("take the user's account off the trace as it goes public. Nobody "
@@ -4030,8 +4056,8 @@ def mcp_call(name: str, args: dict) -> str:
             flt["until"] = parse_when(str(args["until"]), end=True)
         if args.get("agent"):
             flt["agents"] = [str(args["agent"])]
-        if args.get("privacy"):
-            flt["levels"] = [str(args["privacy"])]
+        if args.get("clear"):
+            flt["clear"] = True
         if args.get("by_folder"):
             rows = sessions(bool(args.get("include_subagents")), None, all_folders=bool(args.get("all_folders")), **flt)
             return json.dumps(by_folder(rows, int(args.get("limit") or 40)), indent=1)
@@ -4055,8 +4081,9 @@ def mcp_call(name: str, args: dict) -> str:
         r["folder_allowed"] = folder_allowed(r["folder"])
         r.pop("text")
         r.pop("redacted")  # the original values stay out of an agent's context
-        r["next"] = ("Read the whole file at path. Fix anything private the rules missed by editing the file, "
-                     "tell the user what you found, and ask before calling upload_draft.")
+        r["next"] = ("Read the whole file at path, and fix anything private the rules missed by editing the file. If the "
+                     "user has agreed to publish this session, call upload_draft and then publish_draft. If they haven't, "
+                     "tell them what you found and ask first.")
         return json.dumps(r, indent=1)
     tok = token_of(site)
     if name == "login":
@@ -4084,8 +4111,8 @@ def mcp_call(name: str, args: dict) -> str:
                          interactive=False, out=lambda *_: None, anonymous=bool(args.get("anonymous")))
         if not res["uploaded"]:
             return "Not uploaded: " + res["stopped"].replace("run again with --force", "call again with force")
-        return (f"Saved as private draft {res['id']}. The user can read it and publish it at {res['review_url']}, "
-                f"or tell you to publish it. A draft that isn't published is deleted after {DRAFT_DAYS} days."
+        return (f"Saved as private draft {res['id']}. Publish it with publish_draft if the user agreed to that. If not, "
+                f"they can read it and publish it at {res['review_url']}. A draft that isn't published is deleted after {DRAFT_DAYS} days."
                 + (" It's set to be published anonymously." if res.get("anonymous") else ""))
     if name == "publish_draft":
         res = publish_draft(site, tok, trace_id(str(args["id"])) or args["id"], bool(args.get("anonymous")))
@@ -4143,8 +4170,20 @@ def serve_mcp() -> int:
     return 0
 
 
-def _risk_word(pv: dict | None, too_big: bool = False) -> str:
-    return "too big" if too_big else (pv or {}).get("level", "?")
+def _clear(pv: dict | None) -> bool:
+    """The check looked at a session and saw nothing."""
+    return pv is not None and not pv.get("reasons")
+
+
+def _tag(pv: dict | None, too_big: bool = False) -> str:
+    """A word or two for a list: what the check saw in a session, or nothing."""
+    if too_big:
+        return "too big"
+    if pv is None:
+        return "?"  # not looked at
+    if pv.get("held"):
+        return "private repo"
+    return next((x.get("tag") or "" for x in pv.get("reasons") or []), "")
 
 
 def by_folder(rows: list[dict], most: int | None = None) -> dict:
@@ -4153,15 +4192,20 @@ def by_folder(rows: list[dict], most: int | None = None) -> dict:
     With `most`, only that many folders are given, and the rest are counted."""
     groups: dict = {}
     for r in rows:
-        g = groups.setdefault(r["folder"] or "", {"folder": r["folder"], "sessions": 0, "low": 0, "medium": 0, "high": 0,
-                                                  "too_big": 0, "last_active": r["modified"],
+        g = groups.setdefault(r["folder"] or "", {"folder": r["folder"], "sessions": 0, "clear": 0, "held": 0, "too_big": 0,
+                                                  "seen": {}, "last_active": r["modified"],
                                                   "latest": re.sub(r"\s+", " ", r["first"] or "")[:80]})
         g["sessions"] += 1
-        word = _risk_word(r["privacy"], r.get("too_big")).replace(" ", "_")
-        if word in g:
-            g[word] += 1
+        pv = r["privacy"]
+        if r.get("too_big"):
+            g["too_big"] += 1
+        elif pv is not None:  # clear: the check saw nothing. held: it ran in a repo that isn't public
+            g["clear"] += _clear(pv)
+            g["held"] += bool(pv.get("held"))
+            for tag in sorted({x.get("tag") or x.get("kind") or "" for x in pv.get("reasons") or []}):
+                g["seen"][tag] = g["seen"].get(tag, 0) + 1  # how many of the folder's sessions it saw each thing in
     folders = sorted(groups.values(), key=lambda g: (-g["sessions"], -g["last_active"]))
-    out = {k: sum(g[k] for g in folders) for k in ("sessions", "low", "medium", "high", "too_big")}
+    out = {k: sum(g[k] for g in folders) for k in ("sessions", "clear", "held", "too_big")}
     shown = folders[:most] if most else folders
     out.update(folders=shown, more_folders=len(folders) - len(shown), more_sessions=sum(g["sessions"] for g in folders[len(shown):]))
     return out
@@ -4170,11 +4214,11 @@ def by_folder(rows: list[dict], most: int | None = None) -> dict:
 def print_by_folder(s: dict) -> None:
     n, f = s["sessions"], len(s["folders"]) + s["more_folders"]
     print(f"{n} session{'' if n == 1 else 's'} in {f} folder{'' if f == 1 else 's'}. "
-          f"The privacy check rated {s['low']} low, {s['medium']} medium and {s['high']} high."
+          f"The privacy check saw nothing in {s['clear']}, and {s['held']} ran in a repo that isn't public."
           + (f" {s['too_big']} more {'is' if s['too_big'] == 1 else 'are'} too big for the site." if s["too_big"] else ""))
-    print(f"\n{'sessions':>8s}  {'low':>4s}  {'medium':>6s}  {'high':>4s}  {'last':>4s}  {'folder':34s}  newest session")
+    print(f"\n{'sessions':>8s}  {'clear':>5s}  {'private repo':>12s}  {'last':>4s}  {'folder':34s}  newest session")
     for g in s["folders"]:
-        print(f"{g['sessions']:>8d}  {g['low']:>4d}  {g['medium']:>6d}  {g['high']:>4d}  {_age(g['last_active']):>4s}  "
+        print(f"{g['sessions']:>8d}  {g['clear']:>5d}  {g['held']:>12d}  {_age(g['last_active']):>4s}  "
               f"{short_dir(g['folder'])[:34]:34s}  {g['latest'][:50]}")
     if s["more_folders"]:
         print(f"\n{s['more_folders']} more folder{'' if s['more_folders'] == 1 else 's'} hold{'s' if s['more_folders'] == 1 else ''} "
@@ -4184,7 +4228,7 @@ def print_by_folder(s: dict) -> None:
 
 def print_sessions(rows: list[dict]) -> None:
     for r in rows:
-        print(f"{r['n'] or '-':>4}  {_age(r['modified']):>4s}  {r['harness']:13s} {_risk_word(r['privacy'], r.get('too_big')):7s} "
+        print(f"{r['n'] or '-':>4}  {_age(r['modified']):>4s}  {r['harness']:13s} {_tag(r['privacy'], r.get('too_big')):12s} "
               f"{short_dir(r['folder'])[:34]:34s}  {(r['first'] or '')[:60]}")
 
 
@@ -4207,17 +4251,20 @@ def refusal(r: dict, force: bool = False) -> str | None:
 
 def upload_one(site: str, tok: str, target: str, *, title: str | None = None, notes: str = "", outcome: str = "unsure",
                yes: bool = False, force: bool = False, model: bool | None = None, include_sub: bool = False,
-               interactive: bool = True, out=print, anonymous: bool = False, only_low: bool = False,
-               auto: bool = False) -> dict:
-    """Clean, check and upload one session as a private draft. Returns a result dict.
+               interactive: bool = True, out=print, anonymous: bool = False, only_clear: bool = False,
+               auto: bool = False, publish: bool = False, seen_ok: bool = False) -> dict:
+    """Clean, check and upload one session as a private draft. With publish, make it
+    public right after. Returns a result dict.
 
-    only_low is for uploads nobody is watching (`commontraces auto on`): anything the
-    privacy check doesn't rate low is left for the person, and so is a session with pictures.
-
-    At the keyboard it asks more the riskier the session looks: nothing for low,
-    Y/n for medium, a typed yes for high. Scripts and agents must pass yes, and
-    force for high. It never uploads a file that still matches a secret rule,
-    is over the size limit, or comes from an excluded folder (without force)."""
+    A session the privacy check saw something in is left out until someone adds it.
+    At the keyboard it asks: Y/n, or a typed yes for a session from a repo that isn't
+    public. Scripts and agents must pass yes, and force for a session the check saw
+    anything in. seen_ok is for a session the person put back on the review screen,
+    where they saw what the check saw: it stands in for force, except for a repo that
+    isn't public. only_clear is for uploads nobody is watching (`commontraces auto on`):
+    a session the check saw anything in is left for the person. It never uploads a file that still shows a secret
+    to the rules or to gitleaks, is over the size limit, or comes from an excluded
+    folder (without force)."""
     if interactive and model is None:
         offer_model()
     r = prepare(target, model, include_sub)
@@ -4231,7 +4278,8 @@ def upload_one(site: str, tok: str, target: str, *, title: str | None = None, no
     out(f"Cleaned {r['messages']} messages ({r['harness']}). Replaced: "
         + (", ".join(f"{k} {v}" for k, v in sorted(r["replaced"].items())) or "nothing"))
     out(f"The cleaned copy is at {r['path']}")
-    out(f"Privacy check: {pv['level']}" + "".join(f"\n  - {x['why']}" for x in pv["reasons"]))
+    if pv["reasons"]:
+        out("Before you share it:" + "".join(f"\n  - {x['why']}" for x in pv["reasons"]))
     mo = r["model"]
     res["model"] = r["cleaned_by"]
     if mo and mo["ran"]:
@@ -4253,36 +4301,97 @@ def upload_one(site: str, tok: str, target: str, *, title: str | None = None, no
             + ". Look at each one. Delete a file to leave that picture out, or pass --no-images.")
     if refusal(r, force):
         return stop(refusal(r, force))
-    if only_low and pv["level"] != "low":
-        return stop(f"the privacy check says {pv['level']}, and only sessions it rates low are uploaded without you")
-    if only_low and r["images"]:
+    if only_clear and pv["reasons"]:
+        return stop(f"{pv['reasons'][0]['why']}, and a session like that isn't uploaded without you")
+    if only_clear and r["images"]:
         return stop("it has pictures, and nothing reads a picture for you")
     if not interactive:
-        if pv["level"] == "high" and not force:
-            return stop("the privacy check says high. Read the file and take out what's private; "
-                        "if the user agrees it's fine to share, run again with --force")
+        if pv["held"] and not force:
+            return stop(f"{pv['held']}. A session from a repo that isn't public is left out. "
+                        "If the user says this one is fine to share, run again with --force")
+        if pv["reasons"] and not (force or seen_ok):
+            return stop("the privacy check saw something in it: " + "; ".join(x["why"] for x in pv["reasons"])
+                        + ". A session like that is left out. If the user says this one is fine to share, run again with --force")
         if not yes:
-            return stop("read the file, then run again with --yes to upload it as a private draft")
-    elif pv["level"] == "high" and not force:
-        if _ask("This one looks likely to hold company or personal information. "
-                "Upload it as a private draft anyway? Type yes: ").lower() != "yes":
+            return stop("read the file, then run again with --yes to upload it" + (" and publish it" if publish else " as a private draft"))
+    elif pv["held"] and not force:
+        if _ask(f"{pv['held'][:1].upper() + pv['held'][1:]}. Upload it as a private draft anyway? Type yes: ").lower() != "yes":
             return stop("you said no")
-    elif pv["level"] == "medium" and not yes:
+    elif pv["reasons"] and not yes:
         if _ask("Upload it as a private draft? [Y/n] ", "y").lower() not in ("y", "yes"):
             return stop("you said no")
     title = title or (_ask(f"Title [{r['suggested_title']}]: ", r["suggested_title"]) if interactive else r["suggested_title"])
     if len((title or "").strip()) < 4:
         return stop("give it a title of a few words with --title")
-    d = upload_draft(site, tok, r["text"], title.strip()[:120], notes, outcome, privacy=pv["level"], anonymous=anonymous,
+    d = upload_draft(site, tok, r["text"], title.strip()[:120], notes, outcome, anonymous=anonymous,
                      **({"auto": True} if auto else {}))
     remind_uploaded(r["source"])
     res.update(uploaded=True, id=d["id"], review_url=d["review_url"], title=title.strip()[:120], anonymous=anonymous,
                turns=r["turns"], tokens=r["tokens"])
+    if publish:  # the draft is there either way: a publish that fails leaves it for the person
+        try:
+            res.update(published=True, url=publish_draft(site, tok, d["id"], anonymous)["url"])
+        except SiteError as e:
+            res["not_published"] = str(e)
     record_upload(res)
+    if res.get("url"):
+        out(f"Published: {res['url']}")
+        if anonymous:
+            out("It went up anonymously: it isn't tied to your account, and you can't delete it.")
+        return res
     out(f"Saved as private draft {d['id']}: {d['review_url']}")
+    if res.get("not_published"):
+        out(f"It wasn't published: {res['not_published']}")
     if anonymous:
         out("It's set to be published anonymously: once it's public it isn't tied to your account, and you can't delete it.")
     return res
+
+
+def ask_to_publish(site: str, tok: str, results: list[dict], say=print) -> None:
+    """At the keyboard, once drafts are saved: offer to publish them now, so nobody has
+    to open each one on the site. Only a typed yes publishes. Anything else leaves them
+    as drafts."""
+    drafts = [r for r in results if r.get("uploaded") and not r.get("url")]
+    if not drafts:
+        return
+    one, anon = len(drafts) == 1, [r for r in drafts if r.get("anonymous")]
+    q = (f"Publish {'it' if one else f'these {len(drafts)}'} now? {'It becomes' if one else 'They become'} public domain, "
+         "and copies people download can't be pulled back. ")
+    if anon:
+        q += (("It goes" if one else "They go" if len(anon) == len(drafts) else f"{len(anon)} of them go{'es' if len(anon) == 1 else ''}")
+              + f" up anonymously, so you can't delete {'it' if len(anon) == 1 else 'them'} later. ")
+    if _ask(q + f"Type yes to publish, or press enter to keep {'it as a private draft' if one else 'them as private drafts'}: "
+            ).lower() != "yes":
+        return
+    for r in drafts:
+        try:
+            r.update(published=True, url=publish_draft(site, tok, r["id"], bool(r.get("anonymous")))["url"])
+        except SiteError as e:
+            r["not_published"] = str(e)
+            say(f"Not published: draft {r['id']}: {e}")
+            if e.status == 429:  # the rest would get the same answer
+                break
+            continue
+        say(f"Published: {r['url']}")
+
+
+def after_words(results: list[dict]) -> str:
+    """What to say once uploads are done: thanks, what is public now, and what is still a draft."""
+    done = [r for r in results if r.get("uploaded")]
+    if not done:
+        return ""
+    pub, drafts = [r for r in done if r.get("url")], [str(r["id"]) for r in done if not r.get("url")]
+    out = [thanks(results)]
+    if pub and drafts:  # when all of them were published, each "Published:" line has said so
+        out.append(f"{len(pub)} {'is' if len(pub) == 1 else 'are'} public now.")
+    if drafts:
+        one = len(drafts) == 1
+        lead = (("It is a private draft" if one else "They are private drafts") + " for now") if not pub else \
+            f"{len(drafts)} {'is still a private draft' if one else 'are still private drafts'}"
+        out.append(f"{lead}. Publish {'it from its link' if one else 'them from their links'}, or with "
+                   f"`commontraces publish {' '.join(drafts[:3])}{' ...' if len(drafts) > 3 else ''}`. "
+                   f"A draft that isn't published is deleted after {DRAFT_DAYS} days.")
+    return "\n".join(out)
 
 
 def checking():
@@ -4349,11 +4458,15 @@ def _and(names: list[str]) -> str:
 
 def upload_batch(site: str, tok: str, rows: list[dict], *, interactive: bool, yes: bool = False, force: bool = False,
                  anonymous: bool = False, title: str | None = None, notes: str = "", outcome: str = "unsure",
-                 model: bool | None = None, say=print) -> list[dict]:
-    """Upload several sessions as private drafts. At the keyboard it shows them and asks
-    once, then titles each one with its first message. Sessions rated high are left out
-    unless force is set, and ones over the size limit always are: a batch is where it's
-    easiest to send something you didn't mean to. Returns one result for each row."""
+                 model: bool | None = None, say=print, publish: bool = False) -> list[dict]:
+    """Upload several sessions as private drafts, and with publish make each one public
+    right after. At the keyboard it shows them and asks once, titles each one with its
+    first message, and once the drafts are saved offers to publish them. Sessions the
+    privacy check saw something in are left out unless force is set, and ones over the
+    size limit always are: a batch is where it's easiest to send something you didn't
+    mean to. A row marked `picked` is one the person put through the review screen, so
+    what the check saw in it doesn't leave it out. Returns one result for each row."""
+    asks = interactive and not yes
     if interactive and model is None:
         offer_model()
     cache, (show, clear) = load_cache(), checking() if interactive else (None, lambda: None)
@@ -4370,17 +4483,20 @@ def upload_batch(site: str, tok: str, rows: list[dict], *, interactive: bool, ye
     for r in rows:
         if r.get("too_big"):
             skip[r["path"]] = f"it's over {MAX_TEXT // 2 ** 20} MB of text once cleaned, which is more than the site takes"
-        elif (r.get("privacy") or {}).get("level") == "high" and not force:
-            skip[r["path"]] = "the privacy check says high; upload it by itself if it's fine to share"
+        elif (r.get("privacy") or {}).get("held") and not force:
+            skip[r["path"]] = f"{r['privacy']['held']}; upload it by itself with --force if it's fine to share"
+        elif (r.get("privacy") or {}).get("reasons") and not force and not r.get("picked"):
+            skip[r["path"]] = (f"the privacy check saw something in it ({r['privacy']['reasons'][0]['why']}); "
+                               "upload it by itself if it's fine to share")
     todo = [r for r in rows if r["path"] not in skip]
     if interactive:
         print_sessions(rows)
         print()
-        high = [_name(r) for r in rows if r["path"] in skip and not r.get("too_big")]
+        seen = [_name(r) for r in rows if r["path"] in skip and not r.get("too_big")]
         big = [_name(r) for r in rows if r.get("too_big")]
-        if high:
-            print(f"Leaving out {_and(high)}: rated high. `commontraces check {high[0]}` says why, and "
-                  f"`commontraces upload {high[0]}` uploads one after asking you.")
+        if seen:
+            print(f"Leaving out {_and(seen)}: the privacy check saw something in {'it' if len(seen) == 1 else 'them'}. "
+                  f"`commontraces check {seen[0]}` says what, and `commontraces upload {seen[0]}` uploads one after asking you.")
         if big:
             print(f"Leaving out {_and(big)}: over {MAX_TEXT // 2 ** 20} MB of text once cleaned.")
         if not todo:
@@ -4406,7 +4522,7 @@ def upload_batch(site: str, tok: str, rows: list[dict], *, interactive: bool, ye
                 # A row from the review screen names the copy that was cleaned there, and the title it was given.
                 res = upload_one(site, tok, r.get("cleaned") or r["path"], title=r.get("title") or title, notes=notes,
                                  outcome=outcome, yes=yes, force=force, model=model, include_sub=True, interactive=False,
-                                 out=lambda *_: None, anonymous=anonymous)
+                                 out=lambda *_: None, anonymous=anonymous, publish=publish, seen_ok=bool(r.get("picked")))
             except SiteError as e:
                 res = {"source": r["path"], "uploaded": False, "stopped": str(e), "status": e.status}
                 if e.status == 429:  # the site's hourly limit: the rest would only get the same answer
@@ -4414,24 +4530,24 @@ def upload_batch(site: str, tok: str, rows: list[dict], *, interactive: bool, ye
             except (ValueError, OSError, SystemExit) as e:  # one bad session doesn't stop the rest
                 res = {"source": r["path"], "uploaded": False, "stopped": str(e)}
         results.append(res)
-        say(f"{_name(r):>4}  " + (f"draft {res['id']}  {res['review_url']}  {res['title'][:50]}" if res.get("uploaded")
-                                 else f"not uploaded: {res['stopped']}"))
-    done = [str(x["id"]) for x in results if x.get("uploaded")]
+        say(f"{_name(r):>4}  " + (f"published  {res['url']}  {res['title'][:50]}" if res.get("url")
+                                 else f"draft {res['id']}  {res['review_url']}  {res['title'][:50]}"
+                                 + (f"  (not published: {res['not_published']})" if res.get("not_published") else "")
+                                 if res.get("uploaded") else f"not uploaded: {res['stopped']}"))
     if full:
         say(f"\nThe site stopped taking uploads for now, with {untried} still to go. Run the same command again "
             "later: it skips what's already there.")
-    if done:
-        one = len(done) == 1
-        say(f"\n{thanks(results)}\n{'It is a private draft' if one else 'They are private drafts'} for now. Publish "
-            f"{'it from its link' if one else 'them from their links'}, or with `commontraces publish "
-            f"{' '.join(done[:3])}{' ...' if len(done) > 3 else ''}`. A draft that isn't published is deleted after {DRAFT_DAYS} days.")
+    if asks:
+        ask_to_publish(site, tok, results, say)
+    if any(x.get("uploaded") for x in results):
+        say("\n" + after_words(results))
     return results
 
 
 # ---------------------------------------------------------------------------
 # TUI: `commontraces` on its own. A list of sessions, and a short list of things
 # to do with it, all named at the foot of the screen: move, change page, select
-# a session, select the page, select them all, review and upload, quit.
+# a session, select the page, select them all, review and publish, quit.
 # ---------------------------------------------------------------------------
 TUI_TITLE = "commontraces: choose the sessions to share, then press enter"
 TUI_ABOUT = "Nothing leaves this machine until you've reviewed it on the next screen."
@@ -4504,11 +4620,17 @@ def _wrap(pairs: list[tuple[str, str]], width: int) -> list[list[tuple[str, str]
 # A bar on every row shows how far its cleaning is. Then two ways on: upload the cleaned
 # copies as private drafts, or write a list of them for your agent to check first.
 REVIEW_TITLE = "Review before anything is uploaded"
-REVIEW_ABOUT = "Cleaned on this machine. Uploads are private drafts until you publish them."
+REVIEW_ABOUT = "Cleaned on this machine. Publish from here, or save private drafts to read on the site first."
 REVIEW_NO_MODEL = "The privacy model isn't installed, so names and addresses won't be replaced."
 REVIEW_BUSY = "Still cleaning. Wait for every row to finish."
-REVIEW_NO_ENTER = "Press u to upload drafts, or e to export a list for your agent."
-REVIEW_NONE = "Nothing to upload or export."
+REVIEW_NO_ENTER = "Press p to publish, d to save private drafts, or e to export a list for your agent."
+REVIEW_NONE = "Nothing to publish, save or export."
+
+
+def review_confirm(n: int) -> str:
+    """What the review asks before it publishes: this is the step that can't be taken back."""
+    return (f"Publish {'this session' if n == 1 else f'these {n} sessions'}? {'It becomes' if n == 1 else 'They become'} "
+            "public domain, and copies people download can't be pulled back. Press y to publish.")
 TITLE_SHORT = "Use at least 4 characters."
 
 
@@ -4566,9 +4688,11 @@ def clean_items(items: list[dict], include_sub: bool, stop, kept: dict) -> None:
         finally:
             PROGRESS_TO = None
         why = refusal(res)
-        if not why and res["privacy"]["level"] == "high":
-            why = f"the privacy check says high. To share it anyway, run `commontraces upload {_name(it['row'])}`, which asks first"
+        if not why and res["privacy"]["held"]:
+            why = f"{res['privacy']['held']}. To share it anyway, run `commontraces upload {_name(it['row'])}`, which asks first"
         it.update(state="done", frac=1.0, res=res, why=why, title=it["title"] or res["suggested_title"])
+        if not why and res["privacy"]["reasons"]:  # the check saw something: it starts left out, and space puts it back
+            it.update(out=True, noted=True)
         kept[it["key"]] = it
 
 
@@ -4589,18 +4713,24 @@ def review_keys(items: list[dict], st: dict, utf: bool = True) -> list[tuple[str
         return [("enter", "save"), ("esc", "cancel")]
     cur = items[st["cur"]] if items else None
     n = review_count(items)
+    if st.get("confirm"):
+        return [("y", f"publish ({n})"), ("any other key", "go back")]
     return [("↑ ↓" if utf else "up/down", "move"), ("space", "put back" if cur and cur["out"] else "leave out"), ("r", "rename"),
-            ("u", f"upload drafts ({n})"), ("e", f"export for your agent ({n})"), ("q", "back")]
+            ("p", f"publish ({n})"), ("d", f"save as drafts ({n})"), ("e", f"export for your agent ({n})"), ("q", "back")]
 
 
 def review_key(key: str, items: list[dict], st: dict) -> str | None:
     """One key on the review. st is {"cur": the row the cursor is on, "msg": a line to show,
-    "edit": the title being typed, or None}. Returns "upload", "export" or "back" when the
-    review is done with, and None otherwise."""
+    "edit": the title being typed, or None, "confirm": whether p was pressed and the
+    review is waiting for a y}. Returns "publish", "drafts", "export" or "back" when
+    the review is done with, and None otherwise."""
     st["msg"] = ""
     if not items:
         return "back"
     it = items[st["cur"]]
+    if st.get("confirm"):  # p was pressed: only y publishes, and any other key goes back
+        st["confirm"] = False
+        return "publish" if key == "y" and review_ready(items) else None
     if st.get("edit") is not None:  # typing a title: every key is text, but for these
         if key == "esc":
             st["edit"] = None
@@ -4626,16 +4756,19 @@ def review_key(key: str, items: list[dict], st: dict) -> str | None:
             st["msg"] = "Can't include it: " + (it["why"] or it["error"] or "")
         else:
             it["out"] = not it["out"]
+            it["noted"] = False  # from here on it's the person's own choice
     elif key == "r":
         st["edit"] = it["title"] or (it["row"].get("first") or "")[:80]
-    elif key in ("u", "e"):
+    elif key in ("p", "d", "e"):
         if busy:
             st["msg"] = REVIEW_BUSY
         elif not review_ready(items):
             st["msg"] = REVIEW_NONE
+        elif key == "p":  # the one step that can't be taken back: ask once more
+            st["confirm"], st["msg"] = True, review_confirm(len(review_ready(items)))
         else:
-            return "upload" if key == "u" else "export"
-    elif key == "enter":  # enter got you here; a second one by habit shouldn't upload anything
+            return "drafts" if key == "d" else "export"
+    elif key == "enter":  # enter got you here; a second one by habit shouldn't send anything
         st["msg"] = REVIEW_BUSY if busy else REVIEW_NO_ENTER
     return None
 
@@ -4676,10 +4809,13 @@ def review_detail(it: dict) -> list[str]:
     if not res:
         return lines + ["Waiting to be cleaned." if it["state"] == "waiting" else "Being cleaned now."]
     pv = res["privacy"]
-    lines.append(f"Rated {pv['level']}" + (": " + "; ".join(x["why"] for x in pv["reasons"]) if pv["reasons"] else "") + ".")
+    if pv["reasons"] and not pv["held"]:  # what holds a session back is said below
+        lines.append("The privacy check saw: " + "; ".join(x["why"] for x in pv["reasons"]) + ".")
     lines.append(replaced_words(res))
     if it["why"]:
         lines.append("It can't go up from here: " + it["why"] + ".")
+    elif it["out"] and it.get("noted"):
+        lines.append("It's left out for that reason. Press space to put it back. The cleaned copy: " + short_dir(res["path"]))
     else:
         lines.append(("You left it out. " if it["out"] else "") + "The cleaned copy: " + short_dir(res["path"]))
     return lines
@@ -4708,13 +4844,13 @@ def _foot(scr, lines: list[list[tuple[str, str]]]) -> None:
 
 
 def review_screen(scr, items: list[dict], include_sub: bool, kept: dict) -> str:
-    """Show the review until a key ends it. Returns "upload", "export" or "back"."""
+    """Show the review until a key ends it. Returns "publish", "drafts", "export" or "back"."""
     import curses
     import threading
     stop = threading.Event()
     worker = threading.Thread(target=clean_items, args=(items, include_sub, stop, kept), daemon=True)
     worker.start()
-    st, utf = {"cur": 0, "msg": "", "edit": None}, _utf()
+    st, utf = {"cur": 0, "msg": "", "edit": None, "confirm": False}, _utf()
     try:
         no_model = not model_ready()
     except Exception:
@@ -4722,7 +4858,6 @@ def review_screen(scr, items: list[dict], include_sub: bool, kept: dict) -> str:
     curses.use_default_colors()
     for i, c in enumerate((curses.COLOR_GREEN, curses.COLOR_YELLOW, curses.COLOR_RED), 1):
         curses.init_pair(i, c, -1)
-    color = {"low": 1, "medium": 2, "high": 3}
     special = {curses.KEY_UP: "up", curses.KEY_DOWN: "down", curses.KEY_ENTER: "enter", curses.KEY_BACKSPACE: "backspace"}
     scr.timeout(120)  # the bars move while nothing is pressed
     try:
@@ -4735,13 +4870,13 @@ def review_screen(scr, items: list[dict], include_sub: bool, kept: dict) -> str:
             body = max(1, h - 4 - (len(detail) + 1 if detail else 0) - 2 - len(foot) - (1 if h >= 16 else 0))
             top = st["cur"] // body * body
             cells = 12 if w >= 90 else 6
-            wide = max(12, w - cells - 42)  # what the other columns leave of the line, for the title
+            wide = max(12, w - cells - 46)  # what the other columns leave of the line, for the title
             scr.erase()
             _put(scr, 0, 1, REVIEW_TITLE, curses.A_BOLD)
             _put(scr, 1, 1, REVIEW_ABOUT, curses.A_DIM)
             if no_model:
                 _put(scr, 2, 1, REVIEW_NO_MODEL, curses.A_BOLD)
-            _put(scr, 3, 1, f"{'':3s} {'#':>4s}  {'title':{wide}s} {'privacy':8s} {'replaced':>8s}  cleaning", curses.A_DIM)
+            _put(scr, 3, 1, f"{'':3s} {'#':>4s}  {'title':{wide}s} {'note':12s} {'replaced':>8s}  cleaning", curses.A_DIM)
             for k, it in enumerate(items[top:top + body]):
                 y, r, res = 4 + k, it["row"], it["res"]
                 on = top + k == st["cur"]
@@ -4751,13 +4886,14 @@ def review_screen(scr, items: list[dict], include_sub: bool, kept: dict) -> str:
                 title = st["edit"] if on and st["edit"] is not None else (it["title"] or (r.get("first") or ""))
                 if len(title) > wide:
                     title = title[:wide - 1] + ("…" if utf else ">")
-                lvl = res["privacy"]["level"] if res else ""
+                tag = _tag(res["privacy"]) if res else ""
+                hue = 3 if res and res["privacy"]["held"] else 2 if tag else 0  # red for a repo that isn't public
                 n = sum(res["replaced"].values()) if res else ""
                 state = {"waiting": "waiting", "done": "done", "failed": "failed"}.get(it["state"]) or \
                     (f"{int(it['frac'] * 100):3d}%" if it["frac"] else "reading")
                 _put(scr, y, 1, f"{mark} {_name(r):>4s}  {title:{wide}s} ", attr)
-                _put(scr, y, 1 + 3 + 1 + 4 + 2 + wide + 1, f"{lvl:8s}", attr | curses.color_pair(color.get(lvl, 0)))
-                _put(scr, y, 1 + 3 + 1 + 4 + 2 + wide + 1 + 8, f" {n!s:>8s}  {bar(it['frac'], cells, utf)} {state:7s}", attr)
+                _put(scr, y, 1 + 3 + 1 + 4 + 2 + wide + 1, f"{tag[:12]:12s}", attr | curses.color_pair(hue))
+                _put(scr, y, 1 + 3 + 1 + 4 + 2 + wide + 1 + 12, f" {n!s:>8s}  {bar(it['frac'], cells, utf)} {state:7s}", attr)
             y = 4 + min(body, len(items)) + 1
             for line in detail:
                 _put(scr, y, 1, line, curses.A_DIM if line.startswith("Session") else 0)
@@ -4798,11 +4934,11 @@ def review_screen(scr, items: list[dict], include_sub: bool, kept: dict) -> str:
 
 
 def agent_check_prompt(site: str, listed: str) -> str:
-    """What to paste into an agent so it checks the sessions the review cleaned, before any go up."""
+    """What to paste into an agent so it checks the sessions the review cleaned, and publishes the ones that pass."""
     host = site[len("https://"):] if site.startswith("https://") else site
     return (f"Check the coding-agent sessions listed in {listed} for anything personal, confidential or otherwise sensitive, "
-            f"using the installed commontraces CLI. Read {host}/skill.md first. Upload the ones with no issues to {host} "
-            "as private drafts, and tell me about the rest.")
+            f"using the installed commontraces CLI. Read {host}/skill.md first. Publish the ones with no issues on {host}, "
+            "and tell me about the rest.")
 
 
 def export_for_agent(site: str, items: list[dict], say=print) -> str:
@@ -4810,19 +4946,24 @@ def export_for_agent(site: str, items: list[dict], say=print) -> str:
     it. Returns the list's path. Nothing is uploaded."""
     import shlex
     ready = review_ready(items)
+    one = len(ready) == 1
     lines = ["# Sessions to check before they are shared on " + site, "",
-             f"`commontraces` cleaned these {len(ready)} on this machine on {time.strftime('%Y-%m-%d')}. None has been uploaded.",
-             "The user picked them, and saw how each was rated. For each one, follow step 4 of skill.md: read the cleaned copy and the review file",
-             "beside it, and take out anything private that's left. Upload it with the command given here once nothing",
-             "private is left in it. If you can't be sure of that, leave it out and tell the user why.", ""]
+             f"`commontraces` cleaned {'this one' if one else f'these {len(ready)}'} on this machine on {time.strftime('%Y-%m-%d')}. "
+             f"{'It has not' if one else 'None has'} been uploaded.",
+             f"The user picked {'it and asked for it' if one else 'them and asked for them'} to be published. For each one, follow step 4 of",
+             "skill.md: read the cleaned copy and the review file beside it, and take out anything private that's left. Publish it",
+             "with the command given here once nothing private is left in it. If you can't be sure of that, leave it out and tell",
+             "the user why.", ""]
     for i, it in enumerate(ready, 1):
         res, pv = it["res"], it["res"]["privacy"]
+        seen = [f"- the privacy check saw: {'; '.join(x['why'] for x in pv['reasons'])}. The user saw this and picked the session anyway"
+                ] if pv["reasons"] else []
         lines += [f"## {i}. {it['title']}", "",
                   f"- cleaned copy: {res['path']}"] + ([f"- review file: {res['review']}"] if res.get("review") else []) + \
                  ([f"- pictures: {res['image_dir']}"] if res.get("image_dir") else []) + \
-                 [f"- privacy check: {pv['level']}" + (" (" + "; ".join(x["why"] for x in pv["reasons"]) + ")" if pv["reasons"] else ""),
-                  "- r" + replaced_words(res)[1:],
-                  f"- upload: commontraces upload {shlex.quote(res['path'])} --yes --json --title {shlex.quote(it['title'])}", ""]
+                 seen + ["- " + replaced_words(res)[:1].lower() + replaced_words(res)[1:],
+                         f"- publish: commontraces upload {shlex.quote(res['path'])} --publish --yes --json "
+                         + ("--force " if pv["reasons"] else "") + f"--title {shlex.quote(it['title'])}", ""]
     dest = str(cache_dir() / f"to-check-{time.strftime('%Y%m%d-%H%M%S')}.md")
     fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -4849,7 +4990,7 @@ def tui(site: str, include_sub: bool = False) -> int:
         curses.use_default_colors()
         for i, c in enumerate((curses.COLOR_GREEN, curses.COLOR_YELLOW, curses.COLOR_RED), 1):
             curses.init_pair(i, c, -1)
-        color, utf = {"low": 1, "medium": 2, "high": 3}, _utf()
+        utf = _utf()
         names = {curses.KEY_UP: "up", ord("k"): "up", curses.KEY_DOWN: "down", ord("j"): "down",
                  curses.KEY_LEFT: "left", curses.KEY_PPAGE: "left", curses.KEY_RIGHT: "right", curses.KEY_NPAGE: "right",
                  ord(" "): "space", ord("p"): "p", ord("a"): "a", 10: "enter", 13: "enter", curses.KEY_ENTER: "enter",
@@ -4870,19 +5011,21 @@ def tui(site: str, include_sub: bool = False) -> int:
             scr.addnstr(0, 1, TUI_TITLE, w - 2, curses.A_BOLD)
             scr.addnstr(1, 1, TUI_ABOUT, w - 2, curses.A_DIM)
             if rows:
-                scr.addnstr(3, 1, f"{'':3s} {'#':>4s} {'age':>4s}  {'agent':12s} {'privacy':7s}  {'folder':28s} first message", w - 2, curses.A_DIM)
+                scr.addnstr(3, 1, f"{'':3s} {'#':>4s} {'age':>4s}  {'agent':12s} {'note':12s}  {'folder':24s} first message", w - 2, curses.A_DIM)
             for k, r in enumerate(rows[top:top + body]):
                 y, i = 4 + k, top + k
                 if y >= h:
                     break
                 mark = "[x]" if r["path"] in st["picked"] else "[ ]"
-                lvl = _risk_word(r.get("privacy"), r.get("too_big")) if r.get("privacy") else ("…" if utf else "...")
+                pv = r.get("privacy")
+                tag = _tag(pv, r.get("too_big")) if pv else ("…" if utf else "...")
+                hue = 3 if pv and (pv.get("held") or r.get("too_big")) else 2 if pv and tag else 0
                 attr = curses.A_REVERSE if i == st["cur"] else 0
                 scr.addnstr(y, 1, f"{mark} {r['n']:4d} {_age(r['modified']):>4s}  {r['harness'][:12]:12s} ", w - 2, attr)
-                if 29 < w - 1:  # the rating in its colour, then the rest of the row
-                    scr.addnstr(y, 29, f"{lvl:7s}", w - 30, attr | curses.color_pair(color.get(lvl, 0)))
-                if 36 < w - 1:
-                    scr.addnstr(y, 36, f"  {short_dir(r['folder'])[:28]:28s} {(r.get('first') or '')}", w - 37, attr)
+                if 29 < w - 1:  # what the check saw, in colour, then the rest of the row
+                    scr.addnstr(y, 29, f"{tag[:12]:12s}", w - 30, attr | curses.color_pair(hue))
+                if 41 < w - 1:
+                    scr.addnstr(y, 41, f"  {short_dir(r['folder'])[:24]:24s} {(r.get('first') or '')}", w - 42, attr)
             if not rows:
                 scr.addnstr(3, 1, "No sessions found on this machine. Press q to quit.", w - 2)
             y = h - len(foot) - (2 if gaps == 3 else 1)
@@ -4895,7 +5038,7 @@ def tui(site: str, include_sub: bool = False) -> int:
                     scr.addnstr(y, w - 1 - len(right), right, len(right), curses.A_DIM)
             _foot(scr, foot)
             scr.refresh()
-            if pending:  # rate the rows on screen one at a time between key presses, so the list shows at once
+            if pending:  # look at the rows on screen one at a time between key presses, so the list shows at once
                 scr.timeout(0)
                 ch = scr.getch()
                 if ch == -1:
@@ -4929,8 +5072,9 @@ def tui(site: str, include_sub: bool = False) -> int:
             else:
                 tok = need_token(site, None)
                 print()
-                upload_batch(site, tok, [dict(it["row"], cleaned=it["res"]["path"], title=it["title"]) for it in review_ready(items)],
-                             interactive=False, yes=True)
+                upload_batch(site, tok, [dict(it["row"], cleaned=it["res"]["path"], title=it["title"], picked=True)
+                                         for it in review_ready(items)],
+                             interactive=False, yes=True, publish=what == "publish")
         except (SiteError, SystemExit, ValueError, OSError) as e:
             print(f"Not uploaded: {e}")
         st["picked"].clear()
@@ -5085,7 +5229,7 @@ def _remind_rate(path: str, memo: dict, cfg: dict, read: bool = True) -> dict:
         info = session_info(path, check=True, cache=memo)
         memo.pop(path, None)  # memo is only for what's known about repos
         fits = _remind_fits(info)
-        out["ok"] = fits and (info.get("privacy") or {}).get("level") == "low"
+        out["ok"] = fits and _clear(info.get("privacy"))
         if fits and _UNASKED:
             out.update(ok=None, need=sorted(_UNASKED))
     except Exception:  # a session this can't read isn't worth a line, or a second look
@@ -5166,7 +5310,7 @@ def _remind_line(now: float) -> tuple[str, list]:
         if stamp and full.get("stamp") == stamp and isinstance(full.get("privacy"), dict) and "turns" in full:
             # A normal run rated it, and that run could ask about its repo.
             folder = full.get("folder")
-            ok = full["privacy"].get("level") == "low" and _remind_fits(full)
+            ok = _clear(full["privacy"]) and _remind_fits(full)
         else:
             mine = seen.get(p) if isinstance(seen.get(p), dict) else {}
             again = mine.get("stamp") != stamp  # new, or it has changed
@@ -5546,7 +5690,7 @@ def _spawn(args: list[str]) -> bool:
 # private drafts. Nothing is ever published this way.
 #
 # It is as careful as an upload can be with nobody watching. Only sessions the
-# privacy check rates low after a full look, which may ask whether a repo is
+# privacy check sees nothing in after a full look, which may ask whether a repo is
 # public (the hook's own look may not). Never one with a picture, one from a
 # folder you don't share from, or one that still matches a secret rule. The
 # site stops it when 20 drafts are waiting or two weeks of them went unopened,
@@ -5660,7 +5804,7 @@ def auto_run() -> int:
                     au["retry"] = now + 86400
                 elif wait(stop):
                     au["retry"] = now + 3600
-                if not wait(stop):  # uploaded, or left for you: not rated low after all, a secret left, too slow
+                if not wait(stop):  # uploaded, or left for you: the check saw something after all, a secret left, too slow
                     au["tried"][p] = now
                     if p in au["queue"]:
                         au["queue"].remove(p)
@@ -5674,7 +5818,7 @@ def auto_run() -> int:
 
 def auto_about(site: str) -> str:
     text = ("With this on, each time you start Claude Code, Codex or Antigravity, finished sessions from the last two weeks "
-            'that the privacy check rates "low", its safest rating, are cleaned on this machine and uploaded as private '
+            "that the privacy check sees nothing in are cleaned on this machine and uploaded as private "
             "drafts in the background, at most five per start.\n"
             f"Nothing is published. Only you can see a draft: you read it at {site}/account#drafts and publish it if you "
             f"choose, and a draft you leave is deleted after {DRAFT_DAYS} days.\n"
@@ -5922,7 +6066,7 @@ def main(argv=None):
     ap.add_argument("--site", help=f"default {DEFAULT_SITE}, or COMMONTRACES_SITE")
     sub = ap.add_subparsers(dest="cmd")
     J = {"action": "store_true", "help": "print JSON, never prompt (for scripts and agents)"}
-    sub.add_parser("tui", help="select sessions, review them cleaned, and upload them, with the keyboard (the default)")
+    sub.add_parser("tui", help="select sessions, review them cleaned, and publish them, with the keyboard (the default)")
     lg = sub.add_parser("login", help="log this machine in (works over ssh: you approve a code in any browser)")
     lg.add_argument("--json", action="store_true", help="print the link and code as JSON and return at once; "
                                                         "the next command finishes the login once you've approved it")
@@ -5936,9 +6080,8 @@ def main(argv=None):
         x.add_argument("--until", metavar="WHEN", help="only sessions last active before then; a date includes that day")
         x.add_argument("--agent", action="append", metavar="NAME",
                        help="only this agent's sessions, like codex or claude-code. Repeat for more")
-        x.add_argument("--privacy", action="append", choices=["low", "medium", "high"], metavar="LEVEL",
-                       help="only sessions the privacy check rated low, medium or high. Repeat for more")
-    ls = sub.add_parser("list", help="sessions on this machine, newest first, with a privacy check")
+        x.add_argument("--clear", action="store_true", help="only sessions the privacy check saw nothing in")
+    ls = sub.add_parser("list", help="sessions on this machine, newest first, with what the privacy check saw in each")
     narrow(ls)
     ls.add_argument("--all", action="store_true", help="include subagent runs")
     ls.add_argument("--all-folders", action="store_true", help="ignore your include and exclude folders")
@@ -5947,7 +6090,7 @@ def main(argv=None):
                     help="count the sessions by folder instead of listing them: where your sessions are, in a few lines")
     ls.add_argument("-n", type=int, help="how many to show (default 30, or every match when you narrow it; 40 folders with --by-folder)")
     ls.add_argument("--json", **J)
-    ck = sub.add_parser("check", help="the privacy check for one session, with its reasons and what gets replaced")
+    ck = sub.add_parser("check", help="what the privacy check saw in one session, and what gets replaced")
     ck.add_argument("target")
     ck.add_argument("--json", **J)
     p = sub.add_parser("prep", help="scrub one session into a file you can read, without uploading")
@@ -5958,7 +6101,7 @@ def main(argv=None):
     p.add_argument("-o", "--out", help="where to write the cleaned file (default: the commontraces cache folder)")
     p.add_argument("--no-images", action="store_true", help="leave the session's pictures out")
     p.add_argument("--json", **J)
-    u = sub.add_parser("upload", help="scrub, check and upload sessions as private drafts")
+    u = sub.add_parser("upload", help="clean sessions and upload them as private drafts, or publish them (--publish)")
     u.add_argument("targets", nargs="*", help="numbers from `list` (3, or 3-8 for a range), files, or .cleaned.jsonl "
                                               "files you edited; asks if left out")
     narrow(u)
@@ -5971,9 +6114,11 @@ def main(argv=None):
     u.add_argument("--no-model", action="store_true", help="clean with the rules only")
     u.add_argument("--no-images", action="store_true", help="leave the sessions' pictures out")
     u.add_argument("--all", action="store_true", help="count subagent runs, as `list --all` does")
-    u.add_argument("-y", "--yes", action="store_true", help="don't stop to ask before uploading the draft")
-    u.add_argument("--force", action="store_true", help="upload even if the privacy check says high or the folder is excluded")
-    u.add_argument("--publish", action="store_true", help="make it public right after (asks you to confirm)")
+    u.add_argument("-y", "--yes", action="store_true", help="don't stop to ask")
+    u.add_argument("--force", action="store_true",
+                   help="upload even if the privacy check saw something in the session or its folder is excluded")
+    u.add_argument("--publish", action="store_true",
+                   help="publish right after uploading: public for good. At the keyboard it asks first, unless --yes is there too")
     u.add_argument("--token")
     u.add_argument("--json", **J)
     pb = sub.add_parser("publish", help="make your drafts public")
@@ -6072,7 +6217,7 @@ def want_model(a) -> bool | None:
 
 
 def filters_of(a) -> dict:
-    """What --folder, --since, --until, --agent and --privacy ask for, as arguments for sessions()."""
+    """What --folder, --since, --until, --agent and --clear ask for, as arguments for sessions()."""
     f = {}
     if a.folder:
         f["folders"] = a.folder
@@ -6088,8 +6233,8 @@ def filters_of(a) -> dict:
             sys.exit(f"There's no agent called {name}. commontraces reads: {', '.join(known)}.")
     if a.agent:
         f["agents"] = a.agent
-    if a.privacy:
-        f["levels"] = a.privacy
+    if a.clear:
+        f["clear"] = True
     return f
 
 
@@ -6113,7 +6258,7 @@ def run(a, site: str) -> int:
                 print(json.dumps({"error": "not logged in", "status": 401}))
                 return 1
             try:
-                r = upload_one(site, tok, a.session, yes=True, interactive=False, out=lambda *x: None, only_low=True, auto=True)
+                r = upload_one(site, tok, a.session, yes=True, interactive=False, out=lambda *x: None, only_clear=True, auto=True)
                 print(json.dumps({"uploaded": bool(r.get("uploaded")), "id": r.get("id"), "stopped": r.get("stopped")}))
             except SiteError as e:
                 print(json.dumps({"error": str(e), "status": e.status}))
@@ -6254,8 +6399,8 @@ def run(a, site: str) -> int:
                   + ". Pass a file path to `commontraces upload` instead.")
             return 0
         print_sessions(rows)
-        print("\nprivacy: how likely a session is to hold company or personal information. "
-              "`commontraces check <n>` says why.")
+        if any(_tag(r.get("privacy"), r.get("too_big")) for r in rows):  # the column after the agent
+            print("\nThe note after the agent is what the privacy check saw. `commontraces check <n>` says more.")
         if any(r.get("too_big") for r in rows):
             print(f"too big: over {MAX_TEXT // 2 ** 20} MB of text once cleaned, which is more than the site takes.")
         return 0
@@ -6274,11 +6419,11 @@ def run(a, site: str) -> int:
             return 0
         pv = res["privacy"] or {}
         print(f"{path}\nfolder: {short_dir(res['folder'])}" + ("" if res["allowed"] else " (excluded)"))
-        print(f"privacy check: {pv.get('level')}")
+        print("privacy check:" + ("" if pv.get("reasons") else " it saw nothing. Still read the session before you share it."))
         for x in pv.get("reasons", []):
             print(f"  - {x['why']}")
-        if not pv.get("reasons"):
-            print("  nothing stood out. Still read it before you share it.")
+        if pv.get("reasons"):
+            print("  So it's left out until you add it: upload it by itself, and the cli asks first.")
         print("replaced with placeholders before it's uploaded:" + ("" if red else " nothing"))
         for line in replaced_lines(red):
             print("  " + line)
@@ -6376,7 +6521,8 @@ def run(a, site: str) -> int:
             print("  " + line)
         if r["secret_lines"]:
             print("still looks like a secret on lines:", r["secret_lines"])
-        print(f"privacy check: {pv['level']}" + "".join(f"\n  - {x['why']}" for x in pv["reasons"]))
+        if pv["reasons"]:
+            print("privacy check:" + "".join(f"\n  - {x['why']}" for x in pv["reasons"]))
         mo = r["model"]
         if mo and mo["ran"]:
             print(f"privacy model ({mo['name']}): replaced {mo['replaced']}, left in {len(mo['unsure'])} it wasn't sure of")
@@ -6437,11 +6583,14 @@ def run(a, site: str) -> int:
         tok = need_token(site, a.token) if interactive else (token_of(site, a.token) or sys.exit("not logged in; run `commontraces login`"))
         flt, targets = filters_of(a), expand_targets(a.targets)
         if flt and targets:
-            sys.exit("Name the sessions, or choose them with --folder, --since, --until, --agent and --privacy. Not both.")
+            sys.exit("Name the sessions, or choose them with --folder, --since, --until, --agent and --clear. Not both.")
         if not targets and not flt:
             if not interactive:
                 sys.exit("say which sessions: commontraces upload <numbers from `list`, or files>, or --since 7d")
             return tui(site, a.all)
+        # At the keyboard, publishing is asked about once the drafts are saved, so --publish
+        # alone changes nothing there. With --yes too, or from a script or an agent, it publishes.
+        publish = a.publish and (a.yes or not interactive)
         if flt or len(targets) > 1:  # several: show them, ask once
             if flt:
                 show, clear = (None, lambda: None) if as_json else checking()
@@ -6453,33 +6602,25 @@ def run(a, site: str) -> int:
                 print("[]" if as_json else "No sessions match.")
                 return 1
             results = upload_batch(site, tok, rows, interactive=interactive, yes=a.yes, force=a.force, anonymous=a.anonymous,
-                                   title=a.title, notes=a.notes, outcome=a.outcome, model=want_model(a), say=say)
+                                   title=a.title, notes=a.notes, outcome=a.outcome, model=want_model(a), say=say, publish=publish)
             if as_json:
                 print(json.dumps(results, indent=1))
-            return 0 if all(r.get("uploaded") or r.get("status") == 409 for r in results) else 1
+            return 0 if all((r.get("uploaded") and not r.get("not_published")) or r.get("status") == 409 for r in results) else 1
         try:
             r = upload_one(site, tok, targets[0], title=a.title, notes=a.notes, outcome=a.outcome, yes=a.yes, force=a.force,
-                           model=want_model(a), include_sub=a.all, interactive=interactive, out=say, anonymous=a.anonymous)
+                           model=want_model(a), include_sub=a.all, interactive=interactive, out=say, anonymous=a.anonymous,
+                           publish=publish)
         except (ValueError, OSError, SiteError) as e:
             r = {"source": targets[0], "uploaded": False, "stopped": str(e)}
         if r.get("stopped"):
             say(f"Not uploaded: {r['stopped']}")
-        if r.get("uploaded") and a.publish:
-            if interactive and _ask("Make it public now? Anyone can download it, and that can't be undone. "
-                                    + ("It goes up anonymously, so you can't delete it later. " if a.anonymous else "")
-                                    + "Type yes to publish: ").lower() == "yes":
-                r["url"] = publish_draft(site, tok, int(r["id"]), a.anonymous)["url"]
-                say(f"Published: {r['url']}")
-            elif not interactive:
-                say("Left as a draft: --publish needs you at the keyboard. Use `commontraces publish <id> --yes`.")
+        if interactive and not a.yes:
+            ask_to_publish(site, tok, [r], say)
         if as_json:
             print(json.dumps(r, indent=1))
         elif r.get("uploaded"):
-            print(thanks([r]))
-            if "url" not in r:
-                print("It is a private draft for now. Publish it from its link, or with `commontraces publish "
-                      f"{r['id']}`. A draft that isn't published is deleted after {DRAFT_DAYS} days.")
-        return 0 if r.get("uploaded") else 1
+            print(after_words([r]))
+        return 0 if r.get("uploaded") and not r.get("not_published") else 1
     return 1
 
 

@@ -462,7 +462,7 @@ def search(request: Request, q: str = "", p: int = 1):
 
 def load_item(c, iid: int, request: Request):
     it = c.execute(item_row_sql("i.id=?").replace(
-        "i.dead, i.user_id", "i.dead, i.user_id, i.notes, i.blob_key, i.cli_privacy, i.anonymous, i.n_images, i.prompts, i.auto, "
+        "i.dead, i.user_id", "i.dead, i.user_id, i.notes, i.blob_key, i.anonymous, i.n_images, i.prompts, i.auto, "
         "substr(i.search_text, 1, 300) as excerpt"), (iid,)).fetchone()
     if not it:
         raise HTTPException(404)
@@ -500,18 +500,14 @@ def item(request: Request, iid: int = Depends(item_ref)):
         comments = c.execute("""select c.*, u.name as by from comments c join users u on u.id=c.user_id
             where c.item_id=? and c.dead=0 order by c.created""", (iid,)).fetchall()
         draft = it["published"] is None
-        # On a draft, show its owner the same privacy check the cli runs. The site only has
-        # the cleaned text. The cli also knew the folder and the repo behind it, so when it
-        # rated the session higher, its rating is the one to show.
-        privacy = ct.privacy_check(content_of(it)) if draft and owner else None
-        levels = ("low", "medium", "high")
-        from_cli = bool(privacy) and it["cli_privacy"] in levels and levels.index(it["cli_privacy"]) > levels.index(privacy["level"])
-        if from_cli:
-            privacy = dict(privacy, level=it["cli_privacy"])
+        # On a draft, tell its owner what the cli's privacy check sees in the text: things
+        # to look for before they publish. The site only has the cleaned text. It knows
+        # nothing of the folder or the repo behind it, and it gives no rating.
+        seen = ct.privacy_check(content_of(it))["reasons"] if draft and owner else []
         if draft and owner:
             looked(c, me)
         return render(request, "item.html", c, it=it, src=trace_src(it), comments=comments, owner=owner,
-                      draft=draft, privacy=privacy, from_cli=from_cli, asked=asked_of(it) if draft and owner else [])
+                      draft=draft, seen=seen, asked=asked_of(it) if draft and owner else [])
 
 
 def index_lines(base: str = ""):
@@ -1488,7 +1484,8 @@ async def api_draft(request: Request):
             msg = (f"gitleaks still finds what look like secrets ({', '.join(sorted({h['rule'] for h in found}))}) on lines {lines}. "
                    "The cli takes these out from 0.4.5 on: run `commontraces update`, then clean the session again.")
             if d.get("show_secrets") is True:  # the upload page asks, so it can take them out of the text it holds
-                return JSONResponse({"error": msg, "secrets": [{"line": h["line"], "rule": h["rule"], "value": h["value"]} for h in found[:500]]},
+                return JSONResponse({"error": msg, "secrets": [{"line": h["line"], "rule": h["rule"], "value": h["value"], "replace": h["replace"]}
+                                                           for h in found[:500]]},
                                     status_code=422)
             raise HTTPException(422, msg)
         harness = model = prompts = None
@@ -1526,14 +1523,13 @@ async def api_draft(request: Request):
         key = f"drafts/{secrets.token_urlsafe(24)}.jsonl.gz"
         storage.put_text(store, key, content)
         # The cli's own rating of the session, one word. Its reasons name folders and repos, so they stay on that machine.
-        cli_privacy = d.get("privacy") if d.get("privacy") in ("low", "medium", "high") else None
         # A draft always belongs to an account, or nobody could read it. One marked anonymous
         # loses the account when it's published (see do_publish).
         new = c.execute("""insert into items(pid, user_id, kind, title, notes, outcome, harness, model, blob_key, bytes, search_text,
-            n_msgs, n_tools, sha, created, cli_privacy, anonymous, n_images, prompts, auto, n_turns, n_tokens)
-            values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) returning id, pid""",
+            n_msgs, n_tools, sha, created, anonymous, n_images, prompts, auto, n_turns, n_tokens)
+            values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) returning id, pid""",
             (dblib.new_pid(), u["id"], kind, title, str(d.get("notes") or "")[:4000], outcome, harness, model, key, len(content.encode()),
-             search_text.replace("\x00", ""), n_msgs, n_tools, sha, time.time(), cli_privacy,
+             search_text.replace("\x00", ""), n_msgs, n_tools, sha, time.time(),
              int(d.get("anonymous") is True), n_images, prompts, int(auto), n_turns, n_tokens)).fetchone()
         if auto and not u["auto_from"]:
             c.execute("update users set auto_from=? where id=?", (time.time(), u["id"]))

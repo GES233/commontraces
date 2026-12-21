@@ -266,7 +266,7 @@ json.dump(out, sys.stdout)
     assert r.json() == {"error": "gitleaks still finds what look like secrets (stand-in) on lines [1]. The cli takes these out "
                                  "from 0.4.5 on: run `commontraces update`, then clean the session again."}
     r = a.post("/api/draft", json=dict(body, show_secrets=True), headers={"X-CSRF": ca})
-    assert r.status_code == 422 and r.json()["secrets"] == [{"line": 1, "rule": "stand-in", "value": fake}]
+    assert r.status_code == 422 and r.json()["secrets"] == [{"line": 1, "rule": "stand-in", "value": fake, "replace": True}]
     r = a.post("/api/draft", json=dict(body, content=trace("the box wants [SECRET_1]"), show_secrets=True), headers={"X-CSRF": ca})
     assert r.status_code == 200, r.text  # with the value gone, it's a draft
     assert fake not in a.get(f"/item/{r.json()['id']}.jsonl").text
@@ -384,7 +384,19 @@ def test_install_files():
         # and both put the privacy model in by default, with a way to skip it
         assert "model install" in text and "COMMONTRACES_NO_MODEL" in text and "Installing the privacy model" in text
         assert "gitleaks install" in text  # and the secret scanner, so the first clean doesn't wait for it
-    assert "name: commontraces" in c.get("/skill.md").text
+    skill = c.get("/skill.md").text
+    assert "name: commontraces" in skill
+    # the agent publishes what the user agreed to, with the command the cli gives for it, and nothing is rated
+    assert "4. **Check and publish.**" in skill and "commontraces upload <path of the cleaned file> --publish --yes --json" in skill
+    assert "The user's yes in step 2 is what lets you publish" in skill and "--clear" in skill
+    for gone in ("rated", "--privacy", " low,", "medium", "no pattern for"):
+        assert gone not in skill, gone
+    faq = c.get("/faq").text
+    assert "then scans the result with its own default rules. The cli replaces what it flags, and stops the upload if it can't replace a match safely." in faq
+    assert "A session it saw something in is left out until you add it yourself." in faq
+    assert "If the privacy check saw something in the session, or its folder is excluded, leave that session out" in skill
+    for gone in ("rates each session", "--privacy", "safest rating", "no pattern for"):
+        assert gone not in faq, gone
     import io, zipfile
     w = c.get("/dl/" + A.WHEEL_NAME)
     z = zipfile.ZipFile(io.BytesIO(w.content))
@@ -561,16 +573,22 @@ def test_static_files_are_versioned():
     assert f"style.css?v={v}" in a.get("/item/999999").text          # the error page too
 
 
-def test_draft_page_keeps_the_clis_rating():
+def test_a_draft_page_says_what_to_look_for_and_gives_no_rating():
     a, ca = client("rated")
-    post = lambda extra, **kw: a.post("/api/draft", json={"title": "rated draft", "content": trace(extra), **kw}, headers={"X-CSRF": ca}).json()["id"]
-    plain, high, junk = post("r1"), post("r2", privacy="high"), post("r3", privacy={"level": "<b>"})
-    assert "Nothing stood out" in a.get(f"/item/{plain}").text and "Nothing stood out" in a.get(f"/item/{junk}").text
-    page = a.get(f"/item/{high}").text
-    assert '<b class="err">high</b>' in page and "commontraces check" in page and "Nothing stood out" not in page
-    a.post(f"/item/{high}/publish", data={"csrf": ca, "ack": "yes"})
-    with A.db() as c:                                           # the rating was for the draft page only
-        assert c.execute("select cli_privacy from items where pid=?", (high,)).fetchone()["cli_privacy"] is None
+    post = lambda extra, **kw: a.post("/api/draft", json={"title": "a draft to look at", "content": trace(extra), **kw}, headers={"X-CSRF": ca}).json()["id"]
+    # a cli from before 0.4.6 still sends its rating: the site takes the draft and keeps none of it
+    plain, old, junk = post("r1"), post("r2", privacy="high"), post("r3", privacy={"level": "<b>"})
+    for iid in (plain, old, junk):
+        page = a.get(f"/item/{iid}").text
+        assert "Privacy check" not in page and "Before you publish, look for" not in page and ">high<" not in page
+    with A.db() as c:
+        assert [r["cli_privacy"] for r in c.execute("select cli_privacy from items where pid in (?,?,?)", (plain, old, junk))] == [None] * 3
+    # what the check sees in the text is said in words, to the draft's owner only
+    said = post("this one is strictly confidential, r4")
+    page = html.unescape(a.get(f"/item/{said}").text)
+    assert "<p>Before you publish, look for:</p>" in page and "<li>text marked confidential (strictly confidential)</li>" in page
+    a.post(f"/item/{said}/publish", data={"csrf": ca, "ack": "yes"})
+    assert "Before you publish" not in a.get(f"/item/{said}").text
 
 
 def test_publish_anonymously():
@@ -816,7 +834,8 @@ def test_for_search_engines():
     assert 'closest("button.copy")' in anon.get("/static/copy.js").text
     assert "<p>You can ask your agent by pasting this into Claude Code, Codex, Pi, or any other:</p>" in front
     assert "<p>Or upload manually by running the TUI</p>" in front and "<pre>commontraces</pre>" in front
-    assert "then saved on our servers as a private draft. After you review and publish, the trace will be in the public domain." in front
+    assert "Each session you select is redacted on your machine. After you review and publish, the trace will be in the public domain." in front
+    assert "saved on our servers" not in front      # publishing from the cli needs no draft to open on the site
     was, A.PYPI_OK = A.PYPI_OK, True
     try:
         assert 'id="tab-uv"><pre>uv tool install commontraces && commontraces --site http://testserver login</pre>' in html.unescape(anon.get("/").text)
@@ -875,7 +894,7 @@ def test_pictures_come_with_a_trace_and_its_owner_can_leave_them_out():
     assert [x["type"] for x in m[0]["attachments"]] == ["image/png"] and m[2]["content"] == "[image 2]"
     page = a.get(f"/item/{iid}").text
     assert "Leave all 2 pictures out" in page and f'data-drop="/item/{iid}/pictures"' in page
-    assert "it has 2 pictures" in page                      # and the privacy check counts them: never low unseen
+    assert "it has 2 pictures" in page                      # and the privacy check counts them: someone has to look
     # only its owner, and only while it's a draft
     assert b.post(f"/item/{iid}/pictures", data={"csrf": cb, "n": "1"}).status_code == 404
     assert a.post(f"/item/{iid}/pictures", data={"csrf": ca, "n": "x"}).status_code == 400

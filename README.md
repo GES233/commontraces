@@ -16,19 +16,20 @@ The [FAQ](https://commontraces.org/faq#cleaning) has more on how we protect your
 ```sh
 curl -fsSL https://commontraces.org/install.sh | sh      # macOS, Linux. It logs you in: approve a code in any browser
 irm https://commontraces.org/install.ps1 | iex           # Windows PowerShell
-commontraces           # pick sessions with the keyboard and upload them as private drafts
+commontraces           # choose which sessions to share
 ```
 
-The installer uses [uv](https://docs.astral.sh/uv/) if you have it, and plain Python 3.9+ otherwise. With uv you can also run it without installing: `uvx --from https://commontraces.org/dl/commontraces-0.4.4-py3-none-any.whl commontraces`. You can also skip the cli and upload a file in the browser, where the same rules run on your computer before anything is sent.
+The installer uses [uv](https://docs.astral.sh/uv/) if you have it, and plain Python 3.9+ otherwise. With uv you can also run it without installing: `uvx commontraces`. You can also skip the cli and upload a file in the browser, where the same rules run on your computer before anything is sent.
 
 The cli updates itself, because an old copy has older rules for finding secrets. Once a day it asks the site which version it serves. If there's a newer one, it downloads the file and checks it against the hash from the site. It runs the new file once with the same Python before it replaces the old copy, in the background. A copy in a git checkout, or one you can't write to, doesn't update itself. `commontraces update off` stops it, and `commontraces update` does it when you say.
 
 ## What happens to a session
 
-1. **It's cleaned on your machine.** Rules replace keys, tokens, emails and the like. If you install the privacy model, it runs next, also on your machine, and replaces the names and addresses it's sure of. No session is sent to us or to any other service to be cleaned or checked.
+1. **It's cleaned on your machine.** Pattern rules replace keys, tokens, emails and the like, and gitleaks scans the result and replaces what it flags. If you install the privacy model, it runs next, also on your machine, and replaces the names and addresses it's sure of. No session is sent to us or to any other service to be cleaned or checked.
 2. **You review it, or your agent does.** The cli writes the cleaned file, and beside it a short file that says what was replaced and what the model wasn't sure about. Pictures are saved as files to look at too.
-3. **It's uploaded as a private draft.** Only you can see it. Your drafts page shows the first requests you typed in each session, so you can tell them apart. A draft you don't publish is deleted after 7 days.
-4. **You publish it.** From then on it's public domain, and copies people have downloaded can't be pulled back. It's never shown with your name, and you can publish it with no record that it was yours.
+3. **You publish it.** On the cli's review screen, press `p`, then `y` to confirm. An agent publishes the sessions you agreed to once it has read them. From then on the trace is public domain, and copies people have downloaded can't be pulled back. It's never shown with your name, and you can publish it with no record that it was yours.
+
+If you'd rather read a trace on the site first, save it as a private draft. Only you can see a draft, and one you don't publish is deleted after 7 days.
 
 Nothing is ever published by itself. Nothing is uploaded by itself either, unless you turn on [automatic drafts](#automatic-drafts).
 
@@ -40,19 +41,19 @@ Paste this into Claude Code, Codex or any other agent:
 Help me share my coding-agent sessions on commontraces.org, using the installed commontraces CLI. Read commontraces.org/skill.md first. Suggest which sessions to share, and wait for my answer before you clean or upload anything.
 ```
 
-You don't need to edit it. The agent shows where your sessions are and which ones it would share, then waits for your answer: say yes, or pick something else, such as one project or your open-source work. Cleaning runs on your machine. The agent reads each cleaned file and uploads it as a private draft if nothing private is left. Nothing is public until you publish it on the site.
+You don't need to edit it. The agent shows where your sessions are and which ones it would share, then waits for your answer: say yes, or pick something else, such as one project or your open-source work. Cleaning runs on your machine. The agent reads each cleaned file and publishes it if nothing private is left, then tells you which ones it left out. There's no second step on the site, unless you ask it for drafts to read first.
 
 ## Commands
 
 | | |
 |---|---|
-| `commontraces` | browse sessions, see each one's privacy check and what gets replaced, upload with `u` |
-| `commontraces list` | sessions on this machine, newest first, with folder and privacy check |
-| `commontraces check 3` | why session 3 looks private, or doesn't, and each value that gets replaced |
+| `commontraces` | browse sessions, see what the privacy check saw in each, then review and publish |
+| `commontraces list` | sessions on this machine, newest first, with folder and what the privacy check saw |
+| `commontraces check 3` | what the privacy check saw in session 3, and each value that gets replaced |
 | `commontraces prep 3` | write session 3's cleaned file without uploading, to read or edit |
 | `commontraces redact file "Acme Corp"` | replace a string everywhere in a cleaned file |
-| `commontraces upload 3` | clean, check and upload session 3 as a private draft |
-| `commontraces upload --since 7d` | upload several at once, by date, folder, agent or rating |
+| `commontraces upload 3` | clean, check and upload session 3 as a private draft, then ask whether to publish it |
+| `commontraces upload --since 7d` | several at once, by date, folder or agent |
 | `commontraces publish <id>` | make a draft public. The id is the end of its link |
 | `commontraces delete <id>` | delete a draft, or a trace you published under your account |
 | `commontraces log` | what this machine has uploaded |
@@ -60,11 +61,11 @@ You don't need to edit it. The agent shows where your sessions are and which one
 | `commontraces include ~/oss` | only share sessions from these folders |
 | `commontraces exclude ~/work` | never share sessions from these folders |
 | `commontraces remind on` | one line when you start an agent if finished sessions look safe to share |
-| `commontraces auto on` | upload finished sessions rated low as private drafts, without asking each time |
+| `commontraces auto on` | upload finished sessions the privacy check saw nothing in as private drafts, without asking each time |
 | `commontraces update off` | stop the cli from updating itself |
 | `commontraces mcp` | an MCP server over stdio, for agents that take one |
 
-Every command that agents use takes `--json` and then never prompts. `upload` stops without uploading when a secret is left or the trace is too big: 10 MB of text, or 25 MB with its pictures. It also stops when the session's folder is excluded or the privacy check says high, unless you pass `--force`.
+Every command that agents use takes `--json` and then never prompts. `upload` stops without uploading when a secret is left or the trace is too big: 10 MB of text, or 25 MB with its pictures. It also stops when the session's folder is excluded or the privacy check saw something in the session, unless you pass `--force`. `upload --publish --yes` publishes the trace instead of leaving a draft.
 
 ## Cleaning
 
@@ -72,14 +73,14 @@ Cleaning has three passes, and all of them run on your computer.
 
 **Rules.** Patterns replace API keys, tokens, private keys, cookies, passwords in URLs, emails, phone numbers, card numbers, public IPs and your username in file paths. Each value gets a placeholder like `[EMAIL_1]`, the same one every time it appears, so the trace still reads right.
 
-**gitleaks.** [gitleaks](https://github.com/gitleaks/gitleaks) is an open-source secret scanner (MIT). It catches credentials the rules have no pattern for, such as a password after `curl -u`, and the cli replaces what it finds. The cli downloads one fixed release (8.30.1, 8 MB) the first time it cleans a session and checks the download against a SHA-256 that ships with the cli. gitleaks runs locally on piped text and makes no network requests. The site runs the same release on every upload and refuses any upload it flags. Set `COMMONTRACES_GITLEAKS=off` to skip this pass; the cli says so when it didn't run.
+**gitleaks.** [gitleaks](https://github.com/gitleaks/gitleaks) is an open-source secret scanner (MIT). The cli runs it unmodified, with its default rules and no custom config, over what the pattern rules left, and replaces what it flags. If it flags something the cli can't replace safely (under 6 characters, or not found word for word), the upload stops and names the lines. The cli downloads one fixed release (8.30.1, 8 MB) the first time it cleans a session and checks the download against a SHA-256 that ships with the cli. gitleaks runs locally on piped text and makes no network requests. The site runs the same release on every upload and refuses any upload it flags. Set `COMMONTRACES_GITLEAKS=off` to skip this pass; the cli says so when it didn't run.
 
 **The privacy model.** We trained [jonathanli/commontraces-redactor](https://huggingface.co/jonathanli/commontraces-redactor) for coding-agent traces. It reads the session after the rules and replaces personal details it's sure of, such as names and addresses. The installer sets it up by default (set `COMMONTRACES_NO_MODEL=1` to skip). If you installed with `uv tool install` or `pip`, the cli installs it before your first upload. It takes about 300 MB of disk, and you can run `commontraces model install` at any time. It runs on a CPU. A 1 MB session took about 14 seconds on 4 cores of our test machine. The cli fetches one fixed version of the model, so a change to its repository doesn't change what runs on your machine. Without the model you get the rules alone, and the cli says so. `commontraces model use <hugging face repo or folder>` swaps in another token-classification model, saved for torch or as ONNX.
 
 **What it writes.** `commontraces prep 3` leaves these side by side:
 
 - `name.cleaned.jsonl`, the cleaned session. This is what gets uploaded.
-- `name.review.json`: what was replaced, why the privacy check rated the session as it did, and the text the model tagged but wasn't sure enough to replace, each with its line in the cleaned file.
+- `name.review.json`: what was replaced, what the privacy check saw in the session, and the text the model tagged but wasn't sure enough to replace, each with its line in the cleaned file.
 - `name.images/`, the session's pictures as files, if it has any.
 
 To take something else out, run `commontraces redact name.cleaned.jsonl "Acme Corp" --as COMPANY`, or edit the file. Then `commontraces upload name.cleaned.jsonl` sends it as it stands.
@@ -90,7 +91,7 @@ No pass recognizes a company or a project name, so you or your agent still need 
 
 Screenshots and other pictures in a session are kept with its trace: PNG, JPEG, GIF and WebP, up to 20 in a trace and 5 MB each. PDFs and other attached files are left out for now, with a note where each one stood.
 
-Nothing reads a picture for you. So a session with pictures is never rated low, and the cleaned file's pictures are plain files you can open. Delete one and it's left out of the upload, or pass `--no-images` to leave them all out. On the draft's page each picture has its own button to take it out.
+Nothing reads a picture for you. So the privacy check points out a session that has pictures, and the cleaned file's pictures are plain files you can open. Delete one and it's left out of the upload, or pass `--no-images` to leave them all out. On the draft's page each picture has its own button to take it out.
 
 ## Several at once
 
@@ -100,18 +101,18 @@ commontraces upload --since 7d                     # everything from the last 7 
 commontraces upload --since 2026-12-01 --until 2026-12-07
 commontraces upload --folder ~/oss/tool            # every session that ran in one project
 commontraces upload --folder . --since yesterday   # this project, since yesterday
-commontraces upload --agent codex --privacy low    # Codex sessions that were rated low
+commontraces upload --agent codex --since 2w       # Codex sessions from the last two weeks
 ```
 
 `list` takes the same options, so you can look first: `commontraces list --folder . --since 7d`. Add `--by-folder` to see where your sessions are, one line for each folder.
 
 - `--since` and `--until` go by when a session was last active. They take `12h`, `7d`, `2w`, `today`, `yesterday` or a date. A date in `--until` includes that day.
 - `--folder` takes the folders below it too.
-- `--folder`, `--agent` and `--privacy` can be repeated.
+- `--folder` and `--agent` can be repeated.
 
-A batch shows what matched and asks once, then titles each draft with the session's first message. Sessions rated high are left out, so upload those one at a time. Running the same command again skips what's already on the site. When you've read the drafts, publish them together: `commontraces publish <id> <id>`, with the ids it printed.
+A batch shows what matched and asks once before uploading, then titles each draft with the session's first message. It leaves out sessions the privacy check saw something in, so upload those one at a time. Running the same command again skips what's already on the site. When the drafts are saved it asks whether to publish them now. Type yes, or press enter to keep them as drafts and publish later with `commontraces publish <id> <id>`.
 
-`commontraces` on its own opens a list of your sessions. Select some and press enter to review them in a table while they are cleaned on your machine. Each row has a progress bar, the privacy rating and how many values were replaced, and you can rename a session or leave it out. Press `u` to upload private drafts, or `e` to write a list for your agent to check first, with a prompt to paste into it.
+`commontraces` on its own opens a list of your sessions. Select some and press enter to review them in a table while they are cleaned on your machine. Each row has a progress bar, what the privacy check saw and how many values were replaced, and you can rename a session or leave it out. A session the check saw something in starts left out, and space puts it back. Press `p` then `y` to publish, or `d` to save private drafts and read them on the site first. `e` writes a list for your agent to check and publish, with a prompt to paste into it.
 
 ## Reminders
 
@@ -121,9 +122,9 @@ A batch shows what matched and asks once, then titles each draft with the sessio
 
 Automatic uploads are off by default. `commontraces auto on` turns them on. From then on the cli can upload a private draft without asking you to pick that session. Nothing is published: only you can see a draft, and you publish the ones you choose.
 
-Each time you start Claude Code, Codex or Antigravity, finished sessions from the last two weeks that the privacy check rates "low", its safest rating, are queued. The cli cleans them on your machine in the background, with the rules and with the privacy model if you've installed it, and uploads at most five per start. What it takes and what it leaves:
+Each time you start Claude Code, Codex or Antigravity, finished sessions from the last two weeks that the privacy check saw nothing in are queued. The cli cleans them in the background on your machine and uploads at most five private drafts per start. What it takes and what it leaves:
 
-- sessions rated "low", finished for at least an hour, with at least three requests in them
+- sessions the privacy check saw nothing in, finished for at least an hour, with at least three requests in them
 - no session with pictures, since nothing reads a picture for you
 - nothing from a folder you've excluded, and nothing that still matches a secret rule after cleaning
 - nothing that takes more than ten minutes to clean, which is left for you to upload by hand
@@ -136,21 +137,19 @@ The site pauses automatic uploads when 20 drafts are waiting, or when you haven'
 
 A trace is never shown with your username. Your account still records which traces are yours, so that you can find them and delete them.
 
-To leave no link to your account, publish anonymously: tick the box on the draft's page, or pass `--anonymous` to `commontraces upload` or `commontraces publish`. An upload is still a private draft, and the draft still belongs to your account, because only you may read it. When it goes public, the site removes your account from it. After that it isn't in your list, and you can't delete it. Only an admin can.
+To leave no link to your account, publish anonymously: tick the box on the draft's page, or pass `--anonymous` to `commontraces upload` or `commontraces publish`. A draft still belongs to your account, because only you may read it. When the trace goes public, the site removes your account from it. After that it isn't in your list, and you can't delete it. Only an admin can.
 
 Your page counts what you've shared, for you alone: the number of traces, and the turns and tokens in the ones under your account. An anonymous trace adds one to the number of traces and nothing else. If its turns and tokens were added too, the totals could be matched against the public traces to work out which one was yours.
 
 ## The privacy check
 
-Cleaning replaces keys and names. It can't tell that a whole session is about your employer's code. So before anything is uploaded, each session is rated low, medium or high, with reasons. A high one isn't uploaded unless you insist.
+Cleaning replaces keys and names. It can't tell that a whole session is about your employer's code. So before anything is uploaded, the cli checks each session and tells you what it saw. A session it saw nothing in goes ahead. One it saw something in is left out until you add it yourself: put it back on the review screen, or upload it by itself. A script or an agent has to pass `--force`.
 
-The strongest signal is whether the session ran in a git repo that visitors can't see: a repo on a company's own git server, or a private one on GitHub or GitLab. A session started somewhere else, like your home folder, gets the same check for each repo it read or changed files in. To check, the cli requests the repo's page once without logging in, and remembers the answer for a week. Set `COMMONTRACES_OFFLINE=1` to skip that request.
+The strongest sign is a git repo that visitors can't see: a repo on a company's own git server, or a private one on GitHub or GitLab. A session that ran there can't be put back on the review screen. If it's yours to share, `commontraces upload <n>` uploads it after asking you. A session started somewhere else, like your home folder, gets the same check for each repo it read or changed files in. To check, the cli requests the repo's page once without logging in, and remembers the answer for a week. Set `COMMONTRACES_OFFLINE=1` to skip that request. A repo it couldn't check then shows as something to look at.
 
-It also reads what you typed for things like "confidential", customer or production data, a work email address, and personal matters like money, health or family. And it looks through the whole session for internal hostnames, links into a company's Jira, Slack or Notion, and cloud account ids.
+It also reads what you typed for things like "confidential", customer or production data, a work email address, and personal matters like money, health or family. And it looks through the whole session for internal hostnames, links into a company's Jira, Slack or Notion, and cloud account ids. A folder named something like `work` or `client` counts, and so do pictures, since nothing reads a picture for you.
 
-Each signal adds points. A repo visitors can't see is 5. Text marked confidential, internal hostnames, and money, health or ID details are 3 each. The rest are 2 each: links to work tools, cloud account ids, talk of customers, your employer or family, a work email address, a folder named something like `work` or `client`, and pictures. A total of 5 or more is high, 2 to 4 is medium, and less is low. So a private repo is high by itself, and so is a 3-point signal with any other.
-
-Even a low-rated session can hold private details. Read the draft before you publish it.
+Even a session the check saw nothing in can hold private details. Read it before you publish it.
 
 ## Supported agents
 
