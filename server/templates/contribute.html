@@ -6,13 +6,13 @@
 <h2>Contribute your own traces</h2>
 {% include "_contribute.html" %}
 </section>
-<div id="submit" data-csrf="{{ csrf }}">
+<div id="submit" data-csrf="{{ csrf }}" data-model="{{ model.repo }}" data-model-revision="{{ model.revision }}" data-model-file="{{ model.file }}">
 <p>You can also upload online. Pick a session file or paste one in. We clean it on your computer first. Nothing is sent until you save a draft, and the draft stays private until you publish it.</p>
 <p class="dim">Claude Code keeps sessions in <code>~/.claude/projects</code>, Codex in <code>~/.codex/sessions</code>, Cline and Roo in VS Code's <code>globalStorage/*/tasks</code>. Antigravity, Cursor, OpenCode and Goose keep sessions in a database, so use the cli for those. The <a href="#contribute">cli</a> finds sessions of any kind and checks them for company and personal information before it uploads.</p>
 
 <p><input type="file" id="file" accept=".jsonl,.json,.txt,.md,.log,.diff,.patch"></p>
 <p><textarea id="paste" rows="4" placeholder="or paste here"></textarea></p>
-<p><label><input type="checkbox" id="use-model"> Also look for names and addresses with a model that runs in your browser (an 875 MB download the first time, slow on long traces)</label></p>
+<p><label><input type="checkbox" id="use-model"> Also look for names and addresses with a model that runs in your browser (a {{ model.mb }} MB download the first time, slow on long traces)</label></p>
 <p><button id="redact">Redact on this device</button> <span id="status" class="dim"></span></p>
 
 <div id="review" hidden>

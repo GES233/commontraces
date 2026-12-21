@@ -227,6 +227,12 @@ def test_contribute_page_has_the_steps_then_the_upload_form():
             "Nothing is sent until you save a draft, and the draft stays private until you publish it.</p>") in rest
     assert 'id="file"' in rest and 'id="paste"' in rest and "/static/submit.js" in rest
     assert "Disallow: /contribute\n" in anon.get("/robots.txt").text
+    # the page runs the cli's own privacy model, at the version the cli names, and says how big it is
+    m = ct.KNOWN_MODELS[ct.DEFAULT_MODEL]
+    assert f'data-model="{ct.DEFAULT_MODEL}" data-model-revision="{m["revision"]}" data-model-file="model.small"' in rest
+    assert "with a model that runs in your browser (a 100 MB download the first time, slow on long traces)" in rest
+    js = a.get("/static/submit.js").text
+    assert "root.dataset.modelRevision" in js and "privacy-filter" not in js and "875" not in page
 
 
 def test_turnstile(monkeypatch):

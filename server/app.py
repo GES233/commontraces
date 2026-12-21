@@ -757,7 +757,16 @@ def contribute_page(request: Request):
     with db() as c:
         if not current_user(request, c):
             return RedirectResponse("/login?next=/contribute", 303)
-        return render(request, "contribute.html", c)
+        return render(request, "contribute.html", c, model=browser_model())
+
+
+def browser_model() -> dict:
+    """The privacy model the upload page runs: the cli's own, at the same fixed version.
+    mb is what a browser downloads the first time: the model with its tokenizer, and
+    about 5 MB of the library that runs it."""
+    m = ct.KNOWN_MODELS[ct.DEFAULT_MODEL]
+    return {"repo": ct.DEFAULT_MODEL, "revision": m["revision"], "file": m["file"][:-len(".onnx")],
+            "mb": round((m["bytes"] + 5_000_000) / 5e6) * 5}
 
 
 @app.get("/submit")

@@ -86,10 +86,12 @@ class Redactor {
     vals = [...new Map(vals.map((v) => [v[0].trim(), v])).values()].sort((a, b) => b[0].length - a[0].length);
     for (const [raw, label] of vals) {
       const v = raw.trim();
-      if (v.length < 3 || v.includes('"') || v.includes("\\") || /\[[A-Z_]+_\d+\]/.test(v)) continue;
-      // whole words only, so "Ann" doesn't turn "Annotate" into "[PERSON_1]otate". The text is JSON,
-      // where a new line is written \n: a word right after one starts a line, though an n comes before it.
-      const rx = new RegExp("(?:(?<![A-Za-z0-9_])|(?<=\\\\[nrt]))" + v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?![A-Za-z0-9_])", "g");
+      if (v.length < 3 || /\[[A-Z_]+_\d+\]/.test(v)) continue;
+      // The text is JSON: a value with a new line or a quote in it is written there with its escapes.
+      const quote = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), written = JSON.stringify(v).slice(1, -1);
+      // whole words only, so "Ann" doesn't turn "Annotate" into "[PERSON_1]otate". In JSON a new
+      // line is written \n: a word right after one starts a line, though an n comes before it.
+      const rx = new RegExp("(?:(?<![A-Za-z0-9_])|(?<=\\\\[nrt]))(?:" + quote(written) + (written === v ? "" : "|" + quote(v)) + ")(?![A-Za-z0-9_])", "g");
       const n = (text.match(rx) || []).length;
       if (!n) continue;
       const ph = this.ph(v, label, "pii", n);
@@ -99,28 +101,192 @@ class Redactor {
   }
 }
 
-const MODEL_LABELS = { private_person: "PERSON", private_email: "EMAIL", private_phone: "PHONE", private_address: "ADDRESS",
-  private_url: "URL", account_number: "ACCOUNT", secret: "SECRET" };
+// The privacy model is the one the cli runs: the same repository at the same fixed
+// version, read here by onnxruntime in the browser. Its tags become values to replace the
+// way the cli does it (onnx_spans and model_findings there), so both agree on a session.
+const MODEL = { repo: root.dataset.model, revision: root.dataset.modelRevision, file: root.dataset.modelFile };
+const MODEL_CUTOFF = 0.5;  // a tag is replaced from here up: more likely private than not
+// The model's label, and the placeholder it becomes. A company, a place, a link, a date
+// and a job title stay in, as in the cli: most are public.
+const MODEL_LABELS = { PERSON: "PERSON", USERNAME: "USER", EMAIL: "EMAIL", PHONE: "PHONE", ADDRESS: "ADDRESS", IP: "IP",
+  SECRET: "SECRET", GOV_ID: "GOV_ID", FINANCIAL: "ACCOUNT", ID: "ID", DOB: "BIRTHDATE" };
+// Agents and models that the model takes for people.
+const NOT_PEOPLE = new Set(["claude","claude code","codex","gemini","copilot","cursor","cline","goose","qwen","aider",
+  "chatgpt","gpt","grok","sonnet","opus","haiku","anthropic","openai"]);
+const PACKED = /[A-Za-z0-9+/=_-]{512,}/g;  // a long run with no break in it: the model doesn't read these
+const GLUE = new Set([" ", "-", ".", "_", "@", "/", ":", "+", ","]);
+const ALNUM = /[\p{L}\p{N}]/u, SPACE = /\s/;
+// The tokenizer cuts text at these, so a word between two of them is tokenized by itself.
+const WORD = /[^\t\n\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/g;
+
+// The model runs on the page's own thread. Between two windows the page gets a turn, so
+// the progress line is drawn and the tab still answers. A timer would do it too, but a
+// tab in the background gets one a second, so this posts itself a message instead.
+const turn = new MessageChannel();
+let wake = null;
+turn.port1.onmessage = () => wake && wake();
+const breathe = () => new Promise((done) => { wake = done; turn.port2.postMessage(0); });
+
+let loaded = null;
+function loadModel(status) {
+  loaded = loaded || (async () => {
+    const lib = await import("https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2");
+    const files = {};
+    const progress_callback = (p) => {
+      if (p.status !== "progress" || !p.total) return;
+      files[p.file] = [p.loaded, p.total];
+      const got = Object.values(files).reduce((n, f) => n + f[0], 0), all = Object.values(files).reduce((n, f) => n + f[1], 0);
+      if (all > 5e6) status(`downloading the privacy model: ${Math.round(got / 1e6)} of ${Math.round(all / 1e6)} MB`);
+    };
+    const opts = { revision: MODEL.revision, progress_callback };
+    const tok = await lib.AutoTokenizer.from_pretrained(MODEL.repo, opts);
+    const net = await lib.AutoModelForTokenClassification.from_pretrained(MODEL.repo,
+      { ...opts, subfolder: "", model_file_name: MODEL.file, dtype: "fp32", device: "wasm" });
+    const names = net.config.id2label, labels = Object.keys(names).map((i) => String(names[i]).replace(/^[BIES]-/, ""));
+    const bare = tok.encode("a", { add_special_tokens: false }), edged = tok.encode("a");
+    return { lib, tok, net, labels, o: Math.max(0, labels.indexOf("O")), words: new Map(),
+             ends: edged.length === bare.length + 2 ? [edged[0], edged[edged.length - 1]] : null };
+  })();
+  loaded.catch(() => { loaded = null; });  // a download that broke off is tried again next time
+  return loaded;
+}
+
+// A word's tokens, and how long each one is in the word when together they spell it
+// ("▁" marks where a word starts). When they don't, every token stands for the whole word.
+function wordTokens(m, word) {
+  let w = m.words.get(word);
+  if (!w) {
+    const ids = m.tok.encode(word, { add_special_tokens: false }), toks = m.tok.tokenize(word);
+    const bare = toks.map((t, i) => (i === 0 && t.startsWith("\u2581") ? t.slice(1) : t));
+    // a character the tokenizer doesn't know comes back as one "unknown" token: no sizes then
+    w = { ids, sizes: toks.length === ids.length && bare.join("") === word ? bare.map((t) => t.length) : null };
+    if (m.words.size < 300000) m.words.set(word, w);
+  }
+  return w;
+}
+
+// For each token: the chance it's private, and its likeliest label. The model reads 510
+// tokens at a time, each window lapping the one before, and the middle of each is kept.
+async function chances(m, ids) {
+  const n = ids.length, wide = 510, lap = 64, L = m.labels.length, edge = m.ends ? 1 : 0, starts = [0];
+  while (starts[starts.length - 1] + wide < n) starts.push(Math.min(starts[starts.length - 1] + wide - lap, n - wide));
+  const chance = new Float32Array(n), label = new Uint8Array(n);
+  for (let i = 0; i < starts.length; i++) {
+    const at = starts[i], k = Math.min(wide, n - at), len = k + 2 * edge;
+    const x = new BigInt64Array(len), mask = new BigInt64Array(len).fill(1n);
+    if (edge) { x[0] = BigInt(m.ends[0]); x[len - 1] = BigInt(m.ends[1]); }
+    for (let j = 0; j < k; j++) x[j + edge] = BigInt(ids[at + j]);
+    const out = await m.net({ input_ids: new m.lib.Tensor("int64", x, [1, len]), attention_mask: new m.lib.Tensor("int64", mask, [1, len]) });
+    const z = out.logits.data;
+    await breathe();
+    const lo = i === 0 ? 0 : Math.floor((starts[i - 1] + wide - at) / 2);
+    const hi = i === starts.length - 1 ? k : k - Math.floor((at + wide - starts[i + 1]) / 2);
+    for (let j = lo; j < hi; j++) {
+      const row = (j + edge) * L;
+      let top = -Infinity, sum = 0, best = 0, bestv = -Infinity;
+      for (let c = 0; c < L; c++) top = Math.max(top, z[row + c]);
+      for (let c = 0; c < L; c++) {
+        sum += Math.exp(z[row + c] - top);
+        if (c !== m.o && z[row + c] > bestv) { bestv = z[row + c]; best = c; }
+      }
+      chance[at + j] = 1 - Math.exp(z[row + m.o] - top) / sum; label[at + j] = best;
+    }
+  }
+  return [chance, label];
+}
+
+// Tags from tokens: neighbours with one label, each private with a chance of at least
+// `at`, grown to whole words.
+function tags(text, places, chance, label, labels, at) {
+  const runs = []; let cur = null;
+  for (let i = 0; i < places.length; i++) {
+    let [a, b] = places[i];
+    if (chance[i] < at || b <= a) continue;
+    while (a < b && SPACE.test(text[a])) a++;
+    const name = labels[label[i]];
+    if (cur && cur.label === name && (a <= cur.end || (a - cur.end <= 1 && GLUE.has(text.slice(cur.end, a))))) {
+      cur.end = Math.max(cur.end, b); cur.score = Math.max(cur.score, chance[i]);
+    } else { cur = { start: a, end: b, label: name, score: chance[i] }; runs.push(cur); }
+  }
+  const out = [];
+  for (const r of runs) {
+    let a = r.start, b = r.end, k = 0;
+    while (a > 0 && ALNUM.test(text[a - 1]) && ALNUM.test(text[a]) && k < 256) { a--; k++; }  // a tag never stops inside a word
+    k = 0;
+    while (b < text.length && ALNUM.test(text[b]) && ALNUM.test(text[b - 1]) && k < 256) { b++; k++; }
+    const last = out[out.length - 1];
+    if (last && a <= last.end && (last.label === r.label || a < last.end)) { last.end = Math.max(last.end, b); last.score = Math.max(last.score, r.score); }
+    else if ([...text.slice(a, b)].filter((c) => ALNUM.test(c)).length >= 2) out.push({ start: a, end: b, label: r.label, score: r.score });
+  }
+  return out;
+}
+
+// text[a:b] without what the model left round a tag: space, the comma or full stop that
+// goes on with the sentence, a quote or a bracket that nothing in it pairs with.
+const CLOSES = { ")": "(", "]": "[", "}": "{", ">": "<" }, OPENS = { "(": ")", "[": "]", "{": "}", "<": ">" };
+function tighten(text, a, b) {
+  const count = (ch) => { let n = 0; for (let i = a; i < b; i++) if (text[i] === ch) n++; return n; };
+  while (a < b) {
+    const first = text[a], last = text[b - 1];
+    if (SPACE.test(first) || ("\"'`".includes(first) && count(first) % 2) || (OPENS[first] && count(first) > count(OPENS[first]))) a++;
+    else if (SPACE.test(last) || ".,;:!?".includes(last) || ("\"'`".includes(last) && count(last) % 2) || (CLOSES[last] && count(last) > count(CLOSES[last]))) b--;
+    else break;
+  }
+  return [a, b];
+}
+
+// The model reads a session the way a person does: one piece of text at a time, with its
+// escapes decoded, and none of the file's ids, roles and dates. Read as raw JSON it tags
+// tool-call ids as secrets. `names` are words the session itself is made of, like `Bash`.
+const NOT_TEXT = new Set(["type","role","id","uuid","parentUuid","sessionId","session_id","timestamp","model","version","name",
+  "tool_use_id","toolUseID","call_id","toolCallId","requestId","messageId","leafUuid","signature","encrypted_content",
+  "media_type","stop_reason","harness","cwd","gitBranch","userType","originator","cli_version"]);
+const AN_ID = /^(?:[0-9a-f]{8}-[0-9a-f-]{20,}|[0-9a-f]{16,}|\d{4}-\d\d-\d\dT[\d:.+-]+Z?|(?:toolu|call|msg|req|resp|fc|rs|item|chatcmpl)_[\w-]+)$/i;
+function textFields(text) {
+  const seen = new Set();
+  const names = new Set(["session","message","user","assistant","tool","system","type","role","content","reasoningContent","toolCalls",
+    "toolCallId","function","name","arguments","attachments","data","file","model","harness"]);
+  const walk = (o, key, depth) => {
+    if (typeof o === "string") {
+      if (NOT_TEXT.has(key) || AN_ID.test(o)) return;
+      if (depth < 3 && /^\s*[[{]/.test(o)) { try { return walk(JSON.parse(o), key, depth + 1); } catch {} }  // a tool's arguments, kept as JSON
+      if (o.trim().length >= 3) seen.add(o);
+    } else if (Array.isArray(o)) o.forEach((x) => walk(x, key, depth));
+    else if (o && typeof o === "object") {
+      if (typeof o.name === "string" && (o.type === "tool_use" || o.type === "function_call" || "input" in o || "arguments" in o)) names.add(o.name);
+      if (typeof o.model === "string") names.add(o.model);
+      for (const [k, v] of Object.entries(o)) walk(v, k, depth);
+    }
+  };
+  const lines = text.split("\n").filter((l) => l.trim());
+  try { lines.forEach((l) => walk(JSON.parse(l), "", 0)); return [[...seen], names]; } catch { seen.clear(); }
+  try { walk(JSON.parse(text), "", 0); return [[...seen], names]; } catch {}
+  return [[text], names];
+}
 
 async function modelValues(text, status) {
-  status("loading the privacy model (first time downloads it)…");
-  const { pipeline } = await import("https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2");
-  const clf = await pipeline("token-classification", "openai/privacy-filter",
-    { device: navigator.gpu ? "webgpu" : "wasm", dtype: "q4" });
-  const vals = [], step = 4000;
-  for (let i = 0; i < text.length; i += step) {
-    status(`privacy model: ${Math.round((100 * i) / text.length)}%`);
-    const out = await clf(text.slice(i, i + step + 200), { aggregation_strategy: "simple" });
-    let cur = null;
-    for (const t of out) {
-      const group = t.entity_group || (t.entity || "").replace(/^[BIES]-/, "");
-      const word = (t.word || "").replace(/[Ġ▁]/g, " ");
-      if (t.entity_group) { if (t.score >= 0.85 && MODEL_LABELS[group]) vals.push([word, MODEL_LABELS[group]]); continue; }
-      // token-level output: join consecutive tokens of one entity
-      if (cur && cur.group === group && !/^[BS]-/.test(t.entity)) cur.word += word;
-      else { if (cur) vals.push([cur.word, cur.group]); cur = MODEL_LABELS[group] && t.score >= 0.85 ? { group: MODEL_LABELS[group], word } : null; }
+  status("loading the privacy model…");
+  const m = await loadModel(status), [fields, names] = textFields(text);
+  const total = fields.reduce((n, s) => n + s.length, 0) || 1, vals = [];
+  let done = 0;
+  for (const s of fields) {
+    status(`privacy model: ${Math.round((100 * done) / total)}%`);
+    const ids = [], places = [];
+    for (const w of s.replace(PACKED, (x) => " ".repeat(x.length)).matchAll(WORD)) {
+      const t = wordTokens(m, w[0]); let at = w.index;
+      t.ids.forEach((id, i) => {
+        ids.push(id);
+        if (t.sizes) { places.push([at, at + t.sizes[i]]); at += t.sizes[i]; } else places.push([w.index, w.index + w[0].length]);
+      });
     }
-    if (cur) vals.push([cur.word, cur.group]);
+    if (ids.length) {
+      const [chance, label] = await chances(m, ids);
+      for (const t of tags(s, places, chance, label, m.labels, MODEL_CUTOFF)) {
+        const [a, b] = tighten(s, t.start, t.end), v = s.slice(a, b), ph = MODEL_LABELS[t.label];
+        if (a < b && ph && !names.has(v) && !(ph === "PERSON" && NOT_PEOPLE.has(v.toLowerCase()))) vals.push([v, ph]);
+      }
+    }
+    done += s.length;
   }
   return vals;
 }
