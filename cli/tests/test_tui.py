@@ -9,7 +9,7 @@ import commontraces as ct
 
 def rows(n):
     return [{"n": i + 1, "path": f"/s/{i + 1}.jsonl", "harness": "claude-code", "folder": "/home/jane/oss/tool",
-             "first": f"ask {i + 1}", "modified": 0, "privacy": {"held": None, "reasons": []}} for i in range(n)]
+             "first": f"ask {i + 1}", "modified": 0} for i in range(n)]
 
 
 def words(keys):
@@ -77,20 +77,12 @@ def test_the_keys_at_the_foot_wrap_between_keys_and_never_inside_one():
     assert all(sum(len(k) + 1 + len(w) for k, w in line) + 3 * (len(line) - 1) <= 50 for line in two)
 
 
-PRIVATE = "it ran in github.com/acme/api, which isn't a public repo"
-
-
-def cleaned(path, saw=None, replaced=None, secret_lines=None, model=None):
-    """What prepare returns for a session, as far as the review reads it. saw is what the
-    privacy check saw: nothing, "note" for something to look at, or "held" for a repo
-    that isn't public."""
-    seen = {"note": [{"kind": "company", "tag": "work folder", "why": "the folder name says work"}],
-            "held": [{"kind": "company", "tag": "private repo", "why": PRIVATE}]}.get(saw, [])
+def cleaned(path, replaced=None, secret_lines=None, model=None):
+    """What prepare returns for a session, as far as the review reads it."""
     return {"path": path.replace(".jsonl", ".cleaned.jsonl"), "review": path.replace(".jsonl", ".review.json"), "image_dir": None,
             "source": path, "folder": "/home/jane/oss/tool", "harness": "claude-code", "replaced": replaced or {},
             "secret_lines": secret_lines or [], "text_bytes": 100, "bytes": 100, "not_a_session": None,
             "suggested_title": "title of " + os.path.basename(path),
-            "privacy": {"held": PRIVATE if saw == "held" else None, "reasons": seen},
             "model": model if model is not None else {"name": "m", "ran": True, "replaced": 0, "unsure": []}}
 
 
@@ -105,8 +97,7 @@ def test_the_review_cleans_each_session_and_keeps_its_bar_current(monkeypatch):
         seen.append((n, it["state"], it["frac"]))
         if n == 4:
             raise SystemExit("/s/4.jsonl: no messages found")
-        return cleaned(path, saw="held" if n == 2 else "note" if n == 5 else None,
-                       secret_lines=[7] if n == 3 else None, replaced={"email": 2} if n == 1 else None)
+        return cleaned(path, secret_lines=[7] if n == 3 else None, replaced={"email": 2} if n == 1 else None)
     monkeypatch.setattr(ct, "prepare", prepare)
     items = ct.review_items(rs, kept)
     assert [it["state"] for it in items] == ["waiting"] * 5 and all(it["frac"] == 0 for it in items)
@@ -115,19 +106,15 @@ def test_the_review_cleans_each_session_and_keeps_its_bar_current(monkeypatch):
     assert ct.PROGRESS_TO is None                                    # the terminal's own percentage is back for everything else
     assert [it["state"] for it in items] == ["done", "done", "done", "failed", "done"]
     assert items[0]["title"] == "title of 1.jsonl" and items[0]["frac"] == 1.0 and not items[0]["why"]
-    # what would be refused anyway is marked before you send anything: a session from a repo that isn't public, and one
-    # that still looks like it holds a secret
-    assert items[1]["why"] == PRIVATE + ". To share it anyway, run `commontraces upload 2`, which asks first"
-    assert "still look like secrets" in items[2]["why"]
+    # what would be refused anyway is marked before you send anything: a session that still looks like it holds a secret
+    assert "still look like secrets" in items[2]["why"] and not items[1]["why"]
     assert items[3]["error"] == "/s/4.jsonl: no messages found" and items[3]["res"] is None
-    # a session the check saw something in is cleaned like the rest, and starts left out until you put it back
-    assert [it["row"]["n"] for it in ct.review_ready(items)] == [1] and items[4]["out"] and items[4]["noted"] and not items[4]["why"]
-    assert ct.review_detail(items[4])[1] == "The privacy check saw: the folder name says work."
-    assert ct.review_detail(items[4])[-1].startswith("It's left out for that reason. Press space to put it back. The cleaned copy: ")
+    # every other session starts set to go up: nothing is left out until you leave it out
+    assert [it["row"]["n"] for it in ct.review_ready(items)] == [1, 2, 5] and not any(it["out"] for it in items)
+    assert ct.review_detail(items[4])[-1].startswith("The cleaned copy: ")
     ct.review_key("space", items, {"cur": 4, "msg": "", "edit": None})
-    assert [it["row"]["n"] for it in ct.review_ready(items)] == [1, 5] and not items[4]["noted"]
-    ct.review_key("space", items, {"cur": 4, "msg": "", "edit": None})
-    assert ct.review_detail(items[4])[-1].startswith("You left it out. The cleaned copy: ")   # now it's your own choice
+    assert [it["row"]["n"] for it in ct.review_ready(items)] == [1, 2]
+    assert ct.review_detail(items[4])[-1].startswith("You left it out. The cleaned copy: ")
     ct.review_key("space", items, {"cur": 4, "msg": "", "edit": None})
     # going back to the list and on again doesn't clean a session a second time
     n = len(seen)
@@ -194,11 +181,11 @@ def test_the_review_has_three_ways_on_and_enter_is_none_of_them(monkeypatch):
         it["out"] = True
     for k in ("p", "d", "e"):
         assert ct.review_key(k, items, st) is None and st["msg"] == ct.REVIEW_NONE and not st.get("confirm")
-    # a session from a repo that isn't public can't be put back in from here
-    held = ready_items(monkeypatch, n=1, saw="held")
+    # a session that still matches a secret rule can't be put back in from here
+    held = ready_items(monkeypatch, n=1, secret_lines=[7])
     st = {"cur": 0, "msg": "", "edit": None}
     ct.review_key("space", held, st)
-    assert not ct.review_ready(held) and st["msg"].startswith("Can't include it: " + PRIVATE)
+    assert not ct.review_ready(held) and st["msg"].startswith("Can't include it: ") and "still look like secrets" in st["msg"]
     assert words(ct.review_keys(held, st))["p"] == "publish (0)"
 
 
@@ -239,18 +226,16 @@ def test_you_can_rename_any_session_on_the_review(monkeypatch):
     assert early[0]["title"] == "ask 1 renamed"
 
 
-def test_the_review_says_what_the_check_saw_in_each_session_and_what_was_replaced(monkeypatch):
+def test_the_review_says_what_was_replaced_in_each_session(monkeypatch):
     monkeypatch.setattr(ct, "HOME", "/home/jane")
     model = {"name": "m", "ran": True, "replaced": 2, "unsure": [{"text": "Wen"}]}
-    items = ready_items(monkeypatch, n=1, saw="note", replaced={"email": 1, "person": 1, "address": 1}, model=model)
+    items = ready_items(monkeypatch, n=1, replaced={"email": 1, "person": 1, "address": 1}, model=model)
     assert ct.review_detail(items[0]) == [
         "Session 1, from claude-code in ~/oss/tool.",
-        "The privacy check saw: the folder name says work.",
         "Replaced: 1 address, 1 email, 1 person (2 by the local model). The model left in 1 value it wasn't sure of: "
         "the review file lists it.",
-        "It's left out for that reason. Press space to put it back. The cleaned copy: /s/1.cleaned.jsonl"]
+        "The cleaned copy: /s/1.cleaned.jsonl"]
     plain = ready_items(monkeypatch, n=1)
-    # a session the check saw nothing in gets no line about it, and none gets a rating
     assert ct.review_detail(plain[0])[1:] == ["Neither the rules nor the local model replaced anything.", "The cleaned copy: /s/1.cleaned.jsonl"]
     off = ready_items(monkeypatch, n=1, model={"name": "m", "ran": False, "why": "it isn't installed"})
     assert ct.review_detail(off[0])[1] == "Nothing was replaced. The local model didn't run, so names and addresses weren't checked."
@@ -258,9 +243,9 @@ def test_the_review_says_what_the_check_saw_in_each_session_and_what_was_replace
                        model={"name": "m", "ran": False})
     assert ct.review_detail(some[0])[1] == ("Replaced: 2 addresses, 3 API keys, 2 companies, 2 emails, 1 IP, 2 people. "
                                             "The local model didn't run, so names and addresses weren't checked.")
-    held = ready_items(monkeypatch, n=1, saw="held")
-    assert ct.review_detail(held[0])[-1] == f"It can't go up from here: {PRIVATE}. To share it anyway, run `commontraces upload 1`, which asks first."
-    assert not any(line.startswith("The privacy check saw") for line in ct.review_detail(held[0]))   # said once, where it counts
+    held = ready_items(monkeypatch, n=1, secret_lines=[7])
+    assert ct.review_detail(held[0])[-1].startswith("It can't go up: ") and "still look like secrets" in ct.review_detail(held[0])[-1]
+    assert not any("privacy check" in line for it in (items[0], plain[0], held[0]) for line in ct.review_detail(it))
     waiting = ct.review_items(rows(1), {})
     assert ct.review_detail(waiting[0]) == ["Session 1, from claude-code in ~/oss/tool.", "Waiting to be cleaned."]
     waiting[0].update(state="failed", error="no messages found")
@@ -283,7 +268,7 @@ def test_exporting_writes_a_list_for_an_agent_and_uploads_nothing(monkeypatch, t
     text = open(dest, encoding="utf-8").read()
     assert "## 1. Fix Jane's parser" in text and "## 2. title of 3.jsonl" in text and "2.jsonl" not in text   # the one left out isn't listed
     assert "- cleaned copy: /s/1.cleaned.jsonl" in text and "- review file: /s/1.review.json" in text
-    assert "privacy check" not in text and "- replaced: 2 emails.\n" in text   # nothing to say about one the check saw nothing in
+    assert "privacy check" not in text and "--force" not in text and "- replaced: 2 emails.\n" in text
     # the command it gives is the one skill.md describes: it publishes, with the title quoted for a shell
     assert """- publish: commontraces upload /s/1.cleaned.jsonl --publish --yes --json --title 'Fix Jane'"'"'s parser'""" in text
     assert "The user picked them and asked for them to be published." in text and "cleaned these 2 on this machine" in text
@@ -296,16 +281,9 @@ def test_exporting_writes_a_list_for_an_agent_and_uploads_nothing(monkeypatch, t
     assert prompt == (f"Check the coding-agent sessions listed in {dest} for anything personal, confidential or otherwise "
                       "sensitive, using the installed commontraces CLI. Read commontraces.org/skill.md first. Publish the ones "
                       "with no issues on commontraces.org, and tell me about the rest.")
-    # what the check saw in a session goes to the agent in words
-    noted = ready_items(monkeypatch, n=1, saw="note")
-    assert not ct.review_ready(noted)                      # left out until you put it back
-    ct.review_key("space", noted, {"cur": 0, "msg": "", "edit": None})
-    text = open(ct.export_for_agent("https://commontraces.org", noted, say=lambda *_: None), encoding="utf-8").read()
-    assert "- the privacy check saw: the folder name says work. The user saw this and picked the session anyway\n" in text
-    assert "- publish: commontraces upload /s/1.cleaned.jsonl --publish --yes --json --force --title 'title of 1.jsonl'" in text
-    assert "--force" not in open(ct.export_for_agent("https://commontraces.org", ready_items(monkeypatch, n=1), say=lambda *_: None),
-                                 encoding="utf-8").read()
     # one session reads as one, and a line that starts with another word keeps its first letter
+    text = open(ct.export_for_agent("https://commontraces.org", ready_items(monkeypatch, n=1), say=lambda *_: None), encoding="utf-8").read()
+    assert "- publish: commontraces upload /s/1.cleaned.jsonl --publish --yes --json --title 'title of 1.jsonl'" in text
     assert "cleaned this one on this machine" in text and "It has not been uploaded." in text and "picked it and asked for it to be published" in text
     assert "- neither the rules nor the local model replaced anything.\n" in text and "rothing" not in text and "reither" not in text
     # a site that isn't https keeps its scheme, as the prompt on the site does
@@ -317,14 +295,13 @@ def test_uploading_from_the_review_sends_the_copies_it_cleaned_under_the_names_y
 
     def upload_one(site, tok, target, **kw):
         sent.append((target, kw["title"], kw["yes"], kw["interactive"]))
-        assert kw["seen_ok"] is True      # you put each of these through the review, where you saw what the check saw
         return dict({"uploaded": True, "id": "k7mq2x9d4f", "review_url": "/item/k7mq2x9d4f", "title": kw["title"], "source": target,
                      "turns": 2, "tokens": 400}, **({"published": True, "url": site + "/item/k7mq2x9d4f"} if kw["publish"] else {}))
     monkeypatch.setattr(ct, "upload_one", upload_one)
     items = ready_items(monkeypatch, n=3)
     items[2]["title"] = "The third, renamed"
     items[1]["out"] = True
-    batch = [dict(it["row"], cleaned=it["res"]["path"], title=it["title"], picked=True) for it in ct.review_ready(items)]
+    batch = [dict(it["row"], cleaned=it["res"]["path"], title=it["title"]) for it in ct.review_ready(items)]
     res = ct.upload_batch("https://ct.example", "ct_test", batch, interactive=False, yes=True)
     assert sent == [("/s/1.cleaned.jsonl", "title of 1.jsonl", True, False), ("/s/3.cleaned.jsonl", "The third, renamed", True, False)]
     assert [r["uploaded"] for r in res] == [True, True]

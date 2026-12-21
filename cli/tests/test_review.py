@@ -16,7 +16,6 @@ def sandbox(tmp_path, monkeypatch):
     def nowhere(name):  # no test looks anything up on Hugging Face
         raise RuntimeError(f"couldn't look up {name} on Hugging Face (tests don't use the network)")
     monkeypatch.setattr(ct, "_hub_files", nowhere)
-    ct._MEMO.clear()
     ct._PLANS.clear()
 
 
@@ -96,7 +95,7 @@ def test_redact_takes_text_out_of_a_cleaned_file(tmp_path, monkeypatch, capsys):
 
 def test_uploads_are_written_down_on_this_machine(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(ct, "model_ready", lambda: False)
-    monkeypatch.setattr(ct, "upload_draft", lambda site, tok, content, title, notes="", outcome="unsure", privacy=None, anonymous=False:
+    monkeypatch.setattr(ct, "upload_draft", lambda site, tok, content, title, notes="", outcome="unsure", anonymous=False:
                         {"id": 7, "review_url": f"{site}/item/7"})
     res = ct.upload_one("http://site", "tok", session(tmp_path, "please fix the build", "ok"), title="Fix the build", yes=True,
                         interactive=False, out=lambda *_: None)

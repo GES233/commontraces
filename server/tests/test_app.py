@@ -388,14 +388,15 @@ def test_install_files():
     assert "name: commontraces" in skill
     # the agent publishes what the user agreed to, with the command the cli gives for it, and nothing is rated
     assert "4. **Check and publish.**" in skill and "commontraces upload <path of the cleaned file> --publish --yes --json" in skill
-    assert "The user's yes in step 2 is what lets you publish" in skill and "--clear" in skill
+    assert "The user's yes in step 2 is what lets you publish" in skill
+    for gone in ("--clear", "privacy check", "the check saw", "`held`", "`seen`"):
+        assert gone not in skill, gone
     for gone in ("rated", "--privacy", " low,", "medium", "no pattern for"):
         assert gone not in skill, gone
     faq = c.get("/faq").text
     assert "then scans the result with its own default rules. The cli replaces what it flags, and stops the upload if it can't replace a match safely." in faq
-    assert "A session it saw something in is left out until you add it yourself." in faq
-    assert "If the privacy check saw something in the session, or its folder is excluded, leave it out. Pass `--force` only if" in skill
-    for gone in ("rates each session", "--privacy", "safest rating", "no pattern for"):
+    assert "If its folder is excluded, leave it out. Pass `--force` only if the user says to share that one anyway." in skill
+    for gone in ("rates each session", "--privacy", "safest rating", "no pattern for", "privacy check", "it saw something"):
         assert gone not in faq, gone
     import io, zipfile
     w = c.get("/dl/" + A.WHEEL_NAME)
@@ -573,7 +574,7 @@ def test_static_files_are_versioned():
     assert f"style.css?v={v}" in a.get("/item/999999").text          # the error page too
 
 
-def test_a_draft_page_says_what_to_look_for_and_gives_no_rating():
+def test_a_draft_page_has_no_rating_and_no_list_of_things_the_site_saw():
     a, ca = client("rated")
     post = lambda extra, **kw: a.post("/api/draft", json={"title": "a draft to look at", "content": trace(extra), **kw}, headers={"X-CSRF": ca}).json()["id"]
     # a cli from before 0.4.6 still sends its rating: the site takes the draft and keeps none of it
@@ -583,12 +584,11 @@ def test_a_draft_page_says_what_to_look_for_and_gives_no_rating():
         assert "Privacy check" not in page and "Before you publish, look for" not in page and ">high<" not in page
     with A.db() as c:
         assert [r["cli_privacy"] for r in c.execute("select cli_privacy from items where pid in (?,?,?)", (plain, old, junk))] == [None] * 3
-    # what the check sees in the text is said in words, to the draft's owner only
+    # nothing reads a draft for what it is about: one that says it's confidential gets the same page as any other
     said = post("this one is strictly confidential, r4")
     page = html.unescape(a.get(f"/item/{said}").text)
-    assert "<p>Before you publish, look for:</p>" in page and "<li>text marked confidential (strictly confidential)</li>" in page
-    a.post(f"/item/{said}/publish", data={"csrf": ca, "ack": "yes"})
-    assert "Before you publish" not in a.get(f"/item/{said}").text
+    assert "Before you publish" not in page and "text marked confidential" not in page and "strictly confidential, r4" in page
+    assert a.post(f"/item/{said}/publish", data={"csrf": ca, "ack": "yes"}, follow_redirects=False).status_code == 303
 
 
 def test_publish_anonymously():
@@ -894,7 +894,6 @@ def test_pictures_come_with_a_trace_and_its_owner_can_leave_them_out():
     assert [x["type"] for x in m[0]["attachments"]] == ["image/png"] and m[2]["content"] == "[image 2]"
     page = a.get(f"/item/{iid}").text
     assert "Leave all 2 pictures out" in page and f'data-drop="/item/{iid}/pictures"' in page
-    assert "it has 2 pictures" in page                      # and the privacy check counts them: someone has to look
     # only its owner, and only while it's a draft
     assert b.post(f"/item/{iid}/pictures", data={"csrf": cb, "n": "1"}).status_code == 404
     assert a.post(f"/item/{iid}/pictures", data={"csrf": ca, "n": "x"}).status_code == 400

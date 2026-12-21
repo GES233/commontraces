@@ -16,7 +16,7 @@ Cleaning runs on your computer. Rules replace keys, tokens, emails and the like 
 
 The cli writes the cleaned file, and beside it a short file that says what was replaced and what the model wasn't sure about, so you or your agent can read it before you upload. An upload is a private draft that only you can see. It becomes public, and public domain (CC0), only when you publish it.
 
-You pick what's uploaded, unless you turn on automatic drafts with `commontraces auto on`. With that on, starting Claude Code, Codex or Antigravity uploads finished sessions that the privacy check rates "low" as private drafts, before you've read them. Publishing is still yours to do.
+You pick what's uploaded, unless you turn on automatic drafts with `commontraces auto on`. With that on, starting Claude Code, Codex or Antigravity cleans and uploads up to five finished sessions from the last two weeks as private drafts, before you've read them. Publishing is still yours to do.
 
 The cli updates itself, because an old copy has older rules for finding secrets. Once a day it asks commontraces.org which version it serves. If there's a newer one, it downloads the file and checks it against the hash from the site. It runs the new file once with the same Python before it replaces the old copy, in the background. A copy in a git checkout, or one you can't write to, doesn't update itself. `commontraces update off` stops it, and `commontraces update` does it when you say.
 

@@ -32,7 +32,7 @@
 <p>There'd be nothing to sell. It's public and free the moment you publish it, to us as much as anyone.</p>
 
 <h2 id="remind"><a href="#remind">How do I remind myself to keep sharing?</a></h2>
-<p><code>commontraces remind on</code> adds a note to Claude Code and Codex. When you start a session and some finished sessions look safe to share, you see one line saying how many. Antigravity's terminal app doesn't show the line yet. It uploads nothing, and <code>commontraces remind off</code> takes it out again.{% if mail_on %} If you'd rather get an email when you haven't uploaded for a month, tick the box on <a href="/account#email">your page</a>.{% endif %}</p>
+<p><code>commontraces remind on</code> adds a note to Claude Code and Codex. When one of them starts and you have finished sessions you haven't shared, you see one line saying how many. It uploads nothing, and <code>commontraces remind off</code> takes it out again. Antigravity's terminal app doesn't show the line yet.{% if mail_on %} If you'd rather get an email when you haven't uploaded for a month, tick the box on <a href="/account#email">your page</a>.{% endif %}</p>
 
 <h2 id="cleaning"><a href="#cleaning">How does the cleaning work?</a></h2>
 <p>Our upload CLI runs three cleaning passes to preserve your privacy and prevent leaked credentials and personal information. All three run locally on your computer.</p>
@@ -63,14 +63,12 @@
 
 <h2 id="exclude"><a href="#exclude">How do I keep work or personal sessions out?</a></h2>
 <p><code>commontraces exclude ~/work</code> keeps every session from that folder out of the list. To go the other way and only list sessions under one folder, use <code>commontraces include ~/oss</code>.</p>
-<p>The cli also checks each session on your machine before it uploads anything, and tells you what it saw. A session it saw something in is left out until you add it yourself. It checks whether the session ran in a git repo that isn't public, or touched files in one. It also reads what you typed for things like "confidential", customer data, a work email address or talk of money, health or family, and it looks for internal hostnames and links into a company's Jira or Slack.</p>
-<p>To check whether a GitHub or GitLab repo is public, the cli requests its page once without logging in, and remembers the answer for a week. Set <code>COMMONTRACES_OFFLINE=1</code> to skip that request.</p>
 
 <h2 id="batch"><a href="#batch">Can I share several sessions at once?</a></h2>
-<p>Yes. <code>commontraces upload --since 7d</code> selects sessions from the last week, <code>--folder ~/oss/tool</code> from one project, and <code>commontraces upload 3-8</code> a range from the list. A batch only takes sessions the privacy check saw nothing in. To share one it left out, upload it by itself with <code>commontraces upload 3</code>. It shows what matched and asks once before uploading, then asks whether to publish the drafts.</p>
+<p>Yes. <code>commontraces upload --since 7d</code> selects sessions from the last week, <code>--folder ~/oss/tool</code> from one project, and <code>commontraces upload 3-8</code> a range from the list. It shows what matched and asks once before uploading, then asks whether to publish the drafts.</p>
 
 <h2 id="automatic"><a href="#automatic">Does anything get uploaded or published by itself?</a></h2>
-<p>Nothing is ever published by itself: a trace goes public when you publish it, or when your agent does after you've agreed to its list. Nothing is uploaded by itself either, unless you turn on automatic drafts with <code>commontraces auto on</code>. With that on, starting Claude Code, Codex or Antigravity queues finished sessions that the privacy check saw nothing in. The cli cleans them on your computer in the background and uploads at most five per start as private drafts.</p>
+<p>Nothing is ever published by itself: a trace goes public when you publish it, or when your agent does after you approve its list. Nothing is uploaded by itself either, unless you turn on automatic drafts with <code>commontraces auto on</code>. With that on, starting Claude Code, Codex or Antigravity cleans finished sessions from the last two weeks on your computer and uploads up to five per start as private drafts.</p>
 <p>Only you can see the drafts. A draft you don't publish is deleted after 7 days. The site pauses automatic uploads when 20 drafts are waiting, or when you haven't opened your drafts in two weeks. Publish or delete some, or open your drafts, and they start again.</p>
 
 <h2 id="screenshots"><a href="#screenshots">Are screenshots uploaded?</a></h2>

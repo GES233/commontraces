@@ -8,13 +8,11 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 @pytest.fixture(autouse=True)
 def sandbox(tmp_path, monkeypatch):
-    """Each test gets its own config and cache, and never asks the network about a repo."""
+    """Each test gets its own config and cache."""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-    monkeypatch.setenv("COMMONTRACES_OFFLINE", "1")
     # the model tests here feed the tags a torch model gives, so they name one: the default is read as ONNX
     monkeypatch.setenv("COMMONTRACES_PII_MODEL", "openai/privacy-filter")
-    ct._MEMO.clear()
 
 
 def raw(text, cwd="/home/jane/oss/tool"):
@@ -25,14 +23,6 @@ def raw(text, cwd="/home/jane/oss/tool"):
     return "\n".join(json.dumps(r) for r in rows) + "\n"
 
 
-def trace(typed, tool="", agent="ok"):
-    """The same session after conversion, which is what the privacy check reads."""
-    msgs = [{"role": "user", "content": typed}, {"role": "assistant", "content": agent}]
-    if tool:
-        msgs.append({"role": "tool", "content": tool})
-    return ct.to_sts("claude-code", "claude-x", msgs)
-
-
 def repo(tmp_path, url, license=False, name="proj"):
     d = tmp_path / name
     (d / ".git").mkdir(parents=True)
@@ -40,86 +30,6 @@ def repo(tmp_path, url, license=False, name="proj"):
     if license:
         (d / "LICENSE").write_text("MIT")
     return str(d)
-
-
-def why(pv):
-    return " | ".join(r["why"] for r in pv["reasons"])
-
-
-def test_ordinary_code_is_low():
-    code = ('@app.get("/x")\ndef f(): return X@np.linalg.pinv(X)\n+@pytest.fixture\nthreading.local() self.internal = 1\n'
-            'the client sends a request to our customers endpoint; icon@2x.png; see https://github.com/python/cpython/issues/1\n'
-            'GLM-4 RTX-4090 SHA-256 at work on it; diagnosed the bug; proprietary license; 10.0.0.5; ec2.internal\n'
-            'https://api.slack.com/methods https://example.slack.com ubuntu@ec2-1-2-3-4.compute.amazonaws.com')
-    pv = ct.privacy_check(trace("fix the failing test in parser.py, then run pytest", tool=code, agent=code))
-    assert pv == {"held": None, "reasons": []}
-
-
-def test_company_signals():
-    pv = ct.privacy_check(trace("This doc is confidential. Deploy to https://api.payments.internal:8443/v1 and email "
-                                "bob@acme-corp.com about it. Our customers need it."))
-    # each thing it saw has a word for a list and a sentence. Nothing is scored, and only a repo holds a session back
-    assert pv["held"] is None and [r["tag"] for r in pv["reasons"]] == ["confidential", "intranet", "customers", "work email"]
-    assert ct._tag(pv) == "confidential" and not ct._clear(pv)
-    for s in ("confidential", "api.payments.internal", "acme-corp.com", "our customers"):
-        assert s in why(pv)
-    tools = ct.privacy_check(trace("look at this", tool="see https://bigbank.atlassian.net/browse/PAY-12 and "
-                                                         "arn:aws:iam::482910374651:role/deploy on db1.prod.acme.corp"))
-    assert {r["tag"] for r in tools["reasons"]} == {"intranet", "work links", "cloud ids"} and "atlassian" in why(tools) and "arn:aws" in why(tools) and "db1.prod.acme.corp" in why(tools)
-    marked = ct.privacy_check(trace("summarize the file", tool="ACME CORP. STRICTLY CONFIDENTIAL. Internal use only."))
-    assert marked["held"] is None and "marked confidential" in why(marked)
-
-
-def test_personal_signals():
-    pv = ct.privacy_check(trace("help me write to my landlord about the lease, and work out my taxes from my salary"))
-    assert pv["held"] is None and {r["kind"] for r in pv["reasons"]} == {"personal"}
-    # the same words in a file the agent read aren't the user's own life
-    assert ct._clear(ct.privacy_check(trace("read notes.txt", tool="my landlord and my salary")))
-
-
-def test_where_it_ran(tmp_path, monkeypatch):
-    t = trace("fix the build")
-    private_host = ct.privacy_check(t, repo(tmp_path, "git@git.acme.io:platform/billing.git", name="a"))
-    assert "git.acme.io, which isn't a public git host" in private_host["held"] and ct._tag(private_host) == "private repo"
-    # offline, a repo on github is only a question, and a license file answers it
-    unlicensed = ct.privacy_check(t, repo(tmp_path, "https://github.com/acme/billing.git", name="b"))
-    assert unlicensed["held"] is None and "github.com/acme/billing" in why(unlicensed) and ct._tag(unlicensed) == "check repo"
-    assert ct._clear(ct.privacy_check(t, repo(tmp_path, "https://github.com/acme/tool", license=True, name="c")))
-    # online, the repo's page says
-    monkeypatch.delenv("COMMONTRACES_OFFLINE")
-    asked = []
-    monkeypatch.setattr(ct, "repo_public", lambda host, path, cache=None: asked.append((host, path)) or False)
-    priv = ct.privacy_check(t, repo(tmp_path, "git@github.com:acme/billing.git", license=True, name="d"))
-    assert "github.com/acme/billing, which isn't a public repo" in priv["held"]
-    assert asked == [("github.com", "acme/billing")]
-    monkeypatch.setattr(ct, "repo_public", lambda host, path, cache=None: True)
-    assert ct._clear(ct.privacy_check(t, repo(tmp_path, "git@github.com:acme/open.git", name="e")))
-    # a subfolder of the repo, and a worktree whose .git is a pointer
-    sub = tmp_path / "a" / "src" / "deep"
-    sub.mkdir(parents=True)
-    assert ct.privacy_check(t, str(sub))["held"]
-    wt = tmp_path / "wt"
-    wt.mkdir()
-    (tmp_path / "a" / ".git" / "worktrees" / "wt").mkdir(parents=True)
-    (wt / ".git").write_text(f"gitdir: {tmp_path / 'a' / '.git' / 'worktrees' / 'wt'}\n")
-    assert ct.privacy_check(t, str(wt))["held"]
-    # folder names
-    assert "folder name says work" in why(ct.privacy_check(t, "/home/jane/work/api"))
-    assert "folder name says internal" in why(ct.privacy_check(t, "/home/jane/acme-internal"))
-    assert ct._clear(ct.privacy_check(t, "/home/jane/homework/network-tools"))
-
-
-def test_remote_urls(tmp_path, monkeypatch):
-    assert ct.parse_remote("git@github.com:acme/billing.git") == ("github.com", "acme/billing")
-    assert ct.parse_remote("https://token@gitlab.com/group/sub/repo.git/") == ("gitlab.com", "group/sub/repo")
-    assert ct.parse_remote("ssh://git@git.acme.io:2222/platform/billing") == ("git.acme.io", "platform/billing")
-    # ssh config aliases, as deploy keys use
-    monkeypatch.setattr(ct, "HOME", str(tmp_path))
-    (tmp_path / ".ssh").mkdir()
-    (tmp_path / ".ssh" / "config").write_text("Host work other\n  HostName git.acme.io\n  User git\n")
-    assert ct.parse_remote("work:platform/billing.git") == ("git.acme.io", "platform/billing")
-    assert ct.parse_remote("github-deploy:acme/tool.git") == ("github.com", "acme/tool")
-    assert ct.parse_remote("/srv/git/local.git") is None
 
 
 def test_folders(tmp_path, monkeypatch):
@@ -138,13 +48,14 @@ def test_folders(tmp_path, monkeypatch):
         assert oct(os.stat(ct.config_path()).st_mode & 0o777) == "0o600"
 
 
-def test_prepare_reports_privacy_before_redaction(tmp_path):
+def test_prepare_cleans_a_session_into_a_file(tmp_path):
     f = tmp_path / "s.jsonl"
     f.write_text(raw("email carol@bigbank-corp.com about the outage on db1.prod.bigbank.internal"))
     r = ct.prepare(str(f))
     assert "carol@" not in r["text"]                        # redacted in the file
-    assert "bigbank-corp.com" in json.dumps(r["privacy"])   # but the check saw it
     assert r["folder"] == "/home/jane/oss/tool" and os.path.exists(r["path"]) and r["messages"] == 2
+    # cleaning is all it does: nothing rates the session or says what it is about
+    assert "privacy" not in r and "privacy" not in json.load(open(r["review"]))
 
 
 def test_upload_rules(tmp_path, monkeypatch):
@@ -156,18 +67,14 @@ def test_upload_rules(tmp_path, monkeypatch):
     plain.write_text(raw("refactor the parser"))
     assert "--yes" in up(plain)["stopped"] and not sent            # scripts must say yes
     assert up(plain, yes=True)["uploaded"] and sent == ["refactor the parser"]
-    work_dir = repo(tmp_path, "git@git.acme.io:platform/billing.git")
-    work = tmp_path / "work.jsonl"
-    work.write_text(raw("refactor the billing parser", cwd=work_dir))
-    r = up(work, yes=True)
-    assert "git.acme.io, which isn't a public git host" in r["stopped"] and "--force" in r["stopped"] and len(sent) == 1
-    # editing the cleaned file doesn't make a private repo public
-    r2 = up(r["path"], yes=True)
-    assert "isn't a public git host" in r2["stopped"] and r2["folder"] == work_dir and len(sent) == 1
-    assert up(r["path"], yes=True, force=True, title="Refactor a parser")["uploaded"] and sent[-1] == "Refactor a parser"
-    # an excluded folder stops it too
+    # an excluded folder stops it, and --force is how you say this one anyway
     ct.save_config({"exclude": ["/home/jane/oss"]})
-    assert "excluded" in up(plain, yes=True)["stopped"]
+    r = up(plain, yes=True)
+    assert "excluded" in r["stopped"] and "--force" in r["stopped"] and len(sent) == 1
+    # editing the cleaned file doesn't take it out of the folder it came from
+    r2 = up(r["path"], yes=True)
+    assert "excluded" in r2["stopped"] and r2["folder"] == "/home/jane/oss/tool" and len(sent) == 1
+    assert up(r["path"], yes=True, force=True, title="Refactor a parser")["uploaded"] and sent[-1] == "Refactor a parser"
     ct.save_config({})
     monkeypatch.setattr(ct, "MAX_UPLOAD", 100)
     assert "MB" in up(plain, yes=True)["stopped"]
@@ -180,7 +87,7 @@ def test_numbers_mean_the_last_list(tmp_path, monkeypatch):
     order = [("claude-code", str(a), 300, 2.0), ("claude-code", str(b), 300, 1.0)]
     monkeypatch.setattr(ct, "discover", lambda sub=False, with_time=False: order if with_time else [x[:3] for x in order])
     rows = ct.sessions()
-    assert [r["n"] for r in rows] == [1, 2] and rows[0]["first"] == "first task" and rows[0]["privacy"] == {"held": None, "reasons": []}
+    assert [r["n"] for r in rows] == [1, 2] and rows[0]["first"] == "first task" and "privacy" not in rows[0]
     order.reverse()  # another agent touched b, so it's now the newest
     assert ct.resolve("1") == str(a)
     assert ct.sessions()[0]["path"] == str(b) and ct.resolve("1") == str(b)
@@ -204,11 +111,11 @@ def test_mcp_and_json(tmp_path):
     assert out[0]["result"]["serverInfo"]["name"] == "commontraces"
     assert {t["name"] for t in out[1]["result"]["tools"]} >= {"list_sessions", "prepare_session", "upload_draft", "publish_draft", "folders", "login"}
     prepared = json.loads(out[2]["result"]["content"][0]["text"])
-    assert prepared["privacy"] == {"held": None, "reasons": []} and prepared["path"].endswith(".cleaned.jsonl")
+    assert "privacy" not in prepared and prepared["path"].endswith(".cleaned.jsonl")
     assert "Not logged in" in out[3]["result"]["content"][0]["text"]
     assert out[4]["error"]["code"] == -32602
     j = subprocess.run(cli + ["check", str(f), "--json"], capture_output=True, text=True, env=env)
-    assert json.loads(j.stdout)["privacy"] == {"held": None, "reasons": []}
+    assert set(json.loads(j.stdout)) == {"path", "folder", "allowed", "first", "replaced"}
     w = subprocess.run(cli + ["whoami", "--json"], capture_output=True, text=True, env=env)
     assert json.loads(w.stdout) == {"logged_in": False, "site": "http://127.0.0.1:9"}
     u = subprocess.run(cli + ["upload", str(f), "--json"], capture_output=True, text=True, env=env)
@@ -278,29 +185,6 @@ def test_folder_patterns(tmp_path, monkeypatch):
     assert ct.short_dir("/home/jane/x") == "~/x" and ct.short_dir("/home/janet/x") == "/home/janet/x"
 
 
-def test_repos_a_session_touched(tmp_path, monkeypatch):
-    # It ran in ~, but its commands and output are full of paths into a company repo.
-    import re
-    home = str(tmp_path)
-    monkeypatch.setattr(ct, "HOME", home)
-    monkeypatch.setattr(ct, "_HOME_PATH", re.compile(re.escape(home) + r"[/\\]+[^\s\"'`<>|*?()\[\]{},;:=]+"))
-    company = repo(tmp_path, "git@git.acme-corp.io:pay/billing.git", name="billing")
-    public = repo(tmp_path, "https://github.com/jane/tool.git", license=True, name="tool")
-    said = f"cat {company}/src/export.py and compare it with {public}/README.md and {home}/.cache/x and {home}/notes.txt"
-    assert [r["root"] for r in ct.touched_repos(said)] == [company, public]
-    pv = ct.privacy_check(trace("tidy up", tool=said), folder=home, local=True)
-    assert "touches files in ~/billing (a repo on git.acme-corp.io)" in pv["held"]
-    assert ct._clear(ct.privacy_check(trace("tidy up", tool=said)))              # the site never looks at its own disk
-    assert ct.privacy_check(trace("tidy up", tool=said), folder=company, local=True)["reasons"][0]["why"].startswith("it ran in")
-    assert len(ct.privacy_check(trace("tidy up", tool=said), folder=company, local=True)["reasons"]) == 1
-    # A cleaned file has the home path redacted, so prep records the repos and upload looks at them again.
-    p = tmp_path / "s.jsonl"
-    p.write_text(raw(said, cwd=home))
-    r = ct.prepare(str(p))
-    assert r["privacy"]["held"]
-    assert ct.prepare(r["path"])["privacy"]["held"]
-
-
 def test_login_started_elsewhere_names_the_site(tmp_path, monkeypatch):
     monkeypatch.delenv("COMMONTRACES_SITE", raising=False)
     assert ct.site_of() == ct.DEFAULT_SITE
@@ -325,10 +209,10 @@ def test_times_for_since_and_until():
 
 
 def some_sessions(tmp_path, monkeypatch):
-    """Five sessions: two projects, two agents, a day apart, and one in a private repo."""
+    """Five sessions: three projects, two agents, a day apart."""
     import time
     now = time.time()
-    work = repo(tmp_path, "git@git.acme.io:platform/billing.git", name="billing")
+    work = "/home/jane/work/billing"
     spec = [("a", "claude-code", "/home/jane/oss/tool", 0.5, "fix the parser"),
             ("b", "codex", "/home/jane/oss/tool", 1.5, "add retries"),
             ("c", "claude-code", "/home/jane/oss/tool/docs", 2.5, "write the docs"),
@@ -352,7 +236,7 @@ def test_narrowing_the_list(tmp_path, monkeypatch):
     assert first(until=now - 2 * 86400) == ["write the docs", "bump the version", "refactor billing"]
     assert first(since=now - 3 * 86400, until=now - 86400) == ["add retries", "write the docs"]
     assert first(agents=["codex"]) == ["add retries"] and len(first(agents=["claude"])) == 4
-    assert "refactor billing" in first() and "refactor billing" not in first(clear=True) and len(first(clear=True)) == 4
+    assert len(first()) == 5
     assert first(folders=["/home/jane/oss/tool"], agents=["claude"], since=now - 86400) == ["fix the parser"]
     # the numbers are still the ones from the whole list, so `upload 2` means the same session
     assert [r["n"] for r in ct.sessions(limit=None, agents=["codex"])] == [2]
@@ -360,8 +244,8 @@ def test_narrowing_the_list(tmp_path, monkeypatch):
     ct.save_config({"exclude": ["/home/jane/oss/other"]})
     assert first(folders=["/home/jane/oss"]) == ["fix the parser", "add retries", "write the docs"]
     # from the command line
-    ask = lambda **kw: type("A", (), dict(dict(folder=None, since=None, until=None, agent=None, clear=False), **kw))()
-    assert ct.filters_of(ask(folder=["."], clear=True)) == {"folders": ["."], "clear": True}
+    ask = lambda **kw: type("A", (), dict(dict(folder=None, since=None, until=None, agent=None), **kw))()
+    assert ct.filters_of(ask(folder=["."], agent=["codex"])) == {"folders": ["."], "agents": ["codex"]}
     with pytest.raises(SystemExit, match="no agent called nope"):
         ct.filters_of(ask(agent=["nope"]))
     with pytest.raises(SystemExit, match="later than"):
@@ -372,27 +256,26 @@ def test_sessions_counted_by_folder(tmp_path, monkeypatch, capsys):
     """Where someone's sessions are, in a few lines: what an agent shows before it asks which ones to share."""
     some_sessions(tmp_path, monkeypatch)
     s = ct.by_folder(ct.sessions(limit=None))
-    # clear: the check saw nothing. held: the session ran in a repo that isn't public. There is no rating.
-    assert (s["sessions"], s["clear"], s["held"], s["too_big"], s["more_folders"]) == (5, 4, 1, 0, 0)
-    assert not {"low", "medium", "high"} & set(s) and not {"low", "medium", "high"} & set(s["folders"][0])
+    assert (s["sessions"], s["too_big"], s["more_folders"]) == (5, 0, 0)
+    # counts and the newest first message, and nothing that rates a folder's sessions
+    assert set(s) == {"sessions", "too_big", "folders", "more_folders", "more_sessions"}
+    assert set(s["folders"][0]) == {"folder", "sessions", "too_big", "last_active", "latest"}
     # the folder with the most sessions first, then the one used most recently
     assert [(os.path.basename(g["folder"]), g["sessions"]) for g in s["folders"]] == [("tool", 2), ("docs", 1), ("other", 1), ("billing", 1)]
-    tool, billing = s["folders"][0], s["folders"][3]
-    assert tool["latest"] == "fix the parser" and tool["clear"] == 2 and tool["seen"] == {}
-    assert billing["held"] == 1 and billing["clear"] == 0 and billing["seen"] == {"private repo": 1}
-    assert tool["last_active"] > s["folders"][1]["last_active"]
+    tool = s["folders"][0]
+    assert tool["latest"] == "fix the parser" and tool["last_active"] > s["folders"][1]["last_active"]
     # past the first few folders, the rest are counted, not listed
     few = ct.by_folder(ct.sessions(limit=None), 1)
     assert [g["sessions"] for g in few["folders"]] == [2] and (few["more_folders"], few["more_sessions"], few["sessions"]) == (3, 3, 5)
     # from the command line: a table, or the same numbers as JSON
     assert ct.main(["list", "--by-folder", "-n", "2"]) == 0
     out = capsys.readouterr().out
-    assert out.startswith("5 sessions in 4 folders. The privacy check saw nothing in 4, and 1 ran in a repo that isn't public.")
+    assert out.startswith("5 sessions in 4 folders.\n\nsessions  last  folder")
     assert "/home/jane/oss/tool " in out and "fix the parser" in out and "billing" not in out
     assert "2 more folders hold 2 sessions. `-n 4` shows every folder." in out
     assert ct.main(["list", "--by-folder", "--folder", "/home/jane/oss", "--json"]) == 0
     got = json.loads(capsys.readouterr().out)
-    assert got["sessions"] == 4 and [g["sessions"] for g in got["folders"]] == [2, 1, 1] and got["held"] == 0 and got["clear"] == 4
+    assert got["sessions"] == 4 and [g["sessions"] for g in got["folders"]] == [2, 1, 1]
     assert ct.main(["list", "--by-folder", "--since", "1h"]) == 0 and capsys.readouterr().out == "No sessions match.\n"
     # and for an agent that uses the MCP tools
     got = json.loads(ct.mcp_call("list_sessions", {"by_folder": True, "limit": 1}))
@@ -407,7 +290,7 @@ def test_ranges():
         ct.expand_targets(["8-3"])
 
 
-def test_a_batch_leaves_out_a_private_repo_and_stops_at_the_limit(tmp_path, monkeypatch):
+def test_a_batch_stops_at_the_sites_limit(tmp_path, monkeypatch):
     order, _ = some_sessions(tmp_path, monkeypatch)
     sent, said = [], []
 
@@ -424,18 +307,18 @@ def test_a_batch_leaves_out_a_private_repo_and_stops_at_the_limit(tmp_path, monk
     assert sent == [("fix the parser", True), ("add retries", True)]
     assert [r["uploaded"] for r in res] == [True, True, False, False, False]
     assert res[2]["status"] == 409 and res[3]["status"] == 429
-    assert "isn't a public" in res[4]["stopped"] and "--force" in res[4]["stopped"]   # never tried, limit or not
+    assert res[4]["stopped"].startswith("not tried: ")   # the site said to slow down, so the rest wait
     assert any("draft 1" in x for x in said) and any("stopped taking uploads" in x for x in said)
     assert any("commontraces publish 1 2" in x for x in said)
     # a script has to say yes, as for one session
     sent.clear()
     res = ct.upload_batch("http://site", "tok", ct.sessions(limit=2), interactive=False, say=lambda *_: None)
     assert not sent and all("--yes" in r["stopped"] for r in res)
-    # sessions you name go the same way, and force lets a high one through
+    # sessions you name go the same way
     monkeypatch.setattr(ct, "upload_draft", lambda *a, **k: (sent.append(a[3]), {"id": 9, "review_url": "u"})[1])
     rows = ct.rows_for(["1", "5", order[1][1]])
     assert [r["n"] for r in rows] == [1, 5, None] and rows[2]["harness"] == "codex"
-    ct.upload_batch("http://site", "tok", rows, interactive=False, yes=True, force=True, say=lambda *_: None)
+    ct.upload_batch("http://site", "tok", rows, interactive=False, yes=True, say=lambda *_: None)
     assert sent == ["fix the parser", "refactor billing", "add retries"]
 
 
@@ -675,11 +558,6 @@ def test_an_agent_publishes_with_one_command(tmp_path, monkeypatch, capsys):
     # anonymously, the account comes off as it goes public, and the cli says what that means
     r = up(yes=True, publish=True, anonymous=True)
     assert published[-1] == ("k7mq2x9d43", True) and "you can't delete it" in said[-1]
-    # a session from a repo that isn't public is never published this way
-    work = tmp_path / "work.jsonl"
-    work.write_text(raw("refactor billing", cwd=repo(tmp_path, "git@git.acme.io:platform/billing.git")))
-    r = ct.upload_one("http://site", "tok", str(work), interactive=False, out=said.append, yes=True, publish=True)
-    assert not r["uploaded"] and "--force" in r["stopped"] and len(published) == 2
     # if the site won't publish, the draft stays, and the result says why
     monkeypatch.setattr(ct, "publish_draft", lambda *a, **k: (_ for _ in ()).throw(ct.SiteError(429, "slow down a little")))
     r = up(yes=True, publish=True)
@@ -739,56 +617,45 @@ def test_at_the_keyboard_publishing_is_one_typed_yes(monkeypatch):
     assert "It is a private draft for now. Publish it from its link, or with `commontraces publish k7mq2x9d43`." in ct.after_words(one)
 
 
-def test_what_the_check_saw_leaves_a_session_out_until_someone_adds_it(tmp_path, monkeypatch):
-    """There is no rating. A session the check saw nothing in goes ahead, and one it saw
-    anything in waits for a person: --force from a script or an agent, a yes at the keyboard."""
-    sent, published = site_that_publishes(monkeypatch)
-    f = tmp_path / "said.jsonl"
-    f.write_text(raw("this spec is strictly confidential, turn it into a parser for our customers"))
-    up = lambda **kw: ct.upload_one("http://site", "tok", str(f), interactive=False, out=lambda *_: None, **kw)
-    r = up(yes=True, publish=True)
-    assert not r["uploaded"] and not sent and r["stopped"].startswith("the privacy check saw something in it: text marked confidential")
-    assert r["stopped"].endswith("A session like that is left out. If the user says this one is fine to share, run again with --force")
-    assert up(yes=True, publish=True, force=True)["published"] and len(published) == 1
-    # on the review screen the person saw what the check saw and put the session back: that is the say-so
-    assert up(yes=True, seen_ok=True)["uploaded"]
-    # but it doesn't stand in for --force on a repo that isn't public
-    work = tmp_path / "work.jsonl"
-    work.write_text(raw("refactor billing", cwd=repo(tmp_path, "git@git.acme.io:platform/billing.git")))
-    r = ct.upload_one("http://site", "tok", str(work), interactive=False, out=lambda *_: None, yes=True, seen_ok=True)
-    assert not r["uploaded"] and "isn't a public git host" in r["stopped"]
-    # at the keyboard it says what it saw and asks, and no is the end of it
-    asked = []
-    monkeypatch.setattr(ct, "offer_model", lambda: None)
-    monkeypatch.setattr(ct, "_ask", lambda q, default="": asked.append(q) or "n")
-    said = []
-    r = ct.upload_one("http://site", "tok", str(f), interactive=True, out=said.append, model=False)
-    assert r["stopped"] == "you said no" and asked == ["Upload it as a private draft? [Y/n] "]
-    assert any(x.startswith("Before you share it:") and "text marked confidential" in x for x in said)
+def test_nothing_is_held_back_for_what_a_session_is_about(tmp_path, monkeypatch, capsys):
+    """The cli cleans a session and uploads it. It has no check for a private repo, the
+    word confidential, a work email, a work folder or pictures: which sessions to share
+    is up to the person and their agent, and `exclude` keeps a folder out."""
+    import urllib.request
+    for gone in ("privacy_check", "PRIVACY_SIGNALS", "repo_public", "touched_repos", "_clear", "_tag"):
+        assert not hasattr(ct, gone)
 
-
-def test_a_batch_takes_only_what_the_check_saw_nothing_in(tmp_path, monkeypatch, capsys):
+    def no_network(*a, **k):
+        raise AssertionError("listing or cleaning a session asked the network")
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", no_network)
+    monkeypatch.setattr(urllib.request, "urlopen", no_network)
     sent, published = site_that_publishes(monkeypatch)
+    work = repo(tmp_path, "git@git.acme.io:platform/billing.git", name="work")
     order = []
-    for i, text in enumerate(["fix the parser", "this is strictly confidential: fix the importer", "write the docs"]):
+    for i, text in enumerate(["this spec is strictly confidential, turn it into a parser for our customers",
+                              "email bob@acme-corp.com about db1.prod.acme.internal", "fix the parser"]):
         f = tmp_path / f"{i}.jsonl"
-        f.write_text(raw(text))
+        f.write_text(raw(text, cwd=work))
         order.append(("claude-code", str(f), 300, 1000.0 - i))
     monkeypatch.setattr(ct, "discover", lambda sub=False, with_time=False: order if with_time else [x[:3] for x in order])
-    res = ct.upload_batch("http://site", "tok", ct.sessions(limit=None), interactive=False, yes=True, publish=True, say=lambda *_: None)
-    assert [r["uploaded"] for r in res] == [True, False, True] and sent == ["fix the parser", "write the docs"]
-    assert res[1]["stopped"].startswith("the privacy check saw something in it (text marked confidential") and "upload it by itself" in res[1]["stopped"]
-    assert len(published) == 2
-    # --force takes it too, and so does naming it on the review screen
-    sent.clear()
-    res = ct.upload_batch("http://site", "tok", ct.sessions(limit=None), interactive=False, yes=True, force=True, say=lambda *_: None)
-    assert [r["uploaded"] for r in res] == [True, True, True]
-    res = ct.upload_batch("http://site", "tok", [dict(ct.sessions(limit=None)[1], picked=True)], interactive=False, yes=True, say=lambda *_: None)
-    assert res[0]["uploaded"]
-    # at the keyboard it says which ones it leaves out, and how to share one
+    rows = ct.sessions(limit=None)
+    assert len(rows) == 3 and all("privacy" not in r for r in rows)
+    # an agent's one command publishes it, with no --force
+    r = ct.upload_one("http://site", "tok", order[0][1], interactive=False, out=lambda *_: None, yes=True, publish=True)
+    assert r["published"] and "privacy" not in r and len(published) == 1
+    # several at once take every session that matched
+    res = ct.upload_batch("http://site", "tok", ct.sessions(limit=None), interactive=False, yes=True, say=lambda *_: None)
+    assert [x["uploaded"] for x in res] == [True, True, True]
+    # at the keyboard it asks for a title and nothing else
+    asked, said = [], []
     monkeypatch.setattr(ct, "offer_model", lambda: None)
-    monkeypatch.setattr(ct, "_ask", lambda q, default="": "n")
-    capsys.readouterr()
-    ct.upload_batch("http://site", "tok", ct.sessions(limit=None), interactive=True, model=False)
+    monkeypatch.setattr(ct, "_ask", lambda q, default="": asked.append(q) or default)
+    r = ct.upload_one("http://site", "tok", order[0][1], interactive=True, out=said.append, model=False)
+    assert r["uploaded"] and len(asked) == 1 and asked[0].startswith("Title [")
+    assert not any("Before you share" in x or "privacy check" in x for x in said)
+    # the list has no note column, and --clear is gone with what it filtered on
+    assert ct.main(["list"]) == 0
     out = capsys.readouterr().out
-    assert "Leaving out 2: the privacy check saw something in it. `commontraces check 2` says what, and `commontraces upload 2` uploads one after asking you." in out
+    assert "confidential" in out and "private repo" not in out and "privacy check" not in out
+    with pytest.raises(SystemExit):
+        ct.main(["list", "--clear"])

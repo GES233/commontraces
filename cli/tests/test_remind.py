@@ -26,7 +26,6 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(ct, "HOME", str(h))
     monkeypatch.setattr(ct, "SOURCES", {"claude-code": [str(h / ".claude" / "projects" / "**" / "*.jsonl")]})
     monkeypatch.setattr(ct, "SQLITE_SOURCES", {k: [] for k in ct.SQLITE_SOURCES})
-    ct._MEMO.clear()
 
     def no_network(*a, **k):
         raise AssertionError("the reminder asked the network")
@@ -93,20 +92,19 @@ def test_nothing_to_say(home):
     session(home, "one-long-request", turns=1, tools=12)       # however many tool calls it took
     session(home, "still-going", age=45 * 60)                  # changed within the hour
     session(home, "long-ago", age=20 * DAY)                    # not news
-    session(home, "at-work", cwd="/home/jane/acme-internal/api")  # the privacy check doesn't rate it low
     assert line() == ""
-    assert not LATER  # all rated on the spot, nothing left for later
+    assert not LATER  # all read on the spot, nothing left for later
 
 
 def test_counts_what_is_worth_sharing(home):
     session(home, "a")
-    assert line() == ("commontraces: 1 finished session looks safe to share. Run `commontraces` to see it, "
+    assert line() == ("commontraces: you have 1 finished session to share. Run `commontraces` to see it, "
                       "or `commontraces remind off` to stop these notes.")
     session(home, "b", at=T0 + 2 * DAY)
     session(home, "c", at=T0 + 2 * DAY)
-    session(home, "at-work", cwd="/home/jane/acme-internal/api", at=T0 + 2 * DAY)
+    session(home, "at-work", cwd="/home/jane/acme-internal/api", at=T0 + 2 * DAY)  # counts like any other: nothing rates a session
     said = line(T0 + 2 * DAY)
-    assert said.startswith("commontraces: 2 finished sessions look safe to share. Run `commontraces` to see them,")
+    assert said.startswith("commontraces: you have 3 finished sessions to share. Run `commontraces` to see them,")
     assert "\n" not in said and len(said) < 160
 
 
@@ -114,9 +112,9 @@ def test_folder_settings_apply(home):
     work = session(home, "w", cwd="/home/jane/side/api")
     ct.save_config({"exclude": ["/home/jane/side"]})
     assert line() == ""
-    assert "ok" not in state(home)["seen"][work]  # an excluded session isn't even read for a rating
+    assert "ok" not in state(home)["seen"][work]  # an excluded session isn't even read
     ct.save_config({})
-    assert "1 finished session" in line(T0 + 3600)  # allowed again: now it's rated, and counted
+    assert "1 finished session" in line(T0 + 3600)  # allowed again: now it's read, and counted
     session(home, "elsewhere", cwd="/home/jane/play/x", at=T0 + 2 * DAY)
     ct.save_config({"include": ["/home/jane/oss"]})
     assert line(T0 + 2 * DAY) == ""
@@ -130,7 +128,7 @@ def test_an_uploaded_session_is_not_brought_up(home, monkeypatch):
     assert res["uploaded"] and list(state(home)["uploaded"]) == [a]
     assert line() == ""
     session(home, "b")
-    assert "1 finished session looks" in line(T0 + 3600)
+    assert "have 1 finished session to share" in line(T0 + 3600)
 
 
 def test_once_a_day_then_less_often(home):
@@ -138,7 +136,7 @@ def test_once_a_day_then_less_often(home):
     assert line(T0)
     session(home, "s1", at=T0 + 3600, age=40 * 60)
     assert line(T0 + 3600) == ""                               # one line a day at most
-    assert "1 finished session looks" in line(T0 + DAY + 60)   # the next day, and only the new one
+    assert "have 1 finished session to share" in line(T0 + DAY + 60)   # the next day, and only the new one
     session(home, "s2", at=T0 + 3 * DAY)
     assert line(T0 + 3 * DAY) == ""                            # ignored once: three days this time
     assert line(T0 + 4 * DAY + 120)
@@ -152,7 +150,7 @@ def test_once_a_day_then_less_often(home):
     assert line(T0 + 71 * DAY) == "" and state(home)["ignored"] == 5  # and it stays at thirty
     ct.remind_uploaded(session(home, "shared", at=T0 + 70 * DAY))     # you shared something: back to one a day
     assert state(home)["ignored"] == 0
-    assert "1 finished session looks" in line(T0 + 71 * DAY + 60)
+    assert "have 1 finished session to share" in line(T0 + 71 * DAY + 60)
     session(home, "s6", at=T0 + 72 * DAY)
     assert line(T0 + 72 * DAY + 120)
 
@@ -165,7 +163,7 @@ def test_each_session_once(home):
     assert line(T0 + 4 * DAY) == ""
     assert list(state(home)["told"]) == [a]
     session(home, "b", at=T0 + 6 * DAY)
-    assert "1 finished session looks" in line(T0 + 6 * DAY)
+    assert "have 1 finished session to share" in line(T0 + 6 * DAY)
 
 
 def test_two_agents_starting_together_get_one_line(home):
@@ -186,13 +184,13 @@ def test_a_cold_start_does_a_little_now_and_the_rest_later(home, monkeypatch, ca
     assert state(home)["seen"] == {} and len(LATER) == 1
     LATER.pop()()  # what the hook leaves for a process of its own, after it has answered
     assert all(state(home)["seen"][p]["ok"] is True for p in (a, b))
-    assert "2 finished sessions look" in cli(capsys, "remind")[1]
+    assert "have 2 finished sessions to share" in cli(capsys, "remind")[1]
     assert not LATER
 
 
 def test_out_of_time_means_next_time(home, monkeypatch):
     a = session(home, "a")
-    assert "1 finished session looks" in line(T0)
+    assert "have 1 finished session to share" in line(T0)
     b = session(home, "b", at=T0 + 2 * DAY)
     session(home, "c", turns=3, at=T0 + 2 * DAY, age=3 * 3600)
     monkeypatch.setattr(ct, "REMIND_NOW", (0.3, os.path.getsize(b) - 1))  # c is small enough to rate in the hook, b isn't
@@ -200,7 +198,7 @@ def test_out_of_time_means_next_time(home, monkeypatch):
     assert said == "" and [p for p, _ in cold] == [b]     # it waits for b, to say it all in one line
     assert list(state(home)["told"]) == [a]
     ct.remind_catch_up(cold)
-    assert "2 finished sessions look" in line(T0 + 2 * DAY + 60)
+    assert "have 2 finished sessions to share" in line(T0 + 2 * DAY + 60)
 
 
 def test_too_big_to_read_unasked(home, monkeypatch):
@@ -211,24 +209,24 @@ def test_too_big_to_read_unasked(home, monkeypatch):
     monkeypatch.setattr(ct, "REMIND_LATER", (20, 100))    # and too big to read behind your back, too
     ct.remind_catch_up(cold)
     monkeypatch.setattr(ct, "REMIND_NOW", (0.3, 1 << 20))
-    assert ct.remind_line(T0 + 60) == ("", [])            # left for `commontraces list` to rate
-    assert [r["privacy"] for r in ct.sessions()] == [{"held": None, "reasons": []}]
-    assert "1 finished session looks" in line(T0 + 3600)
+    assert ct.remind_line(T0 + 60) == ("", [])            # left for `commontraces list` to read
+    assert len(ct.sessions()) == 1
+    assert "have 1 finished session to share" in line(T0 + 3600)
 
 
-def test_a_session_that_never_finishes_rating_is_tried_once(home, monkeypatch, capsys):
+def test_a_session_that_never_finishes_reading_is_tried_once(home, monkeypatch, capsys):
     session(home, "fine", age=3 * 3600)
-    stuck = session(home, "stuck")  # the newer of the two, so it's rated first
+    stuck = session(home, "stuck")  # the newer of the two, so it's read first
     real, tried = ct.session_info, []
 
     class Killed(BaseException):
         """The agent gave up on the hook and stopped it."""
 
-    def info(path, check=True, cache=None):
-        if check and path == stuck:
+    def info(path, read=True, cache=None):
+        if read and path == stuck:
             tried.append(path)
             raise Killed()
-        return real(path, check=check, cache=cache)
+        return real(path, read=read, cache=cache)
     monkeypatch.setattr(ct, "session_info", info)
     assert cli(capsys, "remind", "--for", "codex") == (0, "", "")
     assert tried == [stuck] and state(home)["seen"][stuck]["ok"] is None
@@ -243,25 +241,25 @@ def test_a_session_that_never_finishes_rating_is_tried_once(home, monkeypatch, c
     assert ct.remind_line(T0 + 2 * DAY) == ("", [])
 
 
-def test_uses_what_a_normal_run_already_rated(home, monkeypatch):
+def test_uses_what_a_normal_run_already_read(home, monkeypatch):
     session(home, "a"), session(home, "b"), session(home, "at-work", cwd="/home/jane/acme-internal/api")
     assert len(ct.sessions()) == 3
     cache = (home / ".cache" / "commontraces" / "sessions.json").read_bytes()
-    monkeypatch.setattr(ct, "_remind_rate", lambda *a, **k: pytest.fail("rated a session the cache already had"))
-    assert "2 finished sessions look" in line()
+    monkeypatch.setattr(ct, "_remind_rate", lambda *a, **k: pytest.fail("read a session the cache already had"))
+    assert "have 3 finished sessions to share" in line()
     # The reminder leaves the list's cache alone: the numbers in `commontraces list` come from it.
     assert (home / ".cache" / "commontraces" / "sessions.json").read_bytes() == cache
 
 
-def test_a_rating_from_before_turns_were_counted_is_redone(home):
+def test_a_cache_entry_from_before_turns_were_counted_is_redone(home):
     a = session(home, "a")
     ct.sessions()
     cache = ct.load_cache()
     assert cache[a]["turns"] == 4 and cache[a]["messages"] == 16
     del cache[a]["turns"]  # as an older commontraces left it
     ct.save_cache(cache)
-    assert "1 finished session looks" in line()
-    assert state(home)["seen"][a]["ok"] is True  # rated by the reminder itself
+    assert "have 1 finished session to share" in line()
+    assert state(home)["seen"][a]["ok"] is True  # read by the reminder itself
 
 
 def test_turns_are_what_the_person_asked():
@@ -273,24 +271,17 @@ def test_turns_are_what_the_person_asked():
     assert ct._turns(text) == 2 and ct._turns("") == 0
 
 
-def test_never_asks_the_network(home, monkeypatch, tmp_path):
-    """Whether a repo is public decides the rating, and only a normal run asks. Until one
-    has, a session in that repo isn't counted."""
-    monkeypatch.delenv("COMMONTRACES_OFFLINE")  # the fixture's closed network would fail the test if it were asked
+def test_never_asks_the_network(home, tmp_path):
+    """A session in a git repo counts like any other: nothing looks the repo up, here or
+    anywhere else in the cli. The fixture fails the test if the network is asked."""
     for name in ("open", "closed"):
         d = tmp_path / name
         (d / ".git").mkdir(parents=True)
-        (d / ".git" / "config").write_text(f'[remote "origin"]\n\turl = git@github.com:acme/{name}.git\n')
-        (d / "LICENSE").write_text("MIT")
+        (d / ".git" / "config").write_text(f'[remote "origin"]\n\turl = git@git.acme.io:acme/{name}.git\n')
         session(home, name, cwd=str(d))
-    assert line() == ""
+    assert "have 2 finished sessions to share" in line()
     seen = state(home)["seen"]
-    assert sorted(s["need"] for s in seen.values()) == [["github.com/acme/closed"], ["github.com/acme/open"]]
-    assert all(s["ok"] is None for s in seen.values())
-    assert line(T0 + 3600) == ""  # still nobody has asked
-    ct.save_cache({"repos": {"github.com/acme/open": [True, T0], "github.com/acme/closed": [False, T0]}})
-    assert "1 finished session looks" in line(T0 + 2 * 3600)
-    assert sorted(str(s["ok"]) for s in state(home)["seen"].values()) == ["False", "True"]
+    assert len(seen) == 2 and all(s["ok"] is True and "need" not in s for s in seen.values())
 
 
 @pytest.mark.parametrize("shape,quiet", [(None, ""), ("claude-code", ""), ("codex", ""), ("antigravity", "{}\n")])
@@ -313,7 +304,7 @@ def test_broken_files_do_not_break_it(home, capsys):
     (home / ".cache" / "commontraces" / "remind.json").write_text('{"told": 5, "next": "soon", "seen": [')
     (home / ".cache" / "commontraces" / "sessions.json").write_text('["not", "a", "cache"]')
     code, out, err = cli(capsys, "remind", "--for", "codex")
-    assert (code, err) == (0, "") and "1 finished session looks" in json.loads(out)["systemMessage"]
+    assert (code, err) == (0, "") and "have 1 finished session to share" in json.loads(out)["systemMessage"]
     (home / ".claude" / "projects" / "-home-jane-oss-tool" / "junk.jsonl").write_bytes(b"\x00\xff{{{" * 200)
     os.utime(home / ".claude" / "projects" / "-home-jane-oss-tool" / "junk.jsonl", (T0 - 7200, T0 - 7200))
     assert cli(capsys, "remind") == (0, "", "")
@@ -609,7 +600,7 @@ def test_auto_on_takes_a_login_and_a_yes(home, capsys):
     code, out, _ = cli(capsys, "auto", "on", "--yes")
     assert code == 0 and "Claude Code: on" in out and "Automatic drafts: on" in out
     assert "Nothing is published" in out and "deleted after 7 days" in out and "The privacy model isn't installed" in out
-    assert "Claude Code, Codex or Antigravity" in out and "at most five per start" in out and "pauses it" in out
+    assert "Claude Code, Codex or Antigravity" in out and "up to five finished sessions from the last two weeks" in out and "pauses it" in out
     assert "Nothing is uploaded until you do that yourself" not in out   # the reminder's own closing words don't apply
     assert ct.load_config()["auto"]["hooks"] == ["claude-code"]
     assert cli(capsys, "auto", "status")[1] == "Automatic drafts: on\nYour drafts: https://ct.example/account#drafts\n"
@@ -630,20 +621,22 @@ def test_auto_on_takes_a_login_and_a_yes(home, capsys):
     assert cli(capsys, "auto", "off")[1] == "Automatic drafts were off already.\n"
 
 
-def test_with_auto_on_the_hook_queues_what_looks_safe_and_asks_nobody(auto, capsys):
+def test_with_auto_on_the_hook_queues_the_finished_sessions_and_asks_nobody(auto, capsys):
     a, b = session(auto, "one"), session(auto, "two")
     session(auto, "short", turns=2)
-    session(auto, "at-work", cwd="/home/jane/acme-internal/api")
     session(auto, "still-going", age=20 * 60)
+    ct.save_config(dict(ct.load_config(), exclude=["/home/jane/acme-internal"]))
+    session(auto, "at-work", cwd="/home/jane/acme-internal/api")          # a folder you excluded is never queued
     assert cli(capsys, "remind", "--for", "claude-code") == (0, "", "")   # no line asking: the uploader is started
     assert SPAWNED == [["auto", "run"]] and sorted(state(auto)["auto"]["queue"]) == sorted([a, b])
     # with it off, the same sessions get the reminder's line, and nothing is started
     del SPAWNED[:]
-    ct.save_config({"site": "https://ct.example", "token": "ct_test"})
+    ct.save_config({"site": "https://ct.example", "token": "ct_test", "exclude": ["/home/jane/acme-internal"]})
     (auto / ".cache" / "commontraces" / "remind.json").unlink()
-    assert "2 finished sessions look safe to share" in cli(capsys, "remind")[1] and SPAWNED == []
+    assert "you have 2 finished sessions to share" in cli(capsys, "remind")[1] and SPAWNED == []
     # and turning it on after that line still queues them: being mentioned once isn't a no
-    ct.save_config({"site": "https://ct.example", "token": "ct_test", "auto": {"since": 1, "hooks": []}})
+    ct.save_config({"site": "https://ct.example", "token": "ct_test", "auto": {"since": 1, "hooks": []},
+                    "exclude": ["/home/jane/acme-internal"]})
     doc = state(auto)
     doc["next"] = 0
     (auto / ".cache" / "commontraces" / "remind.json").write_text(json.dumps(doc))
@@ -657,7 +650,7 @@ def test_the_uploader_takes_a_few_at_a_run_and_says_so_once_a_day(auto, capsys, 
 
     def one(path):   # the check sees something in the third after a full look, and the rest upload
         done.append(path)
-        return {"stopped": "the privacy check says medium"} if path == paths[2] else {"uploaded": True, "id": 100 + len(done)}
+        return {"stopped": "lines [3] still look like secrets"} if path == paths[2] else {"uploaded": True, "id": 100 + len(done)}
     monkeypatch.setattr(ct, "_auto_one", one)
     os.utime(paths[0], None)   # picked up again a moment ago: it waits, and isn't given up on
     assert ct.auto_run() == 0 and done == paths[1:5] and paths[0] not in state(auto)["auto"]["tried"]
@@ -705,16 +698,18 @@ def test_the_uploader_stops_when_the_site_says_drafts_go_unread(auto, monkeypatc
     assert au["queue"] == [extra] and extra not in au["tried"] and au["paused"] == ""
 
 
-def test_only_a_session_the_check_sees_nothing_in_is_uploaded_unwatched(home, monkeypatch):
+def test_an_unwatched_upload_is_a_draft_and_is_never_published(home, monkeypatch):
     sent = []
     monkeypatch.setattr(ct, "upload_draft", lambda *x, **k: sent.append(k) or {"id": 9, "review_url": "u"})
+    monkeypatch.setattr(ct, "publish_draft", lambda *a, **k: pytest.fail("an automatic upload was published"))
     fine, work = session(home, "fine"), session(home, "work", cwd="/home/jane/acme-internal/api")
-    res = ct.upload_one("http://127.0.0.1:9", "tok", work, yes=True, interactive=False, out=lambda *x: None, only_clear=True, auto=True)
-    assert not res["uploaded"] and not sent
-    assert res["stopped"] == "the folder name says internal (/home/jane/acme-internal/api), and a session like that isn't uploaded without you"
-    res = ct.upload_one("http://127.0.0.1:9", "tok", fine, yes=True, interactive=False, out=lambda *x: None, only_clear=True, auto=True)
-    assert res["uploaded"] and sent[0] == {"anonymous": False, "auto": True} and "url" not in res   # a draft, never published
+    for path in (fine, work):   # what a folder is called decides nothing: `exclude` is how a folder is kept out
+        res = ct.upload_one("http://127.0.0.1:9", "tok", path, yes=True, interactive=False, out=lambda *x: None, auto=True)
+        assert res["uploaded"] and sent[-1] == {"anonymous": False, "auto": True} and "url" not in res
     assert res["title"].startswith("please fix test number 0")   # nobody was there to name it: its first request does
+    ct.save_config({"exclude": ["/home/jane/acme-internal"]})
+    res = ct.upload_one("http://127.0.0.1:9", "tok", work, yes=True, interactive=False, out=lambda *x: None, auto=True)
+    assert not res["uploaded"] and "excluded" in res["stopped"] and len(sent) == 2
 
 
 # --- the cli keeps itself current ---------------------------------------------------

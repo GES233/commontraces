@@ -500,14 +500,10 @@ def item(request: Request, iid: int = Depends(item_ref)):
         comments = c.execute("""select c.*, u.name as by from comments c join users u on u.id=c.user_id
             where c.item_id=? and c.dead=0 order by c.created""", (iid,)).fetchall()
         draft = it["published"] is None
-        # On a draft, tell its owner what the cli's privacy check sees in the text: things
-        # to look for before they publish. The site only has the cleaned text. It knows
-        # nothing of the folder or the repo behind it, and it gives no rating.
-        seen = ct.privacy_check(content_of(it))["reasons"] if draft and owner else []
         if draft and owner:
             looked(c, me)
         return render(request, "item.html", c, it=it, src=trace_src(it), comments=comments, owner=owner,
-                      draft=draft, seen=seen, asked=asked_of(it) if draft and owner else [])
+                      draft=draft, asked=asked_of(it) if draft and owner else [])
 
 
 def index_lines(base: str = ""):

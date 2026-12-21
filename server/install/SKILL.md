@@ -31,13 +31,12 @@ Run `commontraces whoami --json`.
 
 People want different things here: everything that's safe, only their open-source work, only one project, or only one topic, such as their math research. So ask before you pick, and make your first message a recommendation the user can accept with a yes.
 
-Run `commontraces list --since 6mo --by-folder --json`. It counts the sessions of the last six months by the folder they ran in, and gives the first message of each folder's newest one. For each folder, `clear` is how many sessions the privacy check saw nothing in, and `held` is how many ran in a git repo that isn't public, or touched files in one. `seen` counts what else the check noticed, such as text the user called confidential or a folder named like work. It gives the 40 folders with the most sessions and counts the rest under `more_folders`. Use another time span if the user named one.
+Run `commontraces list --since 6mo --by-folder --json`. It counts the sessions of the last six months by the folder they ran in, and gives the first message of each folder's newest one. It gives the 40 folders with the most sessions and counts the rest under `more_folders`. Use another time span if the user named one.
 
 Then send the user one short message that says:
 
 - how many sessions they have, and the few folders that hold most of them
-- which ones you'd publish: the sessions the check saw nothing in, leaving out folders that look like work
-- how many you'd leave out, and why
+- which folders you'd publish from, and which you'd leave out because they look like work for someone else or something personal
 - what a yes starts: you clean and read each one, then publish the ones with nothing private left, and a published trace is public domain
 - that they can say yes, or tell you what they'd rather share
 
@@ -45,13 +44,13 @@ For example:
 
 > You have 161 sessions from the last six months: 41 in `~/oss/tablekit`, 30 in `~/research/lattices` and 90 in `~/work/acme-api`.
 >
-> I'd share the 64 in tablekit and lattices that the privacy check saw nothing in. I'd leave out the 7 there that it flagged, and acme-api, which is a private repo.
+> I'd share the 71 in tablekit and lattices. I'd leave out acme-api, which looks like work for an employer.
 >
 > If you say yes, I'll clean each one on this machine, read it for anything private, and publish the ones that pass. They'd be public domain from then on. Or tell me what you'd rather share: one project, one topic, or only your open-source work.
 
-If the user's first message already names a folder, ask about that folder: how many of its sessions the check saw nothing in, how many you'd leave out, and that a yes publishes them. A topic needs their OK on the sessions you pick for it, as step 2 says.
+If the user's first message already names a folder, ask about that folder: how many sessions it holds, and that a yes publishes them. A topic needs their OK on the sessions you pick for it, as step 2 says.
 
-Skip the question only when the user names the sessions themselves. For "share this session", find it with `commontraces list --json`: the session you're running in is usually near the top, and it may still be growing. If more than one could be the one they mean, ask which. If the privacy check saw something in a session they named, tell the user what and wait for their answer. Otherwise go on to step 3: asking you to share it is their say-so to publish it.
+Skip the question only when the user names the sessions themselves. For "share this session", find it with `commontraces list --json`: the session you're running in is usually near the top, and it may still be growing. If more than one could be the one they mean, ask which. Then go on to step 3: asking you to share it is their say-so to publish it.
 
 The user can keep folders out with `commontraces exclude <folder>`. Sessions from those folders aren't listed. Don't go around that.
 
@@ -60,11 +59,9 @@ The user can keep folders out with `commontraces exclude <folder>`. Sessions fro
 Don't clean or publish anything, or install the privacy model, until the user has answered.
 
 - If they say yes, the sessions you proposed are the list.
-- If they name folders or a time span, that's the list. `commontraces list --folder <dir> --since <when> --clear --json` gives it. Keep `--since 6mo` unless they named another span. `--clear` keeps only the sessions the privacy check saw nothing in. It combines with `--folder`, `--since`, `--until` and `--agent`, and `.` is the current folder.
-- If they name a topic or a kind of work, you have to judge which sessions match. `commontraces list --since 6mo --clear --json` gives each session's folder and first message. Pick the ones that match, show the user that list, and wait for their OK.
+- If they name folders or a time span, that's the list. `commontraces list --folder <dir> --since <when> --json` gives it. Keep `--since 6mo` unless they named another span. `--folder`, `--since`, `--until` and `--agent` combine, and `.` is the current folder.
+- If they name a topic or a kind of work, you have to judge which sessions match. `commontraces list --since 6mo --json` gives each session's folder and first message. Pick the ones that match, show the user that list, and wait for their OK.
 - If they want to read the traces before they're public, save private drafts in step 4 and give them the links: see Drafts below.
-
-Sessions the check saw something in stay out unless the user asks for them. Say how many you left out, so they can.
 
 Their answer covers the rest of the workflow for those sessions, so you don't ask again before you publish each one. If the list is longer than about twenty, say so, and work through it newest first. Tell the user how far you are after every ten, and keep going without waiting for a reply.
 
@@ -86,7 +83,7 @@ For a long session, run `prep` in the background and wait for it. The model take
 It prints the paths of what it wrote:
 
 - `path`: the cleaned file. This is what gets published.
-- `review`: a small JSON file that says what was replaced, what the privacy check saw in the session, and under `unsure` the text the model tagged but left in, each with its line in the cleaned file.
+- `review`: a small JSON file that says what was replaced, and under `unsure` the text the model tagged but left in, each with its line in the cleaned file.
 - `image_dir`: the session's pictures as files, when it has any.
 
 ## 4. Check each one, and publish it if nothing private is left
@@ -109,7 +106,7 @@ When nothing private is left in the file, publish it:
 
 Run it on the cleaned file you read, not on a session number. Keep the title and notes free of private names. It prints the trace's `url`.
 
-Don't publish a session that is mostly about something that can't be shared, or one where you aren't sure about something you found. `upload` can also stop by itself. If lines still look like secrets, it names them: take each value out with `redact`, or by hand if `redact` leaves it alone, and run it again. If the privacy check saw something in the session, or its folder is excluded, leave it out. Pass `--force` only if the user says to share that one anyway. If the trace is too big for the site, leave it out. Don't hand the filters to `upload` to skip reading the files.
+Don't publish a session that is mostly about something that can't be shared, or one where you aren't sure about something you found. `upload` can also stop by itself. If lines still look like secrets, it names them: take each value out with `redact`, or by hand if `redact` leaves it alone, and run it again. If its folder is excluded, leave it out. Pass `--force` only if the user says to share that one anyway. If the trace is too big for the site, leave it out. Don't hand the filters to `upload` to skip reading the files.
 
 When you've been through them all, tell the user which sessions you published, with each trace's link and what you took out of it, and which ones you left out and why. If they change their mind about one, `commontraces delete <id> --yes --json` takes it off the site.
 
@@ -121,11 +118,11 @@ If the user wants to read a trace on the site before it's public, run the same `
 
 ## Reminders
 
-When you're done, mention reminders once, and run `commontraces remind on` only if the user says yes. It shows one line when a session starts in Claude Code or Codex, at most once a day, when finished sessions look safe to share. In Antigravity's terminal app the line doesn't show yet. `commontraces remind off` removes it, and `commontraces remind status` says where it's on. If the user mentions that line, start the workflow from step 1 with `--since 14d`.
+When you're done, mention reminders once, and run `commontraces remind on` only if the user says yes. It shows one line when a session starts in Claude Code or Codex, at most once a day, when there are finished sessions to share. In Antigravity's terminal app the line doesn't show yet. `commontraces remind off` removes it, and `commontraces remind status` says where it's on. If the user mentions that line, start the workflow from step 1 with `--since 14d`.
 
 ## Automatic drafts
 
-`commontraces auto on --yes` makes the cli upload finished sessions that the privacy check sees nothing in as private drafts in the background, each time Claude Code, Codex or Antigravity starts. It publishes nothing. Turn it on only if the user asks for automatic uploads: a session can then be uploaded before the user has read it. `commontraces auto status` says whether it's on and what's queued, and `commontraces auto off` turns it off. If the user reports a draft they didn't upload, explain how automatic drafts work and show them how to turn it off.
+`commontraces auto on --yes` makes the cli upload finished sessions as private drafts in the background, each time Claude Code, Codex or Antigravity starts. It publishes nothing. Turn it on only if the user asks for automatic uploads: a session can then be uploaded before the user has read it. `commontraces auto status` says whether it's on and what's queued, and `commontraces auto off` turns it off. If the user reports a draft they didn't upload, explain how automatic drafts work and show them how to turn it off.
 
 ## Deleting
 
