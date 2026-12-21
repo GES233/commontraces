@@ -521,6 +521,9 @@ def run_hook(home, command):
 
 @pytest.mark.skipif(os.name == "nt", reason="the hook's command is written for sh")
 def test_the_installed_command_end_to_end(home, capsys, monkeypatch):
+    import shutil
+    which = shutil.which  # a commontraces installed on this machine isn't the code under test
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: None if name == "commontraces" else which(name, *a, **k))
     (home / ".claude").mkdir()
     cli(capsys, "remind", "on")
     command = ours(json.loads((home / ".claude" / "settings.json").read_text()))[0]
