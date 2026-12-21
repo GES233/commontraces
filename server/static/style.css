@@ -87,6 +87,7 @@ form.search { margin: 0 0 14px; }
 .code button.copy.ok .done { display: inline; color: var(--accent); }
 #replaced { margin: 6px 0 10px; }
 .draft form p { margin: 8px 0; }
+.cf-turnstile { margin: 10px 0; }
 .code { font-size: 15px; letter-spacing: .08em; }
 .intro { margin: 12px 0 18px; max-width: 700px; }
 .intro h1 { font-size: 18px; margin: 14px 0 8px; }

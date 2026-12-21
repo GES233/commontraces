@@ -737,18 +737,25 @@ def faq(request: Request):
         return render(request, "faq.html", c)
 
 
-@app.get("/submit", response_class=HTMLResponse)
-def submit_page(request: Request):
+@app.get("/contribute", response_class=HTMLResponse)
+def contribute_page(request: Request):
+    """The same steps as the home page, ticked as far as you've got, then the upload form."""
     with db() as c:
-        if not current_user(request, c):
-            return RedirectResponse("/login?next=/submit", 303)
-        return render(request, "submit.html", c)
+        me = current_user(request, c)
+        if not me:
+            return RedirectResponse("/login?next=/contribute", 303)
+        return render(request, "contribute.html", c, steps=start_steps(c, me))
+
+
+@app.get("/submit")
+def submit_page():
+    return RedirectResponse("/contribute", 301)  # what the page was called before
 
 
 @app.get("/robots.txt")
 def robots(request: Request):
     return PlainTextResponse("User-agent: *\n" + "".join(f"Disallow: {x}\n" for x in (
-        "/api/", "/login", "/logout", "/account", "/submit", "/device", "/user/", "/search", "/dl/")) +
+        "/api/", "/login", "/logout", "/account", "/contribute", "/submit", "/device", "/user/", "/search", "/dl/")) +
         f"Sitemap: {site_url(request)}/sitemap.xml\n")
 
 

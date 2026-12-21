@@ -63,7 +63,7 @@
 <li><a href="/item/{{ ref(it) }}">{{ it.title }}</a>
   <div class="meta">{{ ago(it.published) }} | {{ it.n_comments }} feedback |
     <form class="inline" method="post" action="/item/{{ ref(it) }}/delete" onsubmit="return confirm('Delete this trace from the site? Copies others downloaded stay out there.')"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">delete</button></form></div></li>
-{% else %}<p class="dim">{% if drafts %}Nothing published yet.{% else %}Nothing yet. <a href="/submit">Share one</a>.{% endif %}</p>
+{% else %}<p class="dim">{% if drafts %}Nothing published yet.{% else %}Nothing yet. <a href="/contribute">Share one</a>.{% endif %}</p>
 {% endfor %}
 </ol>
 {% endif %}

@@ -1,16 +1,14 @@
 {% extends "base.html" %}
-{% block title %}submit | {{ site }}{% endblock %}
+{% block title %}contribute | {{ site }}{% endblock %}
 {% block robots %}<meta name="robots" content="noindex">{% endblock %}
-{% from "_code.html" import code %}
 {% block main %}
-<div class="contribute">
-<p>It's easier with the cli. Install it with <code>curl -fsSL {{ site_url }}/install.sh | sh</code> and run <code>commontraces</code>.</p>
-<p>Or ask your agent:</p>
-{{ code(agent_prompt, "prompt") }}
-</div>
+<section class="contribute" id="contribute">
+<h2>Contribute your own traces</h2>
+{% include "_contribute.html" %}
+</section>
 <div id="submit" data-csrf="{{ csrf }}">
-<p>Pick a session file or paste one in. We clean it on your computer first. Nothing is sent until you save a draft, and the draft stays private until you publish it.</p>
-<p class="dim">Claude Code keeps sessions in <code>~/.claude/projects</code>, Codex in <code>~/.codex/sessions</code>, Cline and Roo in VS Code's <code>globalStorage/*/tasks</code>. Antigravity, Cursor, OpenCode and Goose keep sessions in a database, so use the cli for those. The <a href="/#contribute">cli</a> finds sessions of any kind and checks them for company and personal information before it uploads.</p>
+<p>You can also upload online. Pick a session file or paste one in. We clean it on your computer first. Nothing is sent until you save a draft, and the draft stays private until you publish it.</p>
+<p class="dim">Claude Code keeps sessions in <code>~/.claude/projects</code>, Codex in <code>~/.codex/sessions</code>, Cline and Roo in VS Code's <code>globalStorage/*/tasks</code>. Antigravity, Cursor, OpenCode and Goose keep sessions in a database, so use the cli for those. The <a href="#contribute">cli</a> finds sessions of any kind and checks them for company and personal information before it uploads.</p>
 
 <p><input type="file" id="file" accept=".jsonl,.json,.txt,.md,.log,.diff,.patch"></p>
 <p><textarea id="paste" rows="4" placeholder="or paste here"></textarea></p>

@@ -15,7 +15,7 @@ def client(name):
     c = TestClient(A.app)
     r = c.post("/signup", data={"name": name, "pw": "password123"}, follow_redirects=False)
     assert r.status_code == 303
-    page = c.get("/submit").text
+    page = c.get("/contribute").text
     csrf = re.search(r'data-csrf="([0-9a-f]+)"', page).group(1)
     return c, csrf
 
@@ -56,7 +56,7 @@ def test_flow():
     assert b.get("/download", follow_redirects=False).headers["location"] == "/download-data"
     assert b.get("/data", follow_redirects=False).headers["location"] == "/download-data"   # its address until now
     nav = b.get("/").text.split("<header>")[1].split("</header>")[0]
-    assert [x.split("<")[0] for x in nav.split('">')[2:6]] == ["browse", "download data", "submit", "faq"]
+    assert [x.split("<")[0] for x in nav.split('">')[2:6]] == ["browse", "download data", "contribute", "faq"]
     assert b.post(f"/vote/i/{iid}", data={"csrf": cb}).status_code in (404, 405)  # no voting
     b.post(f"/item/{iid}/comment", data={"csrf": cb, "text": "step 2 skipped the tests", "step": "2", "verdict": "bad"})
     page = b.get(f"/item/{iid}").text
@@ -75,7 +75,7 @@ def test_flow():
     assert "alice" not in b.get(f"/item/{iid}").text and "alice" not in b.get("/").text
     assert "alice" not in b.get("/data/index.jsonl").text
     a.post(f"/item/{iid}/comment", data={"csrf": ca, "text": "my own note"})
-    assert "submitter" in b.get(f"/item/{iid}").text and "alice" not in b.get(f"/item/{iid}").text
+    assert "contributor" in b.get(f"/item/{iid}").text and "alice" not in b.get(f"/item/{iid}").text
     assert "fix a bug" in b.get("/search?q=bug").text and "fix a bug" not in b.get("/search?q=zebra").text
     assert b.get("/leaders").status_code == 404
     # what someone has shared is for them alone, and there's no way to turn that off
@@ -200,6 +200,29 @@ def test_a_database_from_before_random_ids_gets_them(tmp_path):
         import pytest
         with pytest.raises(sqlite3.IntegrityError):   # and no two traces can share one
             c.execute("update items set pid=? where pid=?", (ids[0], ids[1]))
+
+
+def test_contribute_page_has_the_steps_then_the_upload_form():
+    anon = TestClient(A.app)
+    r = anon.get("/contribute", follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/login?next=/contribute"   # it needs an account
+    r = anon.get("/submit", follow_redirects=False)                                      # its address until now
+    assert r.status_code == 301 and r.headers["location"] == "/contribute"
+    a, _ = client("carla")
+    page = a.get("/contribute").text
+    assert "<title>contribute | commontraces</title>" in page
+    # the same box as the home page, first, with the account step ticked
+    home = a.get("/").text
+    box = page.split('<section class="contribute" id="contribute">')[1].split("</section>")[0]
+    assert box == home.split('<section class="contribute" id="contribute">')[1].split("</section>")[0]
+    assert '<li class="done"><span class="t">Make an account. No email needed.</span></li>' in box
+    assert "Install the cli and log in" in box and "wait for my answer before you clean or upload anything." in html.unescape(box)
+    # and under it, the form for uploading from the browser
+    rest = page.split("</section>")[1]
+    assert ("<p>You can also upload online. Pick a session file or paste one in. We clean it on your computer first. "
+            "Nothing is sent until you save a draft, and the draft stays private until you publish it.</p>") in rest
+    assert 'id="file"' in rest and 'id="paste"' in rest and "/static/submit.js" in rest
+    assert "Disallow: /contribute\n" in anon.get("/robots.txt").text
 
 
 def test_turnstile(monkeypatch):
@@ -483,7 +506,7 @@ def test_change_password():
 
 def test_static_files_are_versioned():
     a, _ = client("staticv")
-    page = a.get("/submit").text
+    page = a.get("/contribute").text
     v = re.search(r'/static/submit\.js\?v=([0-9a-f]{10})"', page).group(1)
     assert v == A.STATIC_V and f"/static/style.css?v={v}" in page
     assert a.get(f"/static/submit.js?v={v}").status_code == 200
@@ -536,7 +559,7 @@ def test_publish_anonymously():
     assert b.get(f"/item/{iid}").status_code == 200
     # feedback on it counts as feedback on someone else's trace
     b.post(f"/item/{iid}/comment", data={"csrf": cb, "text": "step 1 is fine"})
-    assert "1 note" in b.get("/user/ben").text and "submitter" not in b.get(f"/item/{iid}").text
+    assert "1 note" in b.get("/user/ben").text and "contributor" not in b.get(f"/item/{iid}").text
     # the same trace can't be uploaded again, by her or anyone
     assert a.post("/api/draft", json={"title": "again", "content": trace("anon 1")}, headers=h).json()["error"] == "this exact trace is already here"
     # unticking the box on a draft marked anonymous publishes it under the account after all
@@ -709,7 +732,7 @@ def test_for_search_engines():
     front = anon.get("/").text
     assert "<title>commontraces: real coding-agent traces in the public domain</title>" in front
     assert ("have almost none of these real sessions. The goal of commontraces is to give everyone access to that data "
-            "to accelerate open-source LLM research.</p>") in front
+            "to accelerate open-source LLM capability.</p>") in front
     assert "<p><b>Privacy.</b> Our upload CLI redacts keys and personal details locally, on your device." in front
     assert ("<p>Commontraces is a place to share your agent traces, such as your full log of a session with Claude Code, Codex or "
             "another coding agent. Open models need real data to get better, and there is a lot of it sitting on people's laptops.</p>"
@@ -717,7 +740,8 @@ def test_for_search_engines():
     # the model paragraph names the model the cli installs, and links to it
     assert f'<a href="https://huggingface.co/{ct.DEFAULT_MODEL}">{ct.DEFAULT_MODEL}</a>) made for coding agent traces' in anon.get("/faq").text and "Everything published here is CC0" in front
     assert "<h1>Contribute your agent logs to accelerate open-source LLM development.</h1>" in front
-    assert '<a href="/download-data">download and use</a>' in front and "the open-weight labs have almost none" in front
+    assert ("Contributors upload their agent traces under CC0 (public domain), after which any person or organization can "
+            '<a href="/download-data">download and use</a> them for free.</p>') in front and "the open-weight labs have almost none" in front
     assert "The <a href=\"/faq\">FAQ</a> has more on how we protect your privacy.</p>" in front
     assert "source</a>" not in front and "The code for" not in front  # only once the repository is public
     # no search bar at the foot of the page: a link, and the box is on the search page itself
@@ -725,7 +749,7 @@ def test_for_search_engines():
     assert '<input name="q"' in anon.get("/search").text
     was, A.SOURCE_OK = A.SOURCE_OK, True   # and once it's public, the code is linked
     try:
-        assert f'privacy. commontraces is fully <a href="{A.SOURCE_URL}">open-source</a>.</p>' in anon.get("/").text
+        assert f'privacy. commontraces is fully <a href="{A.SOURCE_URL}" target="_blank" rel="noopener">open-source</a>.</p>' in anon.get("/").text  # in a new tab
     finally:
         A.SOURCE_OK = was
     # the steps: three ways to install, and the uv one names the package only once it's on PyPI
@@ -1052,7 +1076,7 @@ def test_email_is_optional(monkeypatch):
     ago(31); assert A.send_reminders() == 1
     ago(31); assert A.send_reminders() == 1
     ago(31); assert A.send_reminders() == 0 and row("wren")["news_n"] == 3          # three in a row, then quiet
-    h = {"X-CSRF": re.search(r'data-csrf="([0-9a-f]+)"', fresh.get("/submit").text).group(1)}
+    h = {"X-CSRF": re.search(r'data-csrf="([0-9a-f]+)"', fresh.get("/contribute").text).group(1)}
     assert fresh.post("/api/draft", json={"title": "after a reminder", "content": trace("reminded")}, headers=h).status_code == 200
     assert row("wren")["news_n"] == 0 and real() - row("wren")["news_at"] < 60 and A.send_reminders() == 0
     ago(31); posted.clear(); assert A.send_reminders() == 1
