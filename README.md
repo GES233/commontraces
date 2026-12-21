@@ -19,7 +19,7 @@ irm https://commontraces.org/install.ps1 | iex           # Windows PowerShell
 commontraces           # pick sessions with the keyboard and upload them as private drafts
 ```
 
-The installer uses [uv](https://docs.astral.sh/uv/) if you have it, and plain Python 3.9+ otherwise. With uv you can also run it without installing: `uvx --from https://commontraces.org/dl/commontraces-0.4.3-py3-none-any.whl commontraces`. You can also skip the cli and upload a file in the browser, where the same rules run on your computer before anything is sent.
+The installer uses [uv](https://docs.astral.sh/uv/) if you have it, and plain Python 3.9+ otherwise. With uv you can also run it without installing: `uvx --from https://commontraces.org/dl/commontraces-0.4.4-py3-none-any.whl commontraces`. You can also skip the cli and upload a file in the browser, where the same rules run on your computer before anything is sent.
 
 The cli updates itself, because an old copy has older rules for finding secrets. Once a day it asks the site which version it serves. If there's a newer one, it downloads the file and checks it against the hash from the site. It runs the new file once with the same Python before it replaces the old copy, in the background. A copy in a git checkout, or one you can't write to, doesn't update itself. `commontraces update off` stops it, and `commontraces update` does it when you say.
 
@@ -37,10 +37,10 @@ Nothing is ever published by itself. Nothing is uploaded by itself either, unles
 Paste this into Claude Code, Codex or any other agent:
 
 ```text
-Help me share my coding-agent sessions on commontraces.org, using the installed commontraces CLI. Read commontraces.org/skill.md first. Pick sessions from the last 6 months that are safe to share, with nothing personal, confidential or otherwise sensitive in them, and wait for my OK on your list before you upload anything.
+Help me share my coding-agent sessions on commontraces.org, using the installed commontraces CLI. Read commontraces.org/skill.md first. Suggest which sessions to share, and wait for my answer before you clean or upload anything.
 ```
 
-The agent shows you which sessions it would share and waits. For each one you approve, it reads the cleaned file and takes out private details it spots before saving a private draft. It publishes nothing unless you tell it to.
+You don't need to edit it. The agent shows where your sessions are and which ones it would share, then waits for your answer: say yes, or pick something else, such as one project or your open-source work. Cleaning runs on your machine. The agent reads each cleaned file and uploads it as a private draft if nothing private is left. Nothing is public until you publish it on the site.
 
 ## Commands
 
@@ -53,8 +53,8 @@ The agent shows you which sessions it would share and waits. For each one you ap
 | `commontraces redact file "Acme Corp"` | replace a string everywhere in a cleaned file |
 | `commontraces upload 3` | clean, check and upload session 3 as a private draft |
 | `commontraces upload --since 7d` | upload several at once, by date, folder, agent or rating |
-| `commontraces publish 12` | make draft 12 public |
-| `commontraces delete 12` | delete a draft, or a trace you published under your account |
+| `commontraces publish <id>` | make a draft public. The id is the end of its link |
+| `commontraces delete <id>` | delete a draft, or a trace you published under your account |
 | `commontraces log` | what this machine has uploaded |
 | `commontraces model install` | add the privacy model, if your install didn't (see Cleaning) |
 | `commontraces include ~/oss` | only share sessions from these folders |
@@ -101,15 +101,15 @@ commontraces upload --folder . --since yesterday   # this project, since yesterd
 commontraces upload --agent codex --privacy low    # Codex sessions that were rated low
 ```
 
-`list` takes the same options, so you can look first: `commontraces list --folder . --since 7d`.
+`list` takes the same options, so you can look first: `commontraces list --folder . --since 7d`. Add `--by-folder` to see where your sessions are, one line for each folder.
 
 - `--since` and `--until` go by when a session was last active. They take `12h`, `7d`, `2w`, `today`, `yesterday` or a date. A date in `--until` includes that day.
 - `--folder` takes the folders below it too.
 - `--folder`, `--agent` and `--privacy` can be repeated.
 
-A batch shows what matched and asks once, then titles each draft with the session's first message. Sessions rated high are left out, so upload those one at a time. Running the same command again skips what's already on the site. When you've read the drafts, publish them together: `commontraces publish 41 42 43`.
+A batch shows what matched and asks once, then titles each draft with the session's first message. Sessions rated high are left out, so upload those one at a time. Running the same command again skips what's already on the site. When you've read the drafts, publish them together: `commontraces publish <id> <id>`, with the ids it printed.
 
-In the TUI, `f` narrows the list to the folder of the session you're on, and `*` picks everything shown.
+`commontraces` on its own opens a list of your sessions. Select some and press enter to review them in a table while they are cleaned on your machine. Each row has a progress bar, the privacy rating and how many values were replaced, and you can rename a session or leave it out. Press `u` to upload private drafts, or `e` to write a list for your agent to check first, with a prompt to paste into it.
 
 ## Reminders
 

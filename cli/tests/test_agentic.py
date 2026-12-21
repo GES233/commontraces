@@ -367,6 +367,37 @@ def test_narrowing_the_list(tmp_path, monkeypatch):
         ct.filters_of(ask(since="1d", until="3d"))
 
 
+def test_sessions_counted_by_folder(tmp_path, monkeypatch, capsys):
+    """Where someone's sessions are, in a few lines: what an agent shows before it asks which ones to share."""
+    some_sessions(tmp_path, monkeypatch)
+    s = ct.by_folder(ct.sessions(limit=None))
+    assert (s["sessions"], s["low"], s["high"], s["more_folders"]) == (5, 4, 1, 0)
+    assert s["low"] + s["medium"] + s["high"] + s["too_big"] == 5
+    # the folder with the most sessions first, then the one used most recently
+    assert [(os.path.basename(g["folder"]), g["sessions"]) for g in s["folders"]] == [("tool", 2), ("docs", 1), ("other", 1), ("billing", 1)]
+    tool, billing = s["folders"][0], s["folders"][3]
+    assert tool["latest"] == "fix the parser" and tool["low"] == 2 and billing["high"] == 1 and billing["low"] == 0
+    assert tool["last_active"] > s["folders"][1]["last_active"]
+    # past the first few folders, the rest are counted, not listed
+    few = ct.by_folder(ct.sessions(limit=None), 1)
+    assert [g["sessions"] for g in few["folders"]] == [2] and (few["more_folders"], few["more_sessions"], few["sessions"]) == (3, 3, 5)
+    # from the command line: a table, or the same numbers as JSON
+    assert ct.main(["list", "--by-folder", "-n", "2"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("5 sessions in 4 folders. The privacy check rated 4 low, 0 medium and 1 high.")
+    assert "/home/jane/oss/tool " in out and "fix the parser" in out and "billing" not in out
+    assert "2 more folders hold 2 sessions. `-n 4` shows every folder." in out
+    assert ct.main(["list", "--by-folder", "--folder", "/home/jane/oss", "--json"]) == 0
+    got = json.loads(capsys.readouterr().out)
+    assert got["sessions"] == 4 and [g["sessions"] for g in got["folders"]] == [2, 1, 1] and got["high"] == 0
+    assert ct.main(["list", "--by-folder", "--since", "1h"]) == 0 and capsys.readouterr().out == "No sessions match.\n"
+    # and for an agent that uses the MCP tools
+    got = json.loads(ct.mcp_call("list_sessions", {"by_folder": True, "limit": 1}))
+    assert got["sessions"] == 5 and len(got["folders"]) == 1 and got["more_folders"] == 3
+    tool_def = next(t for t in ct.MCP_TOOLS if t["name"] == "list_sessions")
+    assert "by_folder" in tool_def["inputSchema"]["properties"]
+
+
 def test_ranges():
     assert ct.expand_targets(["3-5", "9", "a.jsonl"]) == ["3", "4", "5", "9", "a.jsonl"]
     with pytest.raises(SystemExit, match="smaller number first"):

@@ -852,3 +852,35 @@ def test_delete_asks_the_site_and_takes_a_yes(home, capsys, monkeypatch):
     del asked[:]
     assert cli(capsys, "delete", "12") == (1, "Not deleted.\n", "") and asks == ["Delete draft 12? Type yes: "]
     assert cli(capsys, "delete", "12", "14")[0] == 1 and "Copies people have downloaded stay out there" in asks[-1] and not asked
+
+
+
+def test_a_trace_is_named_by_its_random_id_or_its_link(capsys, monkeypatch):
+    """Ids are ten random letters and digits. A trace from before that has a number, and both work."""
+    assert ct.trace_id("k7mq2x9d4f") == "k7mq2x9d4f" and ct.trace_id("https://ct.example/item/k7mq2x9d4f") == "k7mq2x9d4f"
+    assert ct.trace_id(" https://ct.example/item/k7mq2x9d4f/ ") == "k7mq2x9d4f" and ct.trace_id("https://ct.example/item/k7mq2x9d4f#comments") == "k7mq2x9d4f"
+    assert ct.trace_id("https://ct.example/item/k7mq2x9d4f.jsonl") == "k7mq2x9d4f"
+    assert ct.trace_id("12") == 12 and ct.trace_id("https://ct.example/item/12") == 12
+    assert ct.trace_id("not an id") is None and ct.trace_id("") is None and ct.trace_id("a/b") is None
+    monkeypatch.setenv("COMMONTRACES_TOKEN", "ct_test")
+    asked = []
+
+    def call(site, method, path, body=None, token=None, **k):
+        asked.append((method, path))
+        if path == "/api/me":
+            return {"drafts": [{"id": "k7mq2x9d4f", "anonymous": True}]}
+        if path.endswith("/publish"):
+            return {"id": "k7mq2x9d4f", "url": "/item/k7mq2x9d4f", "anonymous": True}
+        return {"id": "k7mq2x9d4f", "deleted": True, "was": "draft"}
+    monkeypatch.setattr(ct, "call", call)
+    asks = []
+    monkeypatch.setattr(ct, "_ask", lambda q, default="": asks.append(q) or "yes")
+    code, out, _ = cli(capsys, "publish", "https://ct.example/item/k7mq2x9d4f")
+    assert code == 0 and "Published anonymously: " in out and ("POST", "/api/item/k7mq2x9d4f/publish") in asked
+    assert asks[0].startswith("Make draft k7mq2x9d4f public?") and "It goes up anonymously" in asks[0]
+    code, out, _ = cli(capsys, "delete", "k7mq2x9d4f")
+    assert code == 0 and out == "Deleted draft k7mq2x9d4f.\n" and asks[1] == "Delete draft k7mq2x9d4f? Type yes: "
+    with pytest.raises(SystemExit, match="takes a draft's id or its link"):
+        cli(capsys, "publish", "not/an/id")
+    # an agent's publish_draft tool takes the id as text, or the number an older draft had
+    assert next(t for t in ct.MCP_TOOLS if t["name"] == "publish_draft")["inputSchema"]["properties"]["id"]["type"] == "string"

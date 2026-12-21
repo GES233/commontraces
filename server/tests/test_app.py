@@ -646,9 +646,10 @@ def test_a_copy_is_refused_before_it_is_sent(monkeypatch):
 def test_the_prompt_for_agents():
     c = TestClient(A.app)
     p = c.get("/prompt.txt")
-    assert p.status_code == 200 and "__SITE__" not in p.text and "__HOST__" not in p.text and "/skill.md" in p.text and "wait for my OK" in p.text
+    assert p.status_code == 200 and "__SITE__" not in p.text and "__HOST__" not in p.text and "/skill.md" in p.text and "wait for my answer" in p.text
     import html
-    assert "Pick sessions from the last 6 months that are safe to share" in p.text
+    # it says nothing about which sessions, so nobody has to edit it: the agent asks
+    assert "Suggest which sessions to share" in p.text and "6 months" not in p.text
     # on the public site it names the site the short way, as people say it
     os.environ["CP_SITE_URL"] = "https://commontraces.org"
     try:
@@ -734,7 +735,7 @@ def test_for_search_engines():
     # installing logs you in, so logging in isn't a step of its own
     assert "Install the cli and log in" in front and "<pre>commontraces login</pre>" not in front and front.count("<li") >= 3
     assert ("on http://testserver, using the installed commontraces CLI. Read http://testserver/skill.md first. "
-            "Pick sessions from the last 6 months that are safe to share, with nothing personal") in front
+            "Suggest which sessions to share, and wait for my answer before you clean or upload anything.") in front
     # each of those is a block with a copy button in its corner: three ways to install, logging in, the prompt and the TUI
     assert front.count('<button type="button" class="copy"') == 5 and '<script src="/static/copy.js?v=' in front
     assert 'closest("button.copy")' in anon.get("/static/copy.js").text

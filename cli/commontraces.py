@@ -2,16 +2,16 @@
 """commontraces: find your agent traces, scrub them on your own machine, and share them.
 
   commontraces login          log in (approve a code in any browser; works over ssh)
-  commontraces                browse your sessions and upload them as private drafts
+  commontraces                select sessions, review them cleaned, and upload them as private drafts
   commontraces list           sessions on this machine, with a privacy check for each
   commontraces upload 3       clean session 3 here and upload it as a private draft
   commontraces upload --since 7d --folder .   several at once: by date, folder, agent or rating
   commontraces check 3        why session 3 looks private, and each value that gets replaced
-  commontraces publish 12     make draft 12 public (--anonymous: with no account on it)
+  commontraces publish <id>   make a draft public (--anonymous: with no account on it)
   commontraces exclude ~/work never show or share sessions from a folder
   commontraces remind on      one line when you start an agent, if finished sessions look safe to share
   commontraces auto on        upload finished sessions that rate low as private drafts, by itself
-  commontraces delete 12      delete one of your traces from the site
+  commontraces delete <id>    delete one of your traces from the site
   commontraces update off     stop the cli from updating itself once a day
 
 Nothing leaves your machine until `upload`, or by itself once you've turned
@@ -33,12 +33,13 @@ import re
 import secrets as _secrets
 import sqlite3
 import sys
+import textwrap
 import time
 import urllib.error
 import urllib.request
 import zlib
 
-__version__ = "0.4.3"
+__version__ = "0.4.4"
 
 # ---------------------------------------------------------------------------
 # Redaction rules. The server serves these as /rules.json and the browser
@@ -916,11 +917,22 @@ def model_ready() -> bool:
 
 
 _PROGRESS: dict = {}
+PROGRESS_TO = None  # set by a caller that draws its own bar (the review screen): f(done, total), in characters read
+
+
+class Stopped(BaseException):
+    """Raised from PROGRESS_TO to end a cleaning run nobody is waiting for any more."""
 
 
 def _model_progress(done: int, total: int):
     """A percentage at the keyboard. And once, for anyone, how long a long one will take:
     the model is slow on a CPU, and an agent waiting on this should know to wait."""
+    if PROGRESS_TO:
+        return PROGRESS_TO(done, total)
+    if os.environ.get("COMMONTRACES_PROGRESS") == "lines":  # find_spans started this Python, for a caller with its own bar
+        sys.stderr.write(f"@progress {done} {total}\n")
+        sys.stderr.flush()
+        return
     now = time.time()
     first = _PROGRESS.setdefault("first", (done, now))
     if "said" not in _PROGRESS and done > first[0] and now - first[1] >= 5:  # a few seconds' reading: one short field says little
@@ -950,10 +962,31 @@ def find_spans(text: str) -> list[dict]:
         with open(src, "w", encoding="utf-8") as f:
             f.write(text)
         quiet = {"TRANSFORMERS_VERBOSITY": "error", "HF_HUB_DISABLE_PROGRESS_BARS": "1", "TOKENIZERS_PARALLELISM": "false"}
-        r = subprocess.run([py, os.path.abspath(__file__), "_spans", src, dest], stdout=subprocess.DEVNULL,
-                           env=dict(os.environ, COMMONTRACES_PII_MODEL=pii_model(), PYTHONIOENCODING="utf-8", **quiet))
-        if r.returncode != 0 or not os.path.exists(dest):
-            raise RuntimeError("the model stopped with an error (it's printed above)")
+        cmd = [py, os.path.abspath(__file__), "_spans", src, dest]
+        env = dict(os.environ, COMMONTRACES_PII_MODEL=pii_model(), PYTHONIOENCODING="utf-8", **quiet)
+        if PROGRESS_TO:
+            # The caller has the screen: the model says how far it is one line at a time, and
+            # anything else it prints is kept for the error message.
+            p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace",
+                                 env=dict(env, COMMONTRACES_PROGRESS="lines"))
+            said = []
+            try:
+                for line in p.stderr:
+                    m = re.match(r"@progress (\d+) (\d+)", line)
+                    if m and PROGRESS_TO:
+                        PROGRESS_TO(int(m.group(1)), int(m.group(2)))
+                    elif not m and line.strip():
+                        said.append(line.strip())
+            finally:
+                if p.poll() is None and sys.exc_info()[0] is not None:
+                    p.kill()  # the caller stopped waiting
+                p.wait()
+            if p.returncode != 0 or not os.path.exists(dest):
+                raise RuntimeError("the model stopped with an error" + (": " + said[-1][:300] if said else ""))
+        else:
+            r = subprocess.run(cmd, stdout=subprocess.DEVNULL, env=env)
+            if r.returncode != 0 or not os.path.exists(dest):
+                raise RuntimeError("the model stopped with an error (it's printed above)")
         with open(dest, encoding="utf-8") as f:
             return json.load(f)
     finally:
@@ -3388,7 +3421,14 @@ def upload_draft(site: str, token: str, content: str, title: str, notes: str = "
     return res
 
 
-def publish_draft(site: str, token: str, iid: int, anonymous: bool = False) -> dict:
+def trace_id(said: str):
+    """The id in what someone typed: a trace's id, or its link. Ids are ten random letters and
+    digits. Traces from before that had a number, which still works. None if it's neither."""
+    m = re.fullmatch(r"(?:.*/item/)?([A-Za-z0-9]{1,40})(?:\.jsonl)?/?(?:[?#].*)?", said.strip())
+    return (int(m.group(1)) if m.group(1).isdigit() else m.group(1)) if m else None
+
+
+def publish_draft(site: str, token: str, iid, anonymous: bool = False) -> dict:
     """Make a draft public. anonymous takes your account off it as it goes public; a
     draft uploaded with --anonymous is published that way without being asked again.
     Returns {"url", "anonymous"}."""
@@ -3649,6 +3689,9 @@ MCP_TOOLS = [
                      "company or personal information, with reasons). The user's include and exclude folders apply."),
      "inputSchema": {"type": "object", "properties": {
          "limit": {"type": "integer", "description": "how many to list (default 20, or 100 when you narrow it)"},
+         "by_folder": {"type": "boolean", "description": ("count the sessions by folder instead of listing them, with how each "
+                                                          "folder's were rated. Start here: it shows where the user's "
+                                                          "sessions are, so you can ask which ones they want to share")},
          "folder": {"type": "string", "description": "only sessions that ran in this folder or below"},
          "since": {"type": "string", "description": "only sessions active since then: 7d, 12h, yesterday, or 2026-12-01"},
          "until": {"type": "string", "description": "only sessions last active before then; a date includes that day"},
@@ -3669,7 +3712,8 @@ MCP_TOOLS = [
                                                          "it runs if `commontraces model install` has added it"}}}},
     {"name": "upload_draft",
      "description": ("Upload a .cleaned.jsonl file as a PRIVATE draft on the user's account and return its review link. "
-                     "Only after you've read the file and the user has agreed to upload it. Drafts aren't public."),
+                     "Only for a session the user agreed to share, and after you've read the file and found nothing "
+                     "private left in it. Drafts aren't public."),
      "inputSchema": {"type": "object", "required": ["path", "title"], "properties": {
          "path": {"type": "string"}, "title": {"type": "string", "description": "what the agent was asked to do"},
          "notes": {"type": "string", "description": "did it work, and where it went wrong"},
@@ -3683,7 +3727,7 @@ MCP_TOOLS = [
      "description": ("Make a draft PUBLIC: anyone can read and download it, and that can't be undone. Only call this when "
                      "the user has looked at the draft and explicitly told you to publish it."),
      "inputSchema": {"type": "object", "required": ["id"], "properties": {
-         "id": {"type": "integer"},
+         "id": {"type": "string", "description": "the draft's id, as upload_session gave it"},
          "anonymous": {"type": "boolean", "description": ("take the user's account off the trace as it goes public. Nobody "
                                                           "but an admin can delete it after that, so only when the user "
                                                           "asked for it")}}}},
@@ -3720,6 +3764,9 @@ def mcp_call(name: str, args: dict) -> str:
             flt["agents"] = [str(args["agent"])]
         if args.get("privacy"):
             flt["levels"] = [str(args["privacy"])]
+        if args.get("by_folder"):
+            rows = sessions(bool(args.get("include_subagents")), None, all_folders=bool(args.get("all_folders")), **flt)
+            return json.dumps(by_folder(rows, int(args.get("limit") or 40)), indent=1)
         rows = sessions(bool(args.get("include_subagents")), int(args.get("limit") or (100 if flt else 20)),
                         all_folders=bool(args.get("all_folders")), **flt)
         return json.dumps(rows, indent=1) if rows else "No sessions found (check the folders tool for include/exclude)."
@@ -3773,7 +3820,7 @@ def mcp_call(name: str, args: dict) -> str:
                 f"or tell you to publish it. A draft that isn't published is deleted after {DRAFT_DAYS} days."
                 + (" It's set to be published anonymously." if res.get("anonymous") else ""))
     if name == "publish_draft":
-        res = publish_draft(site, tok, int(args["id"]), bool(args.get("anonymous")))
+        res = publish_draft(site, tok, trace_id(str(args["id"])) or args["id"], bool(args.get("anonymous")))
         return ("Published anonymously: " + res["url"] + ". It's no longer tied to the user's account, so they can't "
                 "delete it.") if res["anonymous"] else "Published: " + res["url"]
     raise KeyError(name)
@@ -3802,8 +3849,12 @@ def serve_mcp() -> int:
                    "capabilities": {"tools": {}},
                    "serverInfo": {"name": "commontraces", "version": __version__},
                    "instructions": ("Helps the user share their coding-agent sessions on commontraces, a public "
-                                    "dataset. Always read a prepared file before uploading, and never publish "
-                                    "without the user's explicit go-ahead.")}
+                                    "dataset. The workflow: show the user where their sessions are (list_sessions "
+                                    "with by_folder) and which ones you'd share, ask if that's what they want, and "
+                                    "wait for their answer. Then prepare each session they agreed to "
+                                    "(prepare_session runs the rules and the privacy model on this machine), read "
+                                    "each prepared file, and upload it as a private draft if nothing private is "
+                                    "left in it. Never publish without the user's explicit go-ahead.")}
         elif method == "tools/list":
             res = {"tools": MCP_TOOLS}
         elif method == "tools/call":
@@ -3828,10 +3879,61 @@ def _risk_word(pv: dict | None, too_big: bool = False) -> str:
     return "too big" if too_big else (pv or {}).get("level", "?")
 
 
+def by_folder(rows: list[dict], most: int | None = None) -> dict:
+    """Sessions counted by the folder they ran in, the folder with the most first: where
+    someone's sessions are, in a few lines. rows are newest first, as `sessions` gives them.
+    With `most`, only that many folders are given, and the rest are counted."""
+    groups: dict = {}
+    for r in rows:
+        g = groups.setdefault(r["folder"] or "", {"folder": r["folder"], "sessions": 0, "low": 0, "medium": 0, "high": 0,
+                                                  "too_big": 0, "last_active": r["modified"],
+                                                  "latest": re.sub(r"\s+", " ", r["first"] or "")[:80]})
+        g["sessions"] += 1
+        word = _risk_word(r["privacy"], r.get("too_big")).replace(" ", "_")
+        if word in g:
+            g[word] += 1
+    folders = sorted(groups.values(), key=lambda g: (-g["sessions"], -g["last_active"]))
+    out = {k: sum(g[k] for g in folders) for k in ("sessions", "low", "medium", "high", "too_big")}
+    shown = folders[:most] if most else folders
+    out.update(folders=shown, more_folders=len(folders) - len(shown), more_sessions=sum(g["sessions"] for g in folders[len(shown):]))
+    return out
+
+
+def print_by_folder(s: dict) -> None:
+    n, f = s["sessions"], len(s["folders"]) + s["more_folders"]
+    print(f"{n} session{'' if n == 1 else 's'} in {f} folder{'' if f == 1 else 's'}. "
+          f"The privacy check rated {s['low']} low, {s['medium']} medium and {s['high']} high."
+          + (f" {s['too_big']} more {'is' if s['too_big'] == 1 else 'are'} too big for the site." if s["too_big"] else ""))
+    print(f"\n{'sessions':>8s}  {'low':>4s}  {'medium':>6s}  {'high':>4s}  {'last':>4s}  {'folder':34s}  newest session")
+    for g in s["folders"]:
+        print(f"{g['sessions']:>8d}  {g['low']:>4d}  {g['medium']:>6d}  {g['high']:>4d}  {_age(g['last_active']):>4s}  "
+              f"{short_dir(g['folder'])[:34]:34s}  {g['latest'][:50]}")
+    if s["more_folders"]:
+        print(f"\n{s['more_folders']} more folder{'' if s['more_folders'] == 1 else 's'} hold{'s' if s['more_folders'] == 1 else ''} "
+              f"{s['more_sessions']} session{'' if s['more_sessions'] == 1 else 's'}. `-n {f}` shows every folder.")
+    print("\n`commontraces list --folder <folder>` lists one folder's sessions.")
+
+
 def print_sessions(rows: list[dict]) -> None:
     for r in rows:
         print(f"{r['n'] or '-':>4}  {_age(r['modified']):>4s}  {r['harness']:13s} {_risk_word(r['privacy'], r.get('too_big')):7s} "
               f"{short_dir(r['folder'])[:34]:34s}  {(r['first'] or '')[:60]}")
+
+
+def refusal(r: dict, force: bool = False) -> str | None:
+    """Why a cleaned session (what prepare returns) is never uploaded as it stands, or None."""
+    folder = r["folder"]
+    if r["secret_lines"]:
+        return f"lines {r['secret_lines']} of {r['path']} still look like secrets; edit the file and upload it again"
+    if r["text_bytes"] > MAX_TEXT or r["bytes"] > MAX_UPLOAD:
+        return f"it's {r['text_bytes'] / 1e6:.0f} MB of text after cleaning, and the site takes traces up to {MAX_TEXT // 2 ** 20} MB"
+    if r["not_a_session"]:
+        return f"this doesn't read like an agent session: {r['not_a_session']}"
+    if folder and not folder_allowed(folder) and not force:
+        excluded = any(folder_matches(folder, x) for x in load_config().get("exclude") or [])
+        return (f"{short_dir(folder)} " + ("is excluded by" if excluded else "isn't one of the folders you included in")
+                + " your folder settings (use --force to upload anyway)")
+    return None
 
 
 def upload_one(site: str, tok: str, target: str, *, title: str | None = None, notes: str = "", outcome: str = "unsure",
@@ -3876,16 +3978,8 @@ def upload_one(site: str, tok: str, target: str, *, title: str | None = None, no
         out(f"Its {r['images']} picture{'' if r['images'] == 1 else 's'}: {r['image_dir']}"
             + (f" ({r['left_out']} more left out)" if r["left_out"] else "")
             + ". Look at each one. Delete a file to leave that picture out, or pass --no-images.")
-    if r["secret_lines"]:
-        return stop(f"lines {r['secret_lines']} of {r['path']} still look like secrets; edit the file and upload it again")
-    if r["text_bytes"] > MAX_TEXT or r["bytes"] > MAX_UPLOAD:
-        return stop(f"it's {r['text_bytes'] / 1e6:.0f} MB of text after cleaning, and the site takes traces up to {MAX_TEXT // 2 ** 20} MB")
-    if r["not_a_session"]:
-        return stop(f"this doesn't read like an agent session: {r['not_a_session']}")
-    if folder and not folder_allowed(folder) and not force:
-        excluded = any(folder_matches(folder, x) for x in load_config().get("exclude") or [])
-        return stop(f"{short_dir(folder)} " + ("is excluded by" if excluded else "isn't one of the folders you included in")
-                    + " your folder settings (use --force to upload anyway)")
+    if refusal(r, force):
+        return stop(refusal(r, force))
     if only_low and pv["level"] != "low":
         return stop(f"the privacy check says {pv['level']}, and only sessions it rates low are uploaded without you")
     if only_low and r["images"]:
@@ -4036,8 +4130,10 @@ def upload_batch(site: str, tok: str, rows: list[dict], *, interactive: bool, ye
             continue
         else:
             try:
-                res = upload_one(site, tok, r["path"], title=title, notes=notes, outcome=outcome, yes=yes, force=force,
-                                 model=model, include_sub=True, interactive=False, out=lambda *_: None, anonymous=anonymous)
+                # A row from the review screen names the copy that was cleaned there, and the title it was given.
+                res = upload_one(site, tok, r.get("cleaned") or r["path"], title=r.get("title") or title, notes=notes,
+                                 outcome=outcome, yes=yes, force=force, model=model, include_sub=True, interactive=False,
+                                 out=lambda *_: None, anonymous=anonymous)
             except SiteError as e:
                 res = {"source": r["path"], "uploaded": False, "stopped": str(e), "status": e.status}
                 if e.status == 429:  # the site's hourly limit: the rest would only get the same answer
@@ -4060,23 +4156,409 @@ def upload_batch(site: str, tok: str, rows: list[dict], *, interactive: bool, ye
 
 
 # ---------------------------------------------------------------------------
-# TUI: `commontraces` on its own. Arrow keys, space to pick, u to upload.
+# TUI: `commontraces` on its own. A list of sessions, and a short list of things
+# to do with it, all named at the foot of the screen: move, change page, select
+# a session, select the page, select them all, review and upload, quit.
 # ---------------------------------------------------------------------------
-TUI_HELP = ("↑↓ move  space pick  * pick all shown  enter details  u upload  f only this folder  x exclude folder  "
-            "i include folder  a all folders  q quit")
-DETAIL_HELP = "enter back  ↑↓ scroll  u upload this one  x exclude this folder  q quit"
+TUI_TITLE = "commontraces: choose the sessions to share, then press enter"
+TUI_ABOUT = "Nothing leaves this machine until you've reviewed it on the next screen."
+TUI_NONE = "Nothing is selected yet. Press space on a session, p for this page, or a for all of them."
 
 
-def _wrap(text: str, width: int) -> list[str]:
-    """Break a line of `key what` pairs so no pair is cut in two."""
-    lines, cur = [], ""
-    for part in text.split("  "):
-        if cur and len(cur) + 2 + len(part) > width:
+def tui_keys(rows: list[dict], st: dict, body: int, utf: bool = True) -> list[tuple[str, str]]:
+    """The foot of the list: every key there is, and what it does as things stand."""
+    page = tui_page(rows, st, body)
+    paths, picked = {r["path"] for r in rows}, st["picked"]
+    on_page = bool(page) and all(r["path"] in picked for r in page)
+    on_all = bool(rows) and paths <= picked
+    n = len(picked & paths)
+    return [("↑ ↓" if utf else "up/down", "move"), ("← →" if utf else "left/right", "page"), ("space", "select"),
+            ("p", f"{'unselect' if on_page else 'select'} page ({len(page)})"),
+            ("a", f"{'unselect' if on_all else 'select'} all ({len(rows)})"),
+            ("enter", f"review and upload ({n})" if n else "review and upload"), ("q", "quit")]
+
+
+def tui_page(rows: list[dict], st: dict, body: int) -> list[dict]:
+    """The rows on the page the cursor is on. Pages are fixed, so "this page" stays put as you move."""
+    top = st["cur"] // max(1, body) * max(1, body)
+    return rows[top:top + max(1, body)]
+
+
+def tui_key(key: str, rows: list[dict], st: dict, body: int) -> str | None:
+    """One key on the list. st is {"cur": the row the cursor is on, "picked": paths, "msg": a
+    line to show}. Returns "upload" or "quit" when the list is done with, and None otherwise."""
+    st["msg"] = ""
+    body, last = max(1, body), max(0, len(rows) - 1)
+    paths = {r["path"] for r in rows}
+    if key == "q":
+        return "quit"
+    if key in ("up", "down"):
+        st["cur"] = max(0, min(last, st["cur"] + (1 if key == "down" else -1)))
+    elif key in ("left", "right"):
+        to = st["cur"] + (body if key == "right" else -body)
+        if key == "right" and to > last:  # on to the last page, or stay on it
+            to = last if st["cur"] // body < last // body else st["cur"]
+        st["cur"] = max(0, to)
+    elif key == "space" and rows:
+        st["picked"] ^= {rows[st["cur"]]["path"]}
+        st["cur"] = min(last, st["cur"] + 1)
+    elif key == "p" and rows:
+        page = {r["path"] for r in tui_page(rows, st, body)}
+        st["picked"] = st["picked"] - page if page <= st["picked"] else st["picked"] | page
+    elif key == "a" and rows:
+        st["picked"] = st["picked"] - paths if paths <= st["picked"] else st["picked"] | paths
+    elif key == "enter":
+        if st["picked"] & paths:
+            return "upload"
+        st["msg"] = TUI_NONE
+    return None
+
+
+def _wrap(pairs: list[tuple[str, str]], width: int) -> list[list[tuple[str, str]]]:
+    """Lay (key, what it does) pairs out in lines, three spaces apart, so no pair is cut in two."""
+    lines, cur, used = [], [], 0
+    for key, what in pairs:
+        need = len(key) + 1 + len(what)
+        if cur and used + 3 + need > width:
             lines.append(cur)
-            cur = part
-        else:
-            cur = f"{cur}  {part}" if cur else part
+            cur, used = [], 0
+        used += (3 if cur else 0) + need
+        cur.append((key, what))
     return lines + [cur]
+
+
+# The review: what you selected, in a table, while each one is cleaned on this machine.
+# A bar on every row shows how far its cleaning is. Then two ways on: upload the cleaned
+# copies as private drafts, or write a list of them for your agent to check first.
+REVIEW_TITLE = "Review before anything is uploaded"
+REVIEW_ABOUT = "Cleaned on this machine. Uploads are private drafts until you publish them."
+REVIEW_NO_MODEL = "The privacy model isn't installed, so names and addresses won't be replaced."
+REVIEW_BUSY = "Still cleaning. Wait for every row to finish."
+REVIEW_NO_ENTER = "Press u to upload drafts, or e to export a list for your agent."
+REVIEW_NONE = "Nothing to upload or export."
+TITLE_SHORT = "Use at least 4 characters."
+
+
+def _utf() -> bool:
+    import locale
+    return "utf" in (locale.getpreferredencoding(False) or "").lower()
+
+
+def bar(frac: float, width: int, utf: bool = True) -> str:
+    """A progress bar `width` cells wide."""
+    full = int(round(max(0.0, min(1.0, frac)) * width))
+    return ("█" * full + "░" * (width - full)) if utf else ("#" * full + "-" * (width - full))
+
+
+def review_items(rows: list[dict], kept: dict) -> list[dict]:
+    """One entry for each session you selected: its row from the list, the title it will get,
+    how far its cleaning is, and what the cleaning found. A session cleaned earlier in this
+    run, and not changed since, is taken as it was."""
+    items = []
+    for r in rows:
+        try:
+            key = (r["path"], os.stat(r["path"].partition("#")[0] if not os.path.exists(r["path"]) else r["path"]).st_mtime)
+        except OSError:
+            key = (r["path"], None)
+        items.append(kept.get(key) or {"row": r, "key": key, "title": "", "state": "waiting", "frac": 0.0, "res": None,
+                                       "why": None, "error": None, "out": False})
+        items[-1]["row"] = r
+    return items
+
+
+def clean_items(items: list[dict], include_sub: bool, stop, kept: dict) -> None:
+    """Clean each entry in turn, keeping its `frac` current for whoever is drawing. Runs
+    beside the screen; `stop` (a threading.Event) ends it between two steps of the model."""
+    global PROGRESS_TO
+    for it in items:
+        if stop.is_set():
+            return
+        if it["state"] in ("done", "failed"):
+            continue
+        it.update(state="cleaning", frac=0.0)
+
+        def progress(done, total, it=it):
+            if stop.is_set():
+                raise Stopped()
+            it["frac"] = done / max(1, total)
+        PROGRESS_TO = progress
+        try:
+            res = prepare(it["row"]["path"], None, include_sub)
+        except Stopped:
+            it.update(state="waiting", frac=0.0)
+            return
+        except (SystemExit, Exception) as e:  # one session that can't be read doesn't stop the rest
+            it.update(state="failed", error=str(e) or type(e).__name__)
+            continue
+        finally:
+            PROGRESS_TO = None
+        why = refusal(res)
+        if not why and res["privacy"]["level"] == "high":
+            why = f"the privacy check says high. To share it anyway, run `commontraces upload {_name(it['row'])}`, which asks first"
+        it.update(state="done", frac=1.0, res=res, why=why, title=it["title"] or res["suggested_title"])
+        kept[it["key"]] = it
+
+
+def review_ready(items: list[dict]) -> list[dict]:
+    """The entries that would go up now: cleaned, nothing against them, and not left out by you."""
+    return [it for it in items if it["state"] == "done" and not it["why"] and not it["out"]]
+
+
+def review_count(items: list[dict]) -> int:
+    """How many entries are set to go up: the ones you haven't left out and nothing has ruled
+    out. While some are still being cleaned it counts those too, so it only ever goes down."""
+    return len([it for it in items if not it["out"] and not it["why"] and it["state"] != "failed"])
+
+
+def review_keys(items: list[dict], st: dict, utf: bool = True) -> list[tuple[str, str]]:
+    """The foot of the review: every key there is, and what it does as things stand."""
+    if st.get("edit") is not None:
+        return [("enter", "save"), ("esc", "cancel")]
+    cur = items[st["cur"]] if items else None
+    n = review_count(items)
+    return [("↑ ↓" if utf else "up/down", "move"), ("space", "put back" if cur and cur["out"] else "leave out"), ("r", "rename"),
+            ("u", f"upload drafts ({n})"), ("e", f"export for your agent ({n})"), ("q", "back")]
+
+
+def review_key(key: str, items: list[dict], st: dict) -> str | None:
+    """One key on the review. st is {"cur": the row the cursor is on, "msg": a line to show,
+    "edit": the title being typed, or None}. Returns "upload", "export" or "back" when the
+    review is done with, and None otherwise."""
+    st["msg"] = ""
+    if not items:
+        return "back"
+    it = items[st["cur"]]
+    if st.get("edit") is not None:  # typing a title: every key is text, but for these
+        if key == "esc":
+            st["edit"] = None
+        elif key == "enter":
+            if len(st["edit"].strip()) < 4:
+                st["msg"] = TITLE_SHORT
+            else:
+                it["title"], st["edit"] = st["edit"].strip()[:120], None
+        elif key == "backspace":
+            st["edit"] = st["edit"][:-1]
+        elif key == "clear":
+            st["edit"] = ""
+        elif len(key) == 1 and key.isprintable():
+            st["edit"] = (st["edit"] + key)[:120]
+        return None
+    busy = any(x["state"] in ("waiting", "cleaning") for x in items)
+    if key in ("q", "esc"):
+        return "back"
+    if key in ("up", "down"):
+        st["cur"] = max(0, min(len(items) - 1, st["cur"] + (1 if key == "down" else -1)))
+    elif key == "space":
+        if it["why"] or it["state"] == "failed":
+            st["msg"] = "Can't include it: " + (it["why"] or it["error"] or "")
+        else:
+            it["out"] = not it["out"]
+    elif key == "r":
+        st["edit"] = it["title"] or (it["row"].get("first") or "")[:80]
+    elif key in ("u", "e"):
+        if busy:
+            st["msg"] = REVIEW_BUSY
+        elif not review_ready(items):
+            st["msg"] = REVIEW_NONE
+        else:
+            return "upload" if key == "u" else "export"
+    elif key == "enter":  # enter got you here; a second one by habit shouldn't upload anything
+        st["msg"] = REVIEW_BUSY if busy else REVIEW_NO_ENTER
+    return None
+
+
+def _many(n: int, kind: str) -> str:
+    """A count of one kind of replaced value: `1 address`, `2 emails`, `3 API keys`."""
+    w = " ".join(x.upper() if x in ("ip", "url", "api", "aws", "ssh", "jwt", "id") else x for x in kind.replace("_", " ").split())
+    if n != 1:
+        w = (w[:-6] + "people" if w.endswith("person") else w + "es" if w.endswith(("s", "x"))
+             else w[:-1] + "ies" if re.search(r"[^aeiou]y$", w) else w + "s")
+    return f"{n} {w}"
+
+
+def replaced_words(res: dict) -> str:
+    """What the cleaning replaced in one session, in a line."""
+    by, mo = res["replaced"], res.get("model") or {}
+    kinds = ", ".join(_many(v, k) for k, v in sorted(by.items()))
+    if not mo.get("ran"):
+        return ((f"Replaced: {kinds}." if kinds else "Nothing was replaced.")
+                + " The local model didn't run, so names and addresses weren't checked.")
+    # `replaced` counts everything, by kind; the model's share is the values the rules had missed
+    n = mo.get("replaced") or 0
+    said = (f"Replaced: {kinds}" + (f" ({n} by the local model)." if n else ".")) if kinds \
+        else "Neither the rules nor the local model replaced anything."
+    if mo.get("unsure"):
+        n = len(mo["unsure"])
+        said += f" The model left in {n} value{'' if n == 1 else 's'} it wasn't sure of: the review file lists {'it' if n == 1 else 'them'}."
+    return said
+
+
+def review_detail(it: dict) -> list[str]:
+    """What the review says under the table about the entry the cursor is on."""
+    r, res = it["row"], it["res"]
+    lines = [f"Session {_name(r)}, from {r['harness']} in {short_dir(r.get('folder'))}."]
+    if it["state"] == "failed":
+        return lines + [f"It couldn't be cleaned: {it['error']}"]
+    if not res:
+        return lines + ["Waiting to be cleaned." if it["state"] == "waiting" else "Being cleaned now."]
+    pv = res["privacy"]
+    lines.append(f"Rated {pv['level']}" + (": " + "; ".join(x["why"] for x in pv["reasons"]) if pv["reasons"] else "") + ".")
+    lines.append(replaced_words(res))
+    if it["why"]:
+        lines.append("It can't go up from here: " + it["why"] + ".")
+    else:
+        lines.append(("You left it out. " if it["out"] else "") + "The cleaned copy: " + short_dir(res["path"]))
+    return lines
+
+
+def _put(scr, y: int, x: int, text: str, attr: int = 0) -> None:
+    """Write on the screen, cut to what fits, and never past its edges."""
+    h, w = scr.getmaxyx()
+    if 0 <= y < h and 0 <= x < w - 1 and text:
+        try:
+            scr.addnstr(y, x, text, w - 1 - x, attr)
+        except Exception:  # curses.error: the last cell of the screen
+            pass
+
+
+def _foot(scr, lines: list[list[tuple[str, str]]]) -> None:
+    """The keys at the foot of a screen: each key in bold, then what it does."""
+    import curses
+    h, _w = scr.getmaxyx()
+    for k, line in enumerate(lines):
+        y, x = h - len(lines) + k, 1
+        for key, what in line:
+            _put(scr, y, x, key, curses.A_BOLD)
+            _put(scr, y, x + len(key) + 1, what)
+            x += len(key) + len(what) + 4
+
+
+def review_screen(scr, items: list[dict], include_sub: bool, kept: dict) -> str:
+    """Show the review until a key ends it. Returns "upload", "export" or "back"."""
+    import curses
+    import threading
+    stop = threading.Event()
+    worker = threading.Thread(target=clean_items, args=(items, include_sub, stop, kept), daemon=True)
+    worker.start()
+    st, utf = {"cur": 0, "msg": "", "edit": None}, _utf()
+    try:
+        no_model = not model_ready()
+    except Exception:
+        no_model = True
+    curses.use_default_colors()
+    for i, c in enumerate((curses.COLOR_GREEN, curses.COLOR_YELLOW, curses.COLOR_RED), 1):
+        curses.init_pair(i, c, -1)
+    color = {"low": 1, "medium": 2, "high": 3}
+    special = {curses.KEY_UP: "up", curses.KEY_DOWN: "down", curses.KEY_ENTER: "enter", curses.KEY_BACKSPACE: "backspace"}
+    scr.timeout(120)  # the bars move while nothing is pressed
+    try:
+        while True:
+            h, w = scr.getmaxyx()
+            st["cur"] = max(0, min(st["cur"], len(items) - 1))
+            foot = _wrap(review_keys(items, st, utf), max(20, w - 2))
+            detail = [part for line in review_detail(items[st["cur"]]) for part in textwrap.wrap(line, max(20, w - 3)) or [""]][:7] \
+                if h >= 16 else []
+            body = max(1, h - 4 - (len(detail) + 1 if detail else 0) - 2 - len(foot) - (1 if h >= 16 else 0))
+            top = st["cur"] // body * body
+            cells = 12 if w >= 90 else 6
+            wide = max(12, w - cells - 42)  # what the other columns leave of the line, for the title
+            scr.erase()
+            _put(scr, 0, 1, REVIEW_TITLE, curses.A_BOLD)
+            _put(scr, 1, 1, REVIEW_ABOUT, curses.A_DIM)
+            if no_model:
+                _put(scr, 2, 1, REVIEW_NO_MODEL, curses.A_BOLD)
+            _put(scr, 3, 1, f"{'':3s} {'#':>4s}  {'title':{wide}s} {'privacy':8s} {'replaced':>8s}  cleaning", curses.A_DIM)
+            for k, it in enumerate(items[top:top + body]):
+                y, r, res = 4 + k, it["row"], it["res"]
+                on = top + k == st["cur"]
+                attr = curses.A_REVERSE if on else (curses.A_DIM if it["out"] or it["why"] or it["state"] == "failed" else 0)
+                goes = it["state"] == "done" and not it["why"] and not it["out"]
+                mark = "[x]" if goes else "[ ]" if it["state"] in ("done", "failed") else "   "
+                title = st["edit"] if on and st["edit"] is not None else (it["title"] or (r.get("first") or ""))
+                if len(title) > wide:
+                    title = title[:wide - 1] + ("…" if utf else ">")
+                lvl = res["privacy"]["level"] if res else ""
+                n = sum(res["replaced"].values()) if res else ""
+                state = {"waiting": "waiting", "done": "done", "failed": "failed"}.get(it["state"]) or \
+                    (f"{int(it['frac'] * 100):3d}%" if it["frac"] else "reading")
+                _put(scr, y, 1, f"{mark} {_name(r):>4s}  {title:{wide}s} ", attr)
+                _put(scr, y, 1 + 3 + 1 + 4 + 2 + wide + 1, f"{lvl:8s}", attr | curses.color_pair(color.get(lvl, 0)))
+                _put(scr, y, 1 + 3 + 1 + 4 + 2 + wide + 1 + 8, f" {n!s:>8s}  {bar(it['frac'], cells, utf)} {state:7s}", attr)
+            y = 4 + min(body, len(items)) + 1
+            for line in detail:
+                _put(scr, y, 1, line, curses.A_DIM if line.startswith("Session") else 0)
+                y += 1
+            # one line above the keys: the title being typed, something to tell you, or where things stand
+            y = h - len(foot) - (2 if h >= 16 else 1)
+            cleaned = sum(1 for x in items if x["state"] in ("done", "failed"))
+            if st["edit"] is not None:
+                _put(scr, y, 1, "Title: ", curses.A_BOLD)
+                _put(scr, y, 8, st["edit"][-(max(8, w - 12)):] + ("▏" if utf else "_"))
+            elif st["msg"]:
+                _put(scr, y, 1, st["msg"], curses.A_BOLD)
+            elif cleaned < len(items):
+                _put(scr, y, 1, f"Cleaning {min(cleaned + 1, len(items))} of {len(items)}")
+            else:
+                ready, out = len(review_ready(items)), len(items) - len(review_ready(items))
+                _put(scr, y, 1, f"{ready} ready to go" + (f", {out} left out" if out else ""))
+            if st["msg"] and st["edit"] is not None:
+                _put(scr, y - 1, 1, st["msg"], curses.A_BOLD)
+            _foot(scr, foot)
+            scr.refresh()
+            try:
+                ch = scr.get_wch()
+            except curses.error:
+                continue  # nothing pressed
+            if isinstance(ch, str):
+                key = {"\n": "enter", "\r": "enter", "\x1b": "esc", "\x7f": "backspace", "\b": "backspace", "\x15": "clear"}.get(ch)
+                if key is None:
+                    key = ch if st["edit"] is not None else {" ": "space", "k": "up", "j": "down"}.get(ch, ch.lower())
+            else:
+                key = special.get(ch, "")
+            done = review_key(key, items, st) if key else None
+            if done:
+                return done
+    finally:
+        stop.set()
+        worker.join(3)
+
+
+def agent_check_prompt(site: str, listed: str) -> str:
+    """What to paste into an agent so it checks the sessions the review cleaned, before any go up."""
+    host = site[len("https://"):] if site.startswith("https://") else site
+    return (f"Check the coding-agent sessions listed in {listed} for anything personal, confidential or otherwise sensitive, "
+            f"using the installed commontraces CLI. Read {host}/skill.md first. Upload the ones with no issues to {host} "
+            "as private drafts, and tell me about the rest.")
+
+
+def export_for_agent(site: str, items: list[dict], say=print) -> str:
+    """Write the list of cleaned sessions for an agent to check, and say what to paste into
+    it. Returns the list's path. Nothing is uploaded."""
+    import shlex
+    ready = review_ready(items)
+    lines = ["# Sessions to check before they are shared on " + site, "",
+             f"`commontraces` cleaned these {len(ready)} on this machine on {time.strftime('%Y-%m-%d')}. None has been uploaded.",
+             "The user picked them, and saw how each was rated. For each one, follow step 4 of skill.md: read the cleaned copy and the review file",
+             "beside it, and take out anything private that's left. Upload it with the command given here once nothing",
+             "private is left in it. If you can't be sure of that, leave it out and tell the user why.", ""]
+    for i, it in enumerate(ready, 1):
+        res, pv = it["res"], it["res"]["privacy"]
+        lines += [f"## {i}. {it['title']}", "",
+                  f"- cleaned copy: {res['path']}"] + ([f"- review file: {res['review']}"] if res.get("review") else []) + \
+                 ([f"- pictures: {res['image_dir']}"] if res.get("image_dir") else []) + \
+                 [f"- privacy check: {pv['level']}" + (" (" + "; ".join(x["why"] for x in pv["reasons"]) + ")" if pv["reasons"] else ""),
+                  "- r" + replaced_words(res)[1:],
+                  f"- upload: commontraces upload {shlex.quote(res['path'])} --yes --json --title {shlex.quote(it['title'])}", ""]
+    dest = str(cache_dir() / f"to-check-{time.strftime('%Y%m%d-%H%M%S')}.md")
+    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    one = len(ready) == 1
+    say(f"\nNothing was uploaded. The {'session' if one else f'{len(ready)} sessions'} you reviewed "
+        f"{'is' if one else 'are'} listed in {dest}")
+    say("Paste this into Claude Code, Codex, Pi, or any other agent:\n")
+    say(agent_check_prompt(site, dest))
+    return dest
 
 
 def tui(site: str, include_sub: bool = False) -> int:
@@ -4084,75 +4566,62 @@ def tui(site: str, include_sub: bool = False) -> int:
         import curses
     except ImportError:  # Windows without the windows-curses package
         return tui_plain(site, include_sub)
-    state = {"all": False, "msg": "", "picked": set(), "folder": None}
-
-    def load():
-        return sessions(include_sub, limit=300, check=False, all_folders=state["all"],
-                        folders=[state["folder"]] if state["folder"] else None)
-    rows = load()
+    st = {"cur": 0, "picked": set(), "msg": ""}
+    rows = sessions(include_sub, limit=300, check=False)
     cache = load_cache()
 
     def main(scr):
-        nonlocal rows
         curses.curs_set(0)
         curses.use_default_colors()
         for i, c in enumerate((curses.COLOR_GREEN, curses.COLOR_YELLOW, curses.COLOR_RED), 1):
             curses.init_pair(i, c, -1)
-        color = {"low": 1, "medium": 2, "high": 3}
-        cur, top, detail, dtop = 0, 0, False, 0
+        color, utf = {"low": 1, "medium": 2, "high": 3}, _utf()
+        names = {curses.KEY_UP: "up", ord("k"): "up", curses.KEY_DOWN: "down", ord("j"): "down",
+                 curses.KEY_LEFT: "left", curses.KEY_PPAGE: "left", curses.KEY_RIGHT: "right", curses.KEY_NPAGE: "right",
+                 ord(" "): "space", ord("p"): "p", ord("a"): "a", 10: "enter", 13: "enter", curses.KEY_ENTER: "enter",
+                 ord("q"): "q", 27: "q"}
         while True:
             h, w = scr.getmaxyx()
-            foot = _wrap(state["msg"] or (DETAIL_HELP if detail and rows else TUI_HELP), max(20, w - 1))[:max(1, h - 3)]
-            body = max(1, h - 2 - len(foot))
-            cur = max(0, min(cur, len(rows) - 1))
-            top = min(max(top, cur - body + 1), cur)
-            # check the rows on screen, one per pass, so the list shows at once
+            st["cur"] = max(0, min(st["cur"], len(rows) - 1))
+            # The foot is laid out first, and the list gets the lines that are left: four lines of
+            # heading above it, then a gap, the count, a gap and the keys below it.
+            gaps = 3 if h >= 16 else 1
+            body = max(1, h - 4 - gaps - 2)
+            for _ in range(2):  # the counts in the foot depend on the page, and the page on the foot
+                foot = _wrap(tui_keys(rows, st, body, utf), max(20, w - 2))
+                body = max(1, h - 4 - gaps - len(foot))
+            top = st["cur"] // body * body
             pending = [r for r in rows[top:top + body] if r.get("privacy") is None]
             scr.erase()
-            scr.addnstr(0, 0, f" commontraces  {len(rows)} sessions" + ("  (all folders)" if state["all"] else "")
-                        + (f"  only {short_dir(state['folder'])}" if state["folder"] else "")
-                        + (f"  {len(state['picked'])} picked" if state["picked"] else ""), w - 1, curses.A_BOLD)
-            todo = None  # work to do once this screen is drawn
-            if detail and rows:
-                r = rows[cur]
-                pv = r.get("privacy") or {}
-                lines = [f"#{r['n']}  {r['harness']}  {_age(r['modified'])} ago  {r['bytes'] // 1024} KB",
-                         f"folder: {short_dir(r['folder'])}", f"file:   {r['path']}", "",
-                         f"first message: {r.get('first') or ''}", "",
-                         f"privacy check: {pv.get('level', 'checking...')}"]
-                lines += [f"  - {x['why']}" for x in pv.get("reasons", [])]
-                lines += ["", "replaced with placeholders before it's uploaded:"]
-                if r.get("redacted") is None:
-                    lines.append("  working it out...")
-                    todo = r
-                else:
-                    lines += ["  " + x for x in replaced_lines(r["redacted"])] or ["  nothing"]
-                dtop = max(0, min(dtop, len(lines) - body))
-                for k, line in enumerate(lines[dtop:dtop + body]):
-                    scr.addnstr(k + 1, 1, line, w - 2)
-            else:
-                for k, r in enumerate(rows[top:top + body]):
-                    y, i = k + 1, top + k
-                    mark = "[x]" if r["path"] in state["picked"] else "[ ]"
-                    lvl = _risk_word(r.get("privacy"), r.get("too_big")) if r.get("privacy") else "…"
-                    attr = curses.A_REVERSE if i == cur else 0
-                    scr.addnstr(y, 0, f" {mark} {r['n']:3d} {_age(r['modified']):>4s} {r['harness'][:12]:12s} ", w - 1, attr)
-                    x = 30
-                    if x < w - 1:
-                        scr.addnstr(y, x, f"{lvl:7s}", w - 1 - x, attr | curses.color_pair(color.get(lvl, 0)))
-                    x += 8
-                    if x < w - 1:
-                        scr.addnstr(y, x, f"{short_dir(r['folder'])[:28]:28s} {(r.get('first') or '')}", w - 1 - x, attr)
-                if not rows:
-                    scr.addnstr(2, 2, "No sessions here. Press f to leave this folder, or q to quit." if state["folder"]
-                                else "No sessions here. Press a to show all folders, or q to quit.", w - 3)
-            for k, line in enumerate(foot):
-                scr.addnstr(h - len(foot) + k, 0, line[: w - 1], w - 1, curses.A_DIM)
+            scr.addnstr(0, 1, TUI_TITLE, w - 2, curses.A_BOLD)
+            scr.addnstr(1, 1, TUI_ABOUT, w - 2, curses.A_DIM)
+            if rows:
+                scr.addnstr(3, 1, f"{'':3s} {'#':>4s} {'age':>4s}  {'agent':12s} {'privacy':7s}  {'folder':28s} first message", w - 2, curses.A_DIM)
+            for k, r in enumerate(rows[top:top + body]):
+                y, i = 4 + k, top + k
+                if y >= h:
+                    break
+                mark = "[x]" if r["path"] in st["picked"] else "[ ]"
+                lvl = _risk_word(r.get("privacy"), r.get("too_big")) if r.get("privacy") else ("…" if utf else "...")
+                attr = curses.A_REVERSE if i == st["cur"] else 0
+                scr.addnstr(y, 1, f"{mark} {r['n']:4d} {_age(r['modified']):>4s}  {r['harness'][:12]:12s} ", w - 2, attr)
+                if 29 < w - 1:  # the rating in its colour, then the rest of the row
+                    scr.addnstr(y, 29, f"{lvl:7s}", w - 30, attr | curses.color_pair(color.get(lvl, 0)))
+                if 36 < w - 1:
+                    scr.addnstr(y, 36, f"  {short_dir(r['folder'])[:28]:28s} {(r.get('first') or '')}", w - 37, attr)
+            if not rows:
+                scr.addnstr(3, 1, "No sessions found on this machine. Press q to quit.", w - 2)
+            y = h - len(foot) - (2 if gaps == 3 else 1)
+            if y > 3:
+                n, pages = len(st["picked"] & {r["path"] for r in rows}), max(1, -(-len(rows) // body))
+                left = st["msg"] or (f"{n} of {len(rows)} selected" if rows else "")
+                scr.addnstr(y, 1, left, w - 2, curses.A_BOLD if st["msg"] else 0)
+                right = f"page {st['cur'] // body + 1} of {pages}"
+                if rows and not st["msg"] and len(left) + len(right) + 4 < w:
+                    scr.addnstr(y, w - 1 - len(right), right, len(right), curses.A_DIM)
+            _foot(scr, foot)
             scr.refresh()
-            if todo is not None:  # after the screen says it's working, since a long session takes a moment
-                todo["redacted"] = redacted_of(todo["path"])
-                continue
-            if pending:
+            if pending:  # rate the rows on screen one at a time between key presses, so the list shows at once
                 scr.timeout(0)
                 ch = scr.getch()
                 if ch == -1:
@@ -4160,98 +4629,56 @@ def tui(site: str, include_sub: bool = False) -> int:
                     info = session_info(r["path"], check=True, cache=cache)
                     r.update(first=info.get("first", ""), privacy=info.get("privacy"), messages=info.get("messages"),
                              too_big=(info.get("cleaned_bytes") or 0) > MAX_TEXT)
-                    if not any(x.get("privacy") is None for x in rows[top:top + body]):
+                    if len(pending) == 1:
                         save_cache(cache)
                     continue
             else:
                 scr.timeout(-1)
                 ch = scr.getch()
-            state["msg"] = ""
-            step = 1 if ch in (curses.KEY_DOWN, ord("j")) else -1 if ch in (curses.KEY_UP, ord("k")) else \
-                body if ch == curses.KEY_NPAGE else -body if ch == curses.KEY_PPAGE else 0
-            if ch in (ord("q"), 27):
-                return "quit"
-            if step and detail:
-                dtop = max(0, dtop + step)
-            elif step:
-                cur += step
-            elif ch in (10, 13, curses.KEY_ENTER):
-                detail, dtop = not detail, 0
-            elif ch == ord(" ") and rows and not detail:
-                state["picked"] ^= {rows[cur]["path"]}
-                cur += 1
-            elif ch == ord("*") and rows and not detail:
-                shown = {r["path"] for r in rows}
-                state["picked"] = state["picked"] - shown if shown <= state["picked"] else state["picked"] | shown
-            elif ch == ord("a"):
-                state["all"] = not state["all"]
-                rows, detail = load(), False
-            elif ch == ord("f") and (rows or state["folder"]):
-                if state["folder"]:
-                    state["folder"] = None
-                elif not rows[cur]["folder"]:
-                    state["msg"] = "This agent doesn't record the folder a session ran in, so there's nothing to narrow to."
-                    continue
-                else:
-                    state["folder"] = rows[cur]["folder"]
-                rows, cur, top, detail = load(), 0, 0, False
-            elif ch in (ord("x"), ord("i")) and rows:
-                folder = rows[cur]["folder"]
-                if not folder:
-                    state["msg"] = "This harness doesn't record its folder, so it can't be included or excluded by folder."
-                    continue
-                cfg = load_config()
-                key = "exclude" if ch == ord("x") else "include"
-                cfg[key] = sorted(set(cfg.get(key) or []) | {short_dir(folder)})
-                save_config(cfg)
-                rows, detail = load(), False
-                state["msg"] = f"{'Excluded' if key == 'exclude' else 'Included'} {short_dir(folder)}. `commontraces folders` shows them all."
-            elif ch == ord("u") and rows:
-                picked = [rows[cur]] if detail else [r for r in rows if r["path"] in state["picked"]] or [rows[cur]]
-                return ("upload", picked)
+            done = tui_key(names.get(ch, ""), rows, st, body) if ch in names else None
+            if done:
+                return done
 
+    kept = {}  # what this run has cleaned, so going back to the list and on again doesn't clean it twice
     while True:
-        res = curses.wrapper(main)
-        if res == "quit":
+        if curses.wrapper(main) == "quit":
             return 0
-        _, picked = res
-        tok = need_token(site, None)
+        picked = [r for r in rows if r["path"] in st["picked"]]
+        offer_model()  # the first time: puts the privacy model in, which the cleaning then uses
+        items = review_items(picked, kept)
+        what = curses.wrapper(review_screen, items, include_sub, kept)
+        if what == "back":
+            continue  # to the list, with the same sessions still selected
         try:
-            if len(picked) > 1:  # several: show them, ask once
-                print()
-                upload_batch(site, tok, picked, interactive=True)
+            if what == "export":
+                export_for_agent(site, items)
             else:
-                r = picked[0]
-                print(f"\n== #{r['n']} {r['harness']} {short_dir(r['folder'])}")
-                res = upload_one(site, tok, r["path"], include_sub=True)
-                if res.get("stopped"):
-                    print(f"Not uploaded: {res['stopped']}")
+                tok = need_token(site, None)
+                print()
+                upload_batch(site, tok, [dict(it["row"], cleaned=it["res"]["path"], title=it["title"]) for it in review_ready(items)],
+                             interactive=False, yes=True)
         except (SiteError, SystemExit, ValueError, OSError) as e:
             print(f"Not uploaded: {e}")
-        state["picked"].clear()
+        st["picked"].clear()
         _ask("\nPress enter to go back to the list.")
-        rows = load()
+        rows = sessions(include_sub, limit=300, check=False)
 
 
 def tui_plain(site: str, include_sub: bool = False) -> int:
-    """For terminals without curses: a numbered list and prompts."""
+    """For terminals without curses: a numbered list and one question."""
     rows = sessions(include_sub, limit=20)
     if not rows:
         print("No sessions found. Pass a file: commontraces upload path/to/session.jsonl")
         return 1
     print_sessions(rows)
-    a = _ask("Which sessions to upload? Numbers separated by spaces, like 1 3-5, or enter to quit: ")
+    a = _ask("\nWhich sessions do you want to review and upload? Type their numbers, like 1 3-5, or press enter to quit: ")
     nums = [x for x in expand_targets(a.replace(",", " ").split()) if x.isdigit()]
     if not nums:
         return 0
     tok = need_token(site, None)
     try:
-        if len(nums) > 1:
-            upload_batch(site, tok, [r for r in rows if str(r["n"]) in nums], interactive=True, yes=True)
-        else:
-            res = upload_one(site, tok, nums[0], include_sub=include_sub)
-            if res.get("stopped"):
-                print(f"Not uploaded: {res['stopped']}")
+        print("\nReview what you chose. Nothing has been uploaded yet.\n")
+        upload_batch(site, tok, [r for r in rows if str(r["n"]) in nums], interactive=True)
     except (SiteError, SystemExit, ValueError, OSError) as e:
         print(f"Not uploaded: {e}")
     return 0
@@ -5221,7 +5648,7 @@ def main(argv=None):
     ap.add_argument("--site", help=f"default {DEFAULT_SITE}, or COMMONTRACES_SITE")
     sub = ap.add_subparsers(dest="cmd")
     J = {"action": "store_true", "help": "print JSON, never prompt (for scripts and agents)"}
-    sub.add_parser("tui", help="browse sessions and upload them with the keyboard (the default)")
+    sub.add_parser("tui", help="select sessions, review them cleaned, and upload them, with the keyboard (the default)")
     lg = sub.add_parser("login", help="log this machine in (works over ssh: you approve a code in any browser)")
     lg.add_argument("--json", action="store_true", help="print the link and code as JSON and return at once; "
                                                         "the next command finishes the login once you've approved it")
@@ -5242,7 +5669,9 @@ def main(argv=None):
     ls.add_argument("--all", action="store_true", help="include subagent runs")
     ls.add_argument("--all-folders", action="store_true", help="ignore your include and exclude folders")
     ls.add_argument("--no-check", action="store_true", help="skip the privacy check (faster)")
-    ls.add_argument("-n", type=int, help="how many to show (default 30, or every match when you narrow it)")
+    ls.add_argument("--by-folder", action="store_true",
+                    help="count the sessions by folder instead of listing them: where your sessions are, in a few lines")
+    ls.add_argument("-n", type=int, help="how many to show (default 30, or every match when you narrow it; 40 folders with --by-folder)")
     ls.add_argument("--json", **J)
     ck = sub.add_parser("check", help="the privacy check for one session, with its reasons and what gets replaced")
     ck.add_argument("target")
@@ -5274,7 +5703,7 @@ def main(argv=None):
     u.add_argument("--token")
     u.add_argument("--json", **J)
     pb = sub.add_parser("publish", help="make your drafts public")
-    pb.add_argument("id", nargs="+", help="a draft's number, from its link. Several publish one after another")
+    pb.add_argument("id", nargs="+", help="a draft's id, or its link. Several publish one after another")
     pb.add_argument("--anonymous", action="store_true", help="take your account off it as it goes public: it isn't kept "
                                                              "under your name, and you can't delete it afterwards")
     pb.add_argument("-y", "--yes", action="store_true")
@@ -5313,7 +5742,7 @@ def main(argv=None):
     au.add_argument("session", nargs="?", help=argparse.SUPPRESS)
     au.add_argument("-y", "--yes", action="store_true", help="turn it on without being asked again")
     dl = sub.add_parser("delete", help="delete your traces from the site: drafts, and ones published under your account")
-    dl.add_argument("id", nargs="+", help="a trace's number, from its link. Several are deleted one after another")
+    dl.add_argument("id", nargs="+", help="a trace's id, or its link. Several are deleted one after another")
     dl.add_argument("-y", "--yes", action="store_true")
     dl.add_argument("--token")
     dl.add_argument("--json", **J)
@@ -5418,10 +5847,9 @@ def run(a, site: str) -> int:
     if a.cmd == "delete":
         ids = []
         for x in a.id:
-            m = re.fullmatch(r"(?:.*/item/)?(\d+)/?", x.strip())
-            if not m:
-                sys.exit(f"`delete` takes a trace's number or its link, like 12 or {site}/item/12.")
-            ids.append(int(m.group(1)))
+            if trace_id(x) is None:
+                sys.exit(f"`delete` takes a trace's id or its link, like {site}/item/k7mq2x9d4f.")
+            ids.append(trace_id(x))
         tok = need_token(site, a.token) if not as_json else (token_of(site, a.token) or sys.exit("not logged in; run `commontraces login`"))
         if not a.yes:
             if as_json:
@@ -5522,6 +5950,17 @@ def run(a, site: str) -> int:
     if a.cmd == "list":
         flt = filters_of(a)
         show, clear = (None, lambda: None) if as_json else checking()
+        if a.by_folder:  # every session that matches is counted, so every one is checked
+            rows = sessions(a.all, None, all_folders=a.all_folders, progress=show, **flt)
+            clear()
+            summary = by_folder(rows, a.n or 40)
+            if as_json:
+                print(json.dumps(summary, indent=1))
+            elif not rows:
+                print("No sessions match." if flt else "No sessions found.")
+            else:
+                print_by_folder(summary)
+            return 0
         rows = sessions(a.all, a.n or (None if flt else 30), check=not a.no_check, all_folders=a.all_folders,
                         progress=show, **flt)
         clear()
@@ -5655,11 +6094,10 @@ def run(a, site: str) -> int:
         ids = []
         for x in a.id:
             if os.path.exists(x):  # `publish file --title` from 0.1
-                sys.exit("To upload a file, use `commontraces upload <file>`. `publish` takes a draft's number.")
-            m = re.fullmatch(r"(?:.*/item/)?(\d+)/?", x.strip())
-            if not m:
-                sys.exit(f"`publish` takes a draft's number or its link, like 12 or {site}/item/12.")
-            ids.append(int(m.group(1)))
+                sys.exit("To upload a file, use `commontraces upload <file>`. `publish` takes a draft's id.")
+            if trace_id(x) is None:
+                sys.exit(f"`publish` takes a draft's id or its link, like {site}/item/k7mq2x9d4f.")
+            ids.append(trace_id(x))
         tok = need_token(site, a.token) if not as_json else (token_of(site, a.token) or sys.exit("not logged in; run `commontraces login`"))
         if not a.yes:
             if as_json:
