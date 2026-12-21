@@ -44,8 +44,8 @@
 <p>Each value gets a stable placeholder like <code>[EMAIL_1]</code>, so the trace still reads right. To see what was replaced, run <code>commontraces check 3</code> or press enter on a session in the cli, or open "Show what was replaced" on the upload page.</p>
 <p>It's not perfect. We recommend reading the cleaned file yourself, or <a href="/prompt.txt">asking your own agent to</a>.</p>
 
-<h2 id="on-device"><a href="#on-device">Is my session sent anywhere to be cleaned or checked?</a></h2>
-<p>No. All three passes run on your computer. If you ask your agent to review the cleaned file, the file goes to wherever your sessions with that agent already go. What reaches {{ site }} is the cleaned trace you chose to share. If you save it as a draft, it stays private until you publish it.</p>
+<h2 id="on-device"><a href="#on-device">Is my session uploaded anywhere to be cleaned or checked?</a></h2>
+<p>No. All the cleaning and checks run on your local machine. If you ask your agent to review your traces, then it will be uploaded, of course.</p>
 
 <h2 id="secrets"><a href="#secrets">What if a secret gets through?</a></h2>
 <p>The site checks every upload with the pattern rules and gitleaks. A match from either blocks the upload. If you spot one in a published trace, flag it, and rotate the key. Once something is public, assume someone has it.</p>
