@@ -46,8 +46,8 @@ def test_flow():
     latest = home.split('<h2 id="latest">')[1]
     assert latest.count('<a href="/item/') == 2 * min(A.HOME_LATEST, latest.count("<li>")) and "fix a bug" in latest
     assert latest.count("<li>") <= A.HOME_LATEST and "· yours</div>" in latest
-    # the home page had pages of its own once: those go to the full list
-    assert a.get("/?p=2", follow_redirects=False).headers["location"] == "/browse?p=2"
+    # the home page had pages of its own once: those go to the longer list
+    assert a.get("/?p=2", follow_redirects=False).headers["location"] == "/browse"
     # on the trace's own page its owner sees "yours", and nobody else does
     assert " · yours" in a.get(f"/item/{iid}").text
     assert "only you see this" not in a.get(f"/item/{iid}").text and "yours" not in b.get(f"/item/{iid}").text
@@ -644,7 +644,8 @@ def test_publish_anonymously():
     assert row["user_id"] is None and row["anonymous"] == 1
     assert row["published"] % 3600 == 0 and row["created"] == row["published"]     # no exact time to match against
     # it's public, and nothing ties it to anna: not her page, her counts, the download, or "yours"
-    assert "anonymous one" in b.get("/browse").text and b.get(f"/item/{iid}").status_code == 200
+    # (its time is the start of the hour, so it isn't always among the ten latest at /browse)
+    assert f"/item/{iid}</loc>" in b.get("/sitemap.xml").text and "anonymous one" in b.get(f"/item/{iid}").text
     mine = a.get("/user/anna").text
     # ... except a bare count: she shared one. Its turns and tokens aren't added to hers,
     # or the totals could be matched against the public traces to find it
@@ -1251,9 +1252,34 @@ def test_mail_goes_to_the_service(monkeypatch):
     assert M.send("a@example.org", "s", "t") is False and "example.org" not in err.getvalue()
 
 
+def test_browse_is_the_latest_ten_and_has_no_pages():
+    """The home page lists the latest five and /browse the latest ten. Neither has a second
+    page: everything is in the download."""
+    import time
+    a, ca = client("lister")
+    for i in range(12):
+        iid = a.post("/api/draft", json={"title": f"numbered {i:02d}", "content": trace(f"n{i}")}, headers={"X-CSRF": ca}).json()["id"]
+        assert a.post(f"/item/{iid}/publish", data={"csrf": ca, "ack": "yes"}, follow_redirects=False).status_code == 303
+        with A.db() as c:  # a second apart, so "newest first" has an order to check
+            c.execute("update items set published=? where pid=?", (time.time() + 100 + i, iid))
+    v = TestClient(A.app)
+    page = v.get("/browse").text
+    assert '<h2 id="latest">Latest contributions <span class="when">(' in page
+    rows = page.split('<ol class="items"')[1].split("</ol>")[0]
+    assert rows.count("<li>") == A.BROWSE_LATEST == 10
+    assert [f"numbered {i:02d}" in rows for i in range(12)] == [False, False] + [True] * 10
+    assert rows.index("numbered 11") < rows.index("numbered 02")                 # newest first
+    assert ">More<" not in page and "p=2" not in page                             # and nothing to page through
+    again = v.get("/browse?p=2").text                                             # an old link to page two shows the same ten
+    assert again.split('<ol class="items"')[1].split("</ol>")[0].count("<li>") == 10 and "numbered 11" in again
+    home = v.get("/").text
+    assert home.split('<ol class="items"')[1].split("</ol>")[0].count("<li>") == A.HOME_LATEST == 5
+    assert '<p><a href="/browse">More</a></p>' in home and "Browse all" not in home
+
+
 def test_a_link_to_the_site_shows_a_card():
-    """What X, LinkedIn, Slack and the like draw for a link: a 1200 by 630 picture with the
-    home page's headline, named by an absolute address on every public page."""
+    """What X, LinkedIn, Slack and the like draw for a link: a 1200 by 630 picture of the logo
+    with one line under it, named by an absolute address on every public page."""
     import re, struct
     c = TestClient(A.app)
     home = c.get("/").text
@@ -1267,7 +1293,8 @@ def test_a_link_to_the_site_shows_a_card():
     png = c.get(m.group(1).replace("http://testserver", ""))
     assert png.status_code == 200 and png.headers["content-type"] == "image/png" and len(png.content) < 300_000
     assert png.content[:8] == b"\x89PNG\r\n\x1a\n" and struct.unpack(">II", png.content[16:24]) == (1200, 630)
-    # the picture is drawn from static/card.html, whose headline is the home page's
-    headline = re.search(r"<h1>(.*?)</h1>", home).group(1)
+    # the picture is drawn from static/card.html: the name, and a line that is also its alt text
     card = (A.ROOT / "static" / "card.html").read_text(encoding="utf-8")
-    assert f"<h1>{headline}</h1>" in card and headline in home.split("og:image:alt")[1].split(">")[0]
+    line = re.search(r"<p>(.*?)</p>", card).group(1)
+    assert '<div class="name"><i></i>commontraces</div>' in card and card.count("<p>") == 1 and "<h1>" not in card
+    assert f'<meta property="og:image:alt" content="commontraces: {line}">' in home

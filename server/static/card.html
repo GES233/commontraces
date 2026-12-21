@@ -1,18 +1,17 @@
 <!doctype html>
-<!-- The picture a link to the site shows on X, LinkedIn, Slack and the like (static/card.png).
-     After changing this file, render it again at 1200 by 630:
+<!-- The picture a link to the site shows on X, LinkedIn, Slack and the like (static/card.png):
+     the logo and one line under it, centred. After changing this file, render it again at 1200 by 630:
        python -c "import sys; from playwright.sync_api import sync_playwright as P; p = P().start(); b = p.chromium.launch(); g = b.new_page(viewport={'width': 1200, 'height': 630}); g.goto('file://' + sys.argv[1]); g.screenshot(path=sys.argv[2]); b.close(); p.stop()" "$PWD/server/static/card.html" server/static/card.png
-     The headline is the home page's (templates/list.html); a test keeps the two the same. -->
+     The line under the name is also the picture's alt text (templates/base.html); a test keeps the two the same. -->
 <meta charset="utf-8">
 <style>
   html, body { margin: 0; }
-  body { width: 1200px; height: 630px; background: #fff; color: #111; font-family: Verdana, "DejaVu Sans", Geneva, sans-serif;
-         display: flex; flex-direction: column; justify-content: space-between; box-sizing: border-box; padding: 76px 90px 72px; }
-  .name { font-size: 34px; font-weight: bold; color: #2456a6; display: flex; align-items: center; }
-  .name i { display: inline-block; width: 27px; height: 27px; border-radius: 50%; background: #2456a6; margin-right: 16px; }
-  h1 { font-size: 66px; line-height: 1.16; letter-spacing: -1.5px; margin: 0; font-weight: bold; max-width: 1000px; }
-  p { font-size: 34px; line-height: 1.35; margin: 0; color: #444; }
+  body { width: 1200px; height: 630px; background: #eef3fb; font-family: Verdana, "DejaVu Sans", Geneva, sans-serif;
+         display: flex; flex-direction: column; align-items: center; justify-content: center; box-sizing: border-box; padding-bottom: 24px; }
+  .name { font-size: 102px; line-height: 1; font-weight: bold; letter-spacing: -.02em; color: #2456a6; white-space: nowrap; }
+  /* the circle is as tall as the small letters and stands on their baseline, like one more of them */
+  .name i { display: inline-block; width: 1.06ex; height: 1.06ex; border-radius: 50%; background: #2456a6; margin-right: .2em; position: relative; top: .03ex; }
+  p { font-size: 40px; line-height: 1.2; margin: 26px 0 0; color: #44536b; text-align: center; }
 </style>
-<div class="name"><i></i>commontraces.org</div>
-<h1>Contribute your agent logs to accelerate open-source LLM development.</h1>
-<p>Real coding-agent traces in the public domain (CC0).</p>
+<div class="name"><i></i>commontraces</div>
+<p>Real coding-agent traces, public domain</p>

@@ -13,7 +13,8 @@
 <h2>Contribute your own traces</h2>
 {% include "_contribute.html" %}
 </section>
-<h2 id="latest">Latest contributions{% if items %} <span class="when">({{ ago(items[0].published) }})</span>{% endif %}</h2>{% endif %}
+{% endif %}
+{% if contribute or newest %}<h2 id="latest">Latest contributions{% if items %} <span class="when">({{ ago(items[0].published) }})</span>{% endif %}</h2>{% endif %}
 {% if searched %}<form action="/search" class="search"><input name="q" value="{{ q }}" placeholder="search traces" size="40"> <button>search</button></form>{% endif %}
 {% if not items %}<p class="dim">{% if searched %}{% if q %}No traces match that.{% endif %}{% else %}Nothing here yet. <a href="/contribute">Share a trace</a>.{% endif %}</p>{% endif %}
 <ol class="items" start="{{ start + 1 }}">
@@ -25,6 +26,6 @@
 </li>
 {% endfor %}
 </ol>
-{% if more and contribute %}<p><a href="/browse">Browse all</a></p>
+{% if more and contribute %}<p><a href="/browse">More</a></p>
 {% elif more %}<p><a href="?{% if searched %}q={{ q|urlencode }}&amp;{% endif %}p={{ page + 1 }}">More</a></p>{% endif %}
 {% endblock %}

@@ -409,13 +409,14 @@ def trace_src(it, filename: str | None = None) -> str:
 # ---------------------------------------------------------------------------
 # pages
 # ---------------------------------------------------------------------------
-HOME_LATEST = 5  # traces under "Latest contributions" on the home page; the rest are at /browse
+HOME_LATEST = 5     # traces under "Latest contributions" on the home page
+BROWSE_LATEST = 10  # and at /browse: a longer look at the latest ones, not a list of everything, which is the download
 
 
 @app.get("/", response_class=HTMLResponse)
 def front(request: Request, p: int = 1):
     if p > 1:
-        return RedirectResponse(f"/browse?p={p}", 302)  # the home page had pages of its own once
+        return RedirectResponse("/browse", 302)  # the home page had pages of its own once
     with db() as c:
         # The home page is the same for everyone, logged in or not: what this is and how to
         # contribute, then the latest few traces.
@@ -436,10 +437,10 @@ def download_page():
 
 
 @app.get("/browse", response_class=HTMLResponse)
-def newest(request: Request, p: int = 1):
+def newest(request: Request):
     with db() as c:
-        rows = c.execute(item_row_sql("i.published is not null and i.dead=0") + " order by i.published desc limit 31 offset ?", ((p - 1) * 30,)).fetchall()
-        return render(request, "list.html", c, items=rows[:30], page=p, more=len(rows) > 30, start=(p - 1) * 30, newest=True)
+        rows = c.execute(item_row_sql("i.published is not null and i.dead=0") + f" order by i.published desc limit {BROWSE_LATEST}").fetchall()
+        return render(request, "list.html", c, items=rows, page=1, more=False, start=0, newest=True)
 
 
 @app.get("/search", response_class=HTMLResponse)
