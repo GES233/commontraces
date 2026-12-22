@@ -253,11 +253,11 @@
         if (i) td.className = "num";
       });
     };
-    row([{ 1: "Hour", 24: "Day", 168: "Week from" }[every] || `${EVERY[every]} from`, "Traces", "New traces", "Accounts", "New accounts", "User turns", "Model turns", "Tokens", "Size"], "th");
+    row([{ 1: "Hour", 24: "Day", 168: "Week from" }[every] || `${EVERY[every]} from`, "Traces", "New traces", "User turns", "Model turns", "Accounts", "New accounts", "Tokens", "Size"], "th");
     for (const g of [...groups].reverse()) {
       const from = data.start + g.a * HOUR, at = (k) => say(k, upTo(k, g.b - 1));
-      row([every < 24 ? stamp(from) : day(from), at("traces"), whole(inGroup("traces", g)), at("users"), whole(inGroup("users", g)),
-           at("turns"), at("model_turns"), at("tokens"), at("bytes")], "td");
+      row([every < 24 ? stamp(from) : day(from), at("traces"), whole(inGroup("traces", g)), at("turns"), at("model_turns"),
+           at("users"), whole(inGroup("users", g)), at("tokens"), at("bytes")], "td");
     }
   }
 

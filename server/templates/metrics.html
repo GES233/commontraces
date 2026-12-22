@@ -5,7 +5,7 @@
 {% macro chart(key, name, total, note="", per=False) %}
   <section class="chart" data-key="{{ key }}">
     <h2>{{ name }}{% if note %} <span class="when">({{ note }})</span>{% endif %}</h2>
-    <p class="figure"><b>{{ total }}</b> <span></span></p>
+    <div class="figures"><p class="figure"><b>{{ total }}</b> <span></span></p></div>
     <div class="plot line"></div>
     {% if per %}<p class="sub">New per hour</p>
     <div class="plot bars"></div>{% endif %}
@@ -21,13 +21,15 @@
 </div>
 <div class="charts">
   {{ chart("traces", "Traces", "{:,}".format(totals.traces), per=True) }}
-  {{ chart("users", "Accounts", "{:,}".format(totals.users), per=True) }}
   <section class="chart" data-key="turns" data-also="model_turns">
     <h2>Turns</h2>
-    <p class="figure" data-name="user"><i></i><b>{{ "{:,}".format(totals.turns) }}</b> user turns <span></span></p>
-    <p class="figure" data-name="model"><i class="two"></i><b>{{ "{:,}".format(totals.model_turns) }}</b> model turns <span></span></p>
+    <div class="figures">
+      <p class="figure" data-name="user"><i></i><b>{{ "{:,}".format(totals.turns) }}</b> user turns <span></span></p>
+      <p class="figure" data-name="model"><i class="two"></i><b>{{ "{:,}".format(totals.model_turns) }}</b> model turns <span></span></p>
+    </div>
     <div class="plot line"></div>
   </section>
+  {{ chart("users", "Accounts", "{:,}".format(totals.users), per=True) }}
   {{ chart("tokens", "Tokens", "{:,}".format(totals.tokens), "estimated: text bytes ÷ 4") }}
   {{ chart("bytes", "Size", totals.bytes|size, "uncompressed, with pictures") }}
 </div>

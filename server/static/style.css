@@ -102,11 +102,12 @@ footer p { margin: 4px 0 6px; }
 
 /* /metrics: a number and a plot for each thing counted */
 .metrics .tabs { margin: 12px 0 0; }
-.charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 30px 40px; margin: 20px 0 26px; }
+.charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 40px; margin: 20px 0 0; }
 @media (max-width: 640px) { .charts { grid-template-columns: minmax(0, 1fr); } }
 .metrics { --two: #e8662a; }  /* the second line where a plot has two; checked against the accent for colour-blind readers */
-.chart { display: flex; flex-direction: column; } .chart h2 { margin: 0; }
-.chart .plot.line { margin-top: auto; }  /* plots side by side line up, however many numbers stand over each */
+/* A card's five parts (name, numbers, plot, "New per hour", bars) sit in rows it shares with the card
+   beside it, so the two plots start level however many numbers stand over each. */
+.chart { display: grid; grid-row: span 5; grid-template-rows: subgrid; align-content: start; margin-bottom: 30px; } .chart h2 { margin: 0; }
 .chart .figure + .figure { margin-top: -8px; }
 .chart .figure i { display: inline-block; width: 12px; height: 3px; border-radius: 1px; margin-right: 6px; vertical-align: 5px; background: var(--accent); }
 .chart .figure i.two { background: var(--two); }
