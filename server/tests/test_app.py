@@ -602,6 +602,37 @@ def test_change_password():
     assert fresh.post("/login", data={"name": "pwuser", "pw": "new-password-1"}, follow_redirects=False).headers["location"] == "/"
 
 
+def test_a_session_is_kept_as_a_hash_and_older_ones_still_log_in():
+    import hashlib
+    A._hits.clear()
+    a, ca = client("hashed")
+    cookie = a.cookies.get("s")
+    def rows():
+        with A.db() as c:
+            return [r["token"] for r in c.execute("select s.token from sessions s join users u on u.id=s.user_id "
+                                                  "where u.name='hashed' order by s.created").fetchall()]
+    kept = hashlib.sha256(cookie.encode()).hexdigest()
+    assert rows() == [kept] and "hashed" in a.get("/account").text       # the table has the hash, the browser the cookie
+    thief = TestClient(A.app)
+    thief.cookies.set("s", kept)                                          # what the table holds is no use as a cookie
+    assert thief.get("/account", follow_redirects=False).status_code == 303
+    # a row from before sessions were hashed holds the cookie itself, and that browser stays logged in
+    with A.db() as c:
+        uid = c.execute("select id from users where name='hashed'").fetchone()["id"]
+        c.execute("insert into sessions values(?,?,?)", ("cookie-from-before-hashing", uid, 1.0))
+    old = TestClient(A.app)
+    old.cookies.set("s", "cookie-from-before-hashing")
+    assert "hashed" in old.get("/account").text
+    co = re.search(r'data-csrf="([0-9a-f]+)"', old.get("/contribute").text).group(1)
+    # changing the password from it keeps it and logs the other browser out
+    r = old.post("/user/password", data={"csrf": co, "old": "password123", "new": "new-password-1"}, follow_redirects=False)
+    assert r.status_code == 303 and rows() == ["cookie-from-before-hashing"]
+    assert "hashed" in old.get("/account").text and a.get("/account", follow_redirects=False).status_code == 303
+    # and logging out takes its row away
+    old.get("/logout", follow_redirects=False)
+    assert rows() == []
+
+
 def test_static_files_are_versioned():
     a, _ = client("staticv")
     page = a.get("/contribute").text
