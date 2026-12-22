@@ -39,7 +39,7 @@ import urllib.error
 import urllib.request
 import zlib
 
-__version__ = "0.4.7"
+__version__ = "0.4.8"
 
 # ---------------------------------------------------------------------------
 # Redaction rules. The server serves these as /rules.json and the browser
@@ -1672,11 +1672,30 @@ def pictures_in(text: str, cleaned: str) -> str:
 
 # Blocks harnesses inject into user turns: instructions files, memory, environment
 # details. They are long, mostly about the uploader's machine, and not part of the task.
-BOILERPLATE = re.compile(r"<(system-reminder|environment_context|environment_details|user_instructions|INSTRUCTIONS|permissions instructions)>[\s\S]*?</\1>\s*")
+BOILERPLATE = re.compile(r"<(system-reminder|environment_context|environment_details|user_instructions|INSTRUCTIONS|permissions instructions)>")
+_SPACE = re.compile(r"\s*")
 
 
 def _clean(text: str) -> str:
-    return BOILERPLATE.sub("", text).strip() if "<" in text else text
+    """Take those blocks out, each with the space after it. The text is read once, whatever
+    the tags in it: one pattern for a whole block went back over the rest of the message for
+    every tag that was opened and never closed, and the site runs this on each upload."""
+    if "<" not in text:
+        return text
+    out, pos, unclosed = [], 0, set()
+    m = BOILERPLATE.search(text)
+    while m:
+        tag = m.group(1)
+        end = -1 if tag in unclosed else text.find(f"</{tag}>", m.end())
+        if end < 0:
+            unclosed.add(tag)  # nothing closes it from here on, so nothing closes a later one either
+            m = BOILERPLATE.search(text, m.end())
+            continue
+        out.append(text[pos:m.start()])
+        pos = _SPACE.match(text, end + len(tag) + 3).end()
+        m = BOILERPLATE.search(text, pos)
+    out.append(text[pos:])
+    return "".join(out).strip()
 
 
 def _args(a) -> str:
@@ -2601,7 +2620,16 @@ def cursor_cli_sessions(path: str, include_sub: bool = False):
     return [(os.path.getmtime(path), "", meta.get("name") or "", os.path.getsize(path))]
 
 
-_USER_QUERY = re.compile(r"<user_query>\s*([\s\S]*?)\s*</user_query>")
+def _user_queries(text: str) -> list[str]:
+    """What stands between each <user_query> and its </user_query>, read once (see _clean)."""
+    out, pos = [], 0
+    while True:
+        a = text.find("<user_query>", pos)
+        b = text.find("</user_query>", a + 12) if a >= 0 else -1
+        if b < 0:
+            return out
+        out.append(text[a + 12:b].strip())
+        pos = b + 13
 
 
 def from_cursor_cli(path: str, sid: str = ""):
@@ -2639,7 +2667,7 @@ def from_cursor_cli(path: str, sid: str = ""):
         blocks = content if isinstance(content, list) else [{"type": "text", "text": content or ""}]
         if role == "user":
             text = _text_of([b for b in blocks if isinstance(b, dict) and b.get("type") == "text"])
-            q = _USER_QUERY.findall(text)  # the typed request; the rest is machine details
+            q = _user_queries(text)  # the typed request; the rest is machine details
             att = []
             marks = _text_of([b for b in blocks if isinstance(b, dict) and b.get("type") in ("image", "file") and _blob_of(b)], att)
             m2 = _msg("user", "\n".join(x for x in ["\n".join(q) if q else text, marks] if x), attachments=att)

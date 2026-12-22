@@ -823,6 +823,19 @@ def test_not_for_storing_files(monkeypatch):
     assert r.status_code == 429 and "in the last day" in r.json()["error"]
 
 
+def test_an_upload_full_of_unclosed_tags_does_not_hold_the_site_up():
+    """One message of opening tags that never close took the site seconds at 100 KB and
+    four times as long at twice that, and nothing else was answered meanwhile."""
+    import time
+    a, ca = client("tagger")
+    rows = [{"type": "user", "sessionId": "s", "uuid": "1", "message": {"role": "user", "content": "fix the bug " + "<INSTRUCTIONS>" * 20_000}},
+            {"type": "assistant", "sessionId": "s", "uuid": "2", "message": {"id": "m", "model": "x", "role": "assistant",
+                                                                             "content": [{"type": "text", "text": "done"}]}}]
+    t = time.time()
+    r = a.post("/api/draft", json={"title": "opened and never closed", "content": "\n".join(json.dumps(x) for x in rows)}, headers={"X-CSRF": ca})
+    assert r.status_code in (200, 422) and time.time() - t < 5
+
+
 def test_for_search_engines():
     a, ca = client("sara")
     iid = a.post("/api/draft", json={"title": "teach the parser about tabs", "content": trace("in the parser"),

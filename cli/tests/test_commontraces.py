@@ -110,6 +110,23 @@ def test_boilerplate_stripped_and_model_kept():
     _, _, msgs = ct.detect_and_convert("\n".join(json.dumps(r) for r in codex))
     assert [m["content"] for m in msgs] == ["do x", "done"]
 
+
+def test_tags_that_are_opened_and_never_closed_are_read_once():
+    import time
+    # a block that closes goes, with the space after it; one that doesn't stays as written
+    assert ct._clean("<INSTRUCTIONS>a</INSTRUCTIONS>\n\n fix it <INSTRUCTIONS> b ") == "fix it <INSTRUCTIONS> b"
+    assert ct._clean("<system-reminder>x<INSTRUCTIONS>y</system-reminder> go </INSTRUCTIONS>") == "go </INSTRUCTIONS>"
+    assert ct._clean("<INSTRUCTIONS><system-reminder>x</system-reminder>y") == "<INSTRUCTIONS>y"
+    # 300 KB of these took the pattern this replaced most of a minute, and four times that at twice the size
+    for big in ("<INSTRUCTIONS>" * 20_000, "<system-reminder><environment_context><permissions instructions>" * 5_000,
+                "</INSTRUCTIONS>" + "<INSTRUCTIONS>" * 20_000):
+        t = time.time()
+        assert ct._clean(big) == big and time.time() - t < 2
+    # the same for what Cursor wraps a typed request in
+    assert ct._user_queries("<user_query>\n add a README \n</user_query> x <user_query></user_query><user_query> b") == ["add a README", ""]
+    t = time.time()
+    assert ct._user_queries("<user_query>" * 25_000) == [] and time.time() - t < 2
+
 def test_more_harnesses():
     cline = [{"role":"user","content":[{"type":"text","text":"<task>fix it</task>"},{"type":"text","text":"<environment_details>cwd /home/jane</environment_details>"}]},
              {"role":"assistant","content":[{"type":"text","text":"reading"},{"type":"tool_use","id":"t1","name":"read_file","input":{"path":"a.py"}}]},
