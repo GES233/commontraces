@@ -39,7 +39,7 @@ import urllib.error
 import urllib.request
 import zlib
 
-__version__ = "0.4.8"
+__version__ = "0.4.9"
 
 # ---------------------------------------------------------------------------
 # Redaction rules. The server serves these as /rules.json and the browser
