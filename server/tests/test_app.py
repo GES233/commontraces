@@ -633,6 +633,28 @@ def test_a_session_is_kept_as_a_hash_and_older_ones_still_log_in():
     assert rows() == []
 
 
+def test_logins_from_before_are_hashed_when_the_site_starts():
+    import hashlib
+    A._hits.clear()
+    a, ca = client("carried")
+    now = hashlib.sha256(a.cookies.get("s").encode()).hexdigest()
+    with A.db() as c:
+        uid = c.execute("select id from users where name='carried'").fetchone()["id"]
+        c.execute("insert into sessions values(?,?,?)", ("cookie-from-before-hashing-2", uid, 1.0))   # as an older site saved it
+    old = TestClient(A.app)
+    old.cookies.set("s", "cookie-from-before-hashing-2")
+    assert "carried" in old.get("/account").text
+    def rows():
+        with A.db() as c:
+            return [r["token"] for r in c.execute("select token from sessions where user_id=? order by created", (uid,)).fetchall()]
+    for _ in range(2):                                       # every start does this; the second finds nothing to do
+        A.db.init()
+        assert rows() == [hashlib.sha256(b"cookie-from-before-hashing-2").hexdigest(), now]
+        assert "carried" in old.get("/account").text and "carried" in a.get("/account").text   # both browsers are still logged in
+    with A.db() as c:
+        assert c.execute("select count(*) n from sessions where length(token)<>64").fetchone()["n"] == 0
+
+
 def test_static_files_are_versioned():
     a, _ = client("staticv")
     page = a.get("/contribute").text
