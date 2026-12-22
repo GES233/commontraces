@@ -128,6 +128,7 @@ store = storage.from_env(str(DATA / "blobs"))
 # helpers
 # ---------------------------------------------------------------------------
 _hits: dict[str, list[float]] = defaultdict(list)
+_hits_lock = threading.Lock()
 
 
 def client_ip(request: Request) -> str:
@@ -142,12 +143,13 @@ def client_ip(request: Request) -> str:
 def limited(key: str, n: int, window: float) -> bool:
     """In-memory rate limit. True means over the limit."""
     now = time.time()
-    q = [t for t in _hits[key] if now - t < window]
-    _hits[key] = q
-    if len(q) >= n:
-        return True
-    q.append(now)
-    return False
+    with _hits_lock:  # requests run in threads, and two at once would each count only their own
+        q = [t for t in _hits[key] if now - t < window]
+        _hits[key] = q
+        if len(q) >= n:
+            return True
+        q.append(now)
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -1345,12 +1347,51 @@ def norm_code(code: str) -> str:
     return f"{c[:4]}-{c[4:8]}" if len(c) == 8 else ""
 
 
+async def body_of(request: Request) -> bytes:
+    """What an API call sent, read before its endpoint starts. That lets the endpoint be
+    an ordinary function, which the server runs in a thread of its own. As `async def`
+    these ran on the one thread that answers everybody, so while an upload was checked
+    (seconds) or published (a wait on the bucket) every page on the site waited too."""
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > MAX_BYTES + 100_000:  # before reading it all in
+        raise HTTPException(413, TOO_BIG)
+    body = await request.body()
+    if len(body) > MAX_BYTES + 100_000:
+        raise HTTPException(413, TOO_BIG)
+    return body
+
+
+# One upload is checked or published at a time, as it always was; the difference is that
+# pages are answered meanwhile. The next few wait for their turn. Past WAITING of them the
+# site says it's busy, because a thread that waits is a thread no page can use.
+WAITING = 12
+TURN_WAIT = 30.0  # seconds: the cli gives a call 60
+BUSY = "the site is busy with other uploads; try again in a minute"
+_turn, _waiting = threading.Lock(), threading.BoundedSemaphore(WAITING)
+
+
+@contextlib.contextmanager
+def in_turn():
+    if not _waiting.acquire(blocking=False):
+        raise HTTPException(429, BUSY)
+    try:
+        mine = _turn.acquire(timeout=TURN_WAIT)
+    finally:
+        _waiting.release()
+    if not mine:
+        raise HTTPException(429, BUSY)
+    try:
+        yield
+    finally:
+        _turn.release()
+
+
 @app.post("/api/device")
-async def device_start(request: Request):
+def device_start(request: Request, body: bytes = Depends(body_of)):
     if limited("device:" + client_ip(request), 30, 3600):
         raise HTTPException(429, "too many login attempts from here; wait a bit")
     try:
-        label = str((await request.json()).get("label") or "")
+        label = str(json.loads(body).get("label") or "")
     except (ValueError, json.JSONDecodeError, AttributeError):
         label = ""
     label = re.sub(r"[^\w .@:()/\-]", "", label)[:80] or "commontraces cli"
@@ -1368,9 +1409,9 @@ async def device_start(request: Request):
 
 
 @app.post("/api/device/token")
-async def device_token(request: Request):
+def device_token(request: Request, body: bytes = Depends(body_of)):
     try:
-        code = str((await request.json()).get("device_code") or "")
+        code = str(json.loads(body).get("device_code") or "")
     except (ValueError, json.JSONDecodeError, AttributeError):
         code = ""
     with db() as c:
@@ -1559,7 +1600,7 @@ def auto_room(c, u, request: Request):
 
 
 @app.post("/api/upload")
-async def api_upload(request: Request):
+def api_upload(request: Request, body: bytes = Depends(body_of)):
     """Step one of a direct upload: hand out a short-lived URL for the bucket.
 
     The browser (or the cli) PUTs the cleaned file straight to the bucket, then calls
@@ -1571,7 +1612,7 @@ async def api_upload(request: Request):
     with db() as c:
         u = require_user(request, c)
     try:
-        d = await request.json()
+        d = json.loads(body)
         n = int(d.get("bytes") or 0)
     except (ValueError, TypeError, AttributeError, json.JSONDecodeError):
         raise HTTPException(400, "send JSON with the file's size in bytes")
@@ -1624,14 +1665,8 @@ def take_upload(u, key: str) -> str:
 
 
 @app.post("/api/draft")
-async def api_draft(request: Request):
-    declared = request.headers.get("content-length", "")
-    if declared.isdigit() and int(declared) > MAX_BYTES + 100_000:  # before reading it all in
-        raise HTTPException(413, TOO_BIG)
-    body = await request.body()
-    if len(body) > MAX_BYTES + 100_000:
-        raise HTTPException(413, TOO_BIG)
-    with db() as c:
+def api_draft(request: Request, body: bytes = Depends(body_of)):
+    with db() as c:  # what can be refused quickly is, before this upload waits for its turn
         u = require_user(request, c)
         cleanup(c)
         try:
@@ -1648,6 +1683,7 @@ async def api_draft(request: Request):
             auto_room(c, u, request)
         if not d.get("key") and limited(f"upload:{u['id']}", 60, 3600):  # sent here and not to the bucket: the same limit
             raise HTTPException(429, "slow down a little: 60 uploads an hour")
+    with in_turn(), db() as c:
         content = take_upload(u, str(d["key"])) if d.get("key") else d.get("content")
         if not isinstance(content, str) or not content.strip():
             raise HTTPException(400, "there's nothing in that upload")
@@ -1661,8 +1697,7 @@ async def api_draft(request: Request):
             request.scope["tel_why"] = "secrets (rules)"
             lines = sorted({h["line"] for h in leftover})[:10]
             raise HTTPException(422, f"this still looks like it has secrets ({', '.join(sorted({h['rule'] for h in leftover}))}) on lines {lines}. Redact them and try again.")
-        # None where gitleaks isn't installed. It runs here and not in another thread: the
-        # database connection this request holds belongs to this thread until the `with` ends.
+        # None where gitleaks isn't installed.
         found = ct.gitleaks_left(content)
         if found:
             request.scope["tel_why"] = "secrets (gitleaks)"
@@ -1762,18 +1797,19 @@ def leave_pictures_out(request: Request, iid: int = Depends(item_ref), csrf: str
 
 
 @app.post("/api/item/{iid}/publish")
-async def api_publish(request: Request, iid: int = Depends(item_ref)):
+def api_publish(request: Request, iid: int = Depends(item_ref), body: bytes = Depends(body_of)):
     """Publish a draft from the cli. The client must send {"confirm": "public"}. With
     "anonymous": true the trace loses its account as it goes public; left out, the
     draft is published the way it was marked when it was uploaded."""
     try:
-        d = await request.json()
+        d = json.loads(body)
     except (ValueError, json.JSONDecodeError):
         d = {}
     if not isinstance(d, dict) or d.get("confirm") != "public":
         raise HTTPException(400, 'send {"confirm": "public"} to make this draft public')
     with db() as c:
         u = require_user(request, c)
+    with in_turn(), db() as c:
         anon = do_publish(c, u, iid, d["anonymous"] if isinstance(d.get("anonymous"), bool) else None)
         it = c.execute("select id, pid from items where id=?", (iid,)).fetchone()
     note(request, "published", anonymous=anon)
@@ -1849,7 +1885,7 @@ def delete(request: Request, iid: int = Depends(item_ref), csrf: str = Form(""))
 
 
 @app.post("/api/item/{iid}/delete")
-async def api_delete(request: Request, iid: int = Depends(item_ref)):
+def api_delete(request: Request, iid: int = Depends(item_ref)):
     """Delete one of your traces from the cli: a draft, or one you published under your account."""
     with db() as c:
         it = do_delete(c, require_user(request, c), iid)

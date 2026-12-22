@@ -889,6 +889,56 @@ def test_an_upload_full_of_unclosed_tags_does_not_hold_the_site_up():
     assert r.status_code in (200, 422) and time.time() - t < 5
 
 
+def test_pages_are_answered_while_an_upload_is_checked(monkeypatch):
+    """The calls the cli makes were `async def`, which run on the one thread that answers
+    everybody: while an upload was checked, every page waited (a second or more for the home
+    page on a day of many uploads). They're ordinary functions now, checked one at a time."""
+    import asyncio, threading
+    from fastapi.routing import APIRoute
+    assert not [r.path for r in A.app.routes if isinstance(r, APIRoute) and asyncio.iscoroutinefunction(r.endpoint)]
+    a, ca = client("first_in_line")
+    b, cb = client("second_in_line")
+    started, go = threading.Event(), threading.Event()
+    def slow(_text):
+        started.set()
+        go.wait(20)
+    monkeypatch.setattr(ct, "gitleaks_left", slow)
+    monkeypatch.setattr(A, "TURN_WAIT", 0.05)
+    got = {}
+    t = threading.Thread(target=lambda: got.update(r=a.post(
+        "/api/draft", json={"title": "the first one", "content": trace("first in line")}, headers={"X-CSRF": ca})))
+    t.start()
+    try:
+        assert started.wait(20)
+        # meanwhile pages are answered, and an upload that can be refused at a glance is
+        assert b.get("/").status_code == 200 and b.get("/browse").status_code == 200
+        assert b.post("/api/draft", json={"title": "x", "content": trace("second")}, headers={"X-CSRF": cb}).status_code == 400
+        assert TestClient(A.app).post("/api/draft", json={"title": "nobody's upload", "content": trace("second")}).status_code in (401, 403)
+        # the next upload waits for its turn, and so does publishing; waiting too long, it's told to come back
+        r = b.post("/api/draft", json={"title": "the second one", "content": trace("second in line")}, headers={"X-CSRF": cb})
+        assert r.status_code == 429 and r.json()["error"] == A.BUSY
+        assert b.post("/api/item/1/publish", json={"confirm": "public"}, headers={"X-CSRF": cb}).json()["error"] == A.BUSY
+    finally:
+        go.set()
+        t.join(20)
+    assert got["r"].status_code == 200, got["r"].text
+    monkeypatch.setattr(A, "TURN_WAIT", 20)
+    r = b.post("/api/draft", json={"title": "the second one", "content": trace("second in line")}, headers={"X-CSRF": cb})
+    assert r.status_code == 200, r.text
+    assert b.post(f"/api/item/{r.json()['id']}/publish", json={"confirm": "public"}, headers={"X-CSRF": cb}).status_code == 200
+    # with a dozen already waiting, one more is told at once
+    for _ in range(A.WAITING):
+        assert A._waiting.acquire(blocking=False)
+    try:
+        r = b.post("/api/draft", json={"title": "one too many", "content": trace("thirteenth in line")}, headers={"X-CSRF": cb})
+        assert r.status_code == 429 and r.json()["error"] == A.BUSY
+    finally:
+        for _ in range(A.WAITING):
+            A._waiting.release()
+    r = b.post("/api/draft", json={"title": "one too many", "content": trace("thirteenth in line")}, headers={"X-CSRF": cb})
+    assert r.status_code == 200, r.text
+
+
 def test_for_search_engines():
     a, ca = client("sara")
     iid = a.post("/api/draft", json={"title": "teach the parser about tabs", "content": trace("in the parser"),
