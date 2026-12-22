@@ -81,6 +81,10 @@ app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan
 
 @app.middleware("http")
 async def only_through_proxy(request: Request, call_next):
+    if request.url.path == "/healthz":
+        # The host asks this before it sends visitors to a new copy of the site, and it asks
+        # the copy itself, not through the proxy. It says nothing but that the site is up.
+        return PlainTextResponse("ok")
     sent = request.headers.get("x-origin-auth", "").encode("latin-1", "replace")
     if ORIGIN_SECRET and not hmac.compare_digest(sent, ORIGIN_SECRET.encode()):
         return PlainTextResponse("not found", status_code=404)

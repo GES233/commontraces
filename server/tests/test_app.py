@@ -362,6 +362,9 @@ def test_proxy_settings(monkeypatch):
     monkeypatch.setattr(A, "ORIGIN_SECRET", "s3cret")
     assert c.get("/faq").status_code == 404
     assert c.get("/faq", headers={"X-Origin-Auth": "s3cret"}).status_code == 200
+    # the host's own check that a new copy is up doesn't come through the proxy, and learns nothing else
+    r = c.get("/healthz", headers={"Host": "healthcheck.railway.app"})
+    assert (r.status_code, r.text) == (200, "ok") and c.get("/healthz/x").status_code == 404
     monkeypatch.setattr(A, "ORIGIN_SECRET", "")
     from starlette.requests import Request
     req = lambda h: Request({"type": "http", "headers": [(k.lower().encode(), v.encode()) for k, v in h.items()], "client": ("10.0.0.1", 1)})
