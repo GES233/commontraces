@@ -51,7 +51,12 @@ __version__ = "0.4.8"
 
 RULES = [
     {"id": "private_key", "kind": "secret", "label": "PRIVATE_KEY",
-     "pattern": r"-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY( BLOCK)?-----"},
+     # Whole, or cut off before its END line, as `head` and a tool's output limit leave it (line
+     # numbers are skipped). The search for END stops at the next BEGIN: without that, a text of
+     # BEGIN lines and no END was read to its end once per line, and one upload could hold the site
+     # up for hours.
+     "pattern": r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----(?:(?:(?!-----BEGIN)[\s\S])*?-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----"
+                r"|(?:[^A-Za-z0-9+/=\-]{1,12}(?:\d{1,6}[^A-Za-z0-9+/=]{1,3})?[A-Za-z0-9+/=]{16,}){1,400})"},
     {"id": "aws_access_key", "kind": "secret", "label": "AWS_KEY",
      "pattern": r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"},
     {"id": "anthropic_key", "kind": "secret", "label": "API_KEY",
@@ -75,7 +80,9 @@ RULES = [
     {"id": "npm_token", "kind": "secret", "label": "API_KEY",
      "pattern": r"\bnpm_[A-Za-z0-9]{36}"},
     {"id": "jwt", "kind": "secret", "label": "JWT",
-     "pattern": r"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"},
+     # It starts where a run of its own characters starts. With \b it could start after any dash
+     # inside one, and a long run of eyJ...-eyJ...- was read to its end from each of them.
+     "pattern": r"(?<![A-Za-z0-9_\-])eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"},
     {"id": "bearer", "kind": "secret", "label": "TOKEN", "group": 1, "check": "entropy",
      "pattern": r"[Bb]earer\s+([A-Za-z0-9._~+/=\-]{20,})"},
     {"id": "url_password", "kind": "secret", "label": "PASSWORD", "group": 1,
