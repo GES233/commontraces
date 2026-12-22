@@ -1364,3 +1364,10 @@ def test_a_link_to_the_site_shows_a_card():
     line = re.search(r"<p>(.*?)</p>", card).group(1)
     assert '<div class="name"><i></i>commontraces</div>' in card and card.count("<p>") == 1 and "<h1>" not in card
     assert f'<meta property="og:image:alt" content="commontraces: {line}">' in home
+
+
+def test_the_upload_page_knows_the_same_generic_usernames_as_the_cli():
+    import re
+    js = (A.ROOT / "static" / "submit.js").read_text()
+    listed = re.search(r"const GENERIC_USERS = new Set\(\[(.*?)\]\);", js, re.S).group(1)
+    assert set(re.findall(r'"([^"]+)"', listed)) == set(ct.GENERIC_USERS)
