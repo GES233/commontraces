@@ -413,21 +413,32 @@ def measure(content: str, msgs: list) -> tuple[int, int]:
     return sum(1 for m in msgs if m.get("role") == "user"), max(words, 0) // 4
 
 
+def model_turns(msgs: list) -> int:
+    """How many times the model answered in a trace: its messages, whether they say something or call a tool."""
+    return sum(1 for m in msgs if m.get("role") == "assistant")
+
+
 def backfill(c, limit: int = 200) -> int:
-    """Traces saved before turns, tokens and prompts were kept get them now, a few at a start."""
-    rows = c.execute("""select id, blob_key, published from items where kind='trace' and n_turns is null
-        order by id desc limit ?""", (limit,)).fetchall()
+    """Traces saved before turns, tokens, prompts and the model's turns were kept get them now,
+    a batch at a time when the site starts."""
+    rows = c.execute("""select id, blob_key, published, n_turns from items
+        where kind='trace' and (n_turns is null or n_model_turns is null) order by id desc limit ?""", (limit,)).fetchall()
     for r in rows:
-        turns, tokens, asked = 0, 0, None
+        turns, tokens, asked, model = 0, 0, None, 0
         try:
             content = storage.get_text(store, r["blob_key"])
             msgs = ct.detect_and_convert(content)[2]
             turns, tokens = measure(content, msgs)
+            model = model_turns(msgs)
             if r["published"] is None:  # prompts are kept with a draft, for its owner
                 asked = json.dumps(ct.asked(msgs), ensure_ascii=False).replace("\x00", "")
         except Exception:  # a file that's gone or unreadable: counted as nothing, and not tried again
             pass
-        c.execute("update items set n_turns=?, n_tokens=?, prompts=coalesce(prompts, ?) where id=?", (turns, tokens, asked, r["id"]))
+        if r["n_turns"] is None:
+            c.execute("update items set n_turns=?, n_tokens=?, n_model_turns=?, prompts=coalesce(prompts, ?) where id=?",
+                      (turns, tokens, model, asked, r["id"]))
+        else:  # it has the rest already
+            c.execute("update items set n_model_turns=? where id=?", (model, r["id"]))
     return len(rows)
 
 
@@ -648,6 +659,7 @@ def dump():
 
 
 METRICS_TTL = 60  # seconds one count is reused for, however many people have the page open
+METRICS = ("traces", "turns", "model_turns", "tokens", "bytes", "users")  # turns are the person's; model_turns the model's
 _metrics: dict = {"at": 0.0, "data": None}
 
 
@@ -662,15 +674,16 @@ def metrics_data() -> dict:
         hour = "floor({}/3600)" if db.pg else "cast({}/3600 as integer)"
         with db() as c:
             traces = c.execute(f"""select {hour.format('published')} as h, count(*) as n, coalesce(sum(n_turns),0) as turns,
-                coalesce(sum(n_tokens),0) as tokens, coalesce(sum(bytes),0) as size
+                coalesce(sum(n_model_turns),0) as model_turns, coalesce(sum(n_tokens),0) as tokens, coalesce(sum(bytes),0) as size
                 from items where published is not null and dead=0 group by 1""").fetchall()
             users = c.execute(f"select {hour.format('created')} as h, count(*) as n from users group by 1").fetchall()
         hours = [int(r["h"]) for r in traces + users]
         first, last = min(hours + [int(now // 3600)]), max(hours + [int(now // 3600)])
-        d = {k: [0] * (last - first + 1) for k in ("traces", "turns", "tokens", "bytes", "users")}
+        d = {k: [0] * (last - first + 1) for k in METRICS}
         for r in traces:
             i = int(r["h"]) - first
-            d["traces"][i], d["turns"][i], d["tokens"][i], d["bytes"][i] = int(r["n"]), int(r["turns"]), int(r["tokens"]), int(r["size"])
+            d["traces"][i], d["turns"][i], d["model_turns"][i] = int(r["n"]), int(r["turns"]), int(r["model_turns"])
+            d["tokens"][i], d["bytes"][i] = int(r["tokens"]), int(r["size"])
         for r in users:
             d["users"][int(r["h"]) - first] = int(r["n"])
         _metrics.update(at=now, data={"start": first * 3600, "now": int(now), **d})
@@ -681,7 +694,7 @@ def metrics_data() -> dict:
 def metrics_page(request: Request):
     d = metrics_data()
     with db() as c:
-        return render(request, "metrics.html", c, data=d, totals={k: sum(d[k]) for k in ("traces", "turns", "tokens", "bytes", "users")})
+        return render(request, "metrics.html", c, data=d, totals={k: sum(d[k]) for k in METRICS})
 
 
 @app.get("/metrics.json")
@@ -720,14 +733,19 @@ def _housekeeping():
         store.delete("exports/all.jsonl.gz")
     except Exception:
         pass
-    try:
-        with db() as c:
-            n = backfill(c)
-        if n:
-            print(f"counted turns and tokens for {n} earlier traces", file=sys.stderr, flush=True)
-    except Exception as e:
-        print(f"counting earlier traces failed: {e!r}", file=sys.stderr, flush=True)
     while True:
+        try:  # every round and not only the first: a release still running beside this one saves traces without the newest counts
+            n = 0
+            while True:  # a batch in each transaction, until none is left
+                with db() as c:
+                    more = backfill(c)
+                n += more
+                if not more:
+                    break
+            if n:
+                print(f"counted turns and tokens for {n} earlier traces", file=sys.stderr, flush=True)
+        except Exception as e:
+            print(f"counting earlier traces failed: {e!r}", file=sys.stderr, flush=True)
         SOURCE_OK = SOURCE_OK or source_is_public()
         PYPI_OK = PYPI_OK or (SITE_NAME == "commontraces" and on_pypi())
         try:
@@ -1654,7 +1672,7 @@ async def api_draft(request: Request):
                                     status_code=422)
             raise HTTPException(422, msg)
         harness = model = prompts = None
-        n_msgs = n_tools = n_images = n_turns = n_tokens = 0
+        n_msgs = n_tools = n_images = n_turns = n_tokens = n_model_turns = 0
         search_text = content[:100_000]
         sha = hashlib.sha256(content.encode()).hexdigest()  # what makes two uploads the same one
         if kind == "trace":
@@ -1677,6 +1695,7 @@ async def api_draft(request: Request):
             n_images = len(pics)
             prompts = json.dumps(ct.asked(msgs), ensure_ascii=False).replace("\x00", "")
             n_turns, n_tokens = measure(content, msgs)
+            n_model_turns = model_turns(msgs)
             if len(content.encode()) - sum(len(a.get("data") or "") for a in pics) > ct.MAX_TEXT:
                 raise HTTPException(413, TOO_BIG)
             search_text = "\n".join(m.get("content") or "" for m in msgs if m["role"] in ("user", "assistant"))[:100_000]
@@ -1692,11 +1711,11 @@ async def api_draft(request: Request):
         # A draft always belongs to an account, or nobody could read it. One marked anonymous
         # loses the account when it's published (see do_publish).
         new = c.execute("""insert into items(pid, user_id, kind, title, notes, outcome, harness, model, blob_key, bytes, search_text,
-            n_msgs, n_tools, sha, created, anonymous, n_images, prompts, auto, n_turns, n_tokens)
-            values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) returning id, pid""",
+            n_msgs, n_tools, sha, created, anonymous, n_images, prompts, auto, n_turns, n_tokens, n_model_turns)
+            values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) returning id, pid""",
             (dblib.new_pid(), u["id"], kind, title, str(d.get("notes") or "")[:4000], outcome, harness, model, key, len(content.encode()),
              search_text.replace("\x00", ""), n_msgs, n_tools, sha, time.time(),
-             int(d.get("anonymous") is True), n_images, prompts, int(auto), n_turns, n_tokens)).fetchone()
+             int(d.get("anonymous") is True), n_images, prompts, int(auto), n_turns, n_tokens, n_model_turns)).fetchone()
         if auto and not u["auto_from"]:
             c.execute("update users set auto_from=? where id=?", (time.time(), u["id"]))
         if u["email_news"]:  # someone who just uploaded doesn't need reminding for a month

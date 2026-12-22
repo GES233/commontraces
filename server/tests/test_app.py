@@ -1071,10 +1071,17 @@ def test_a_draft_shows_what_you_asked_and_lasts_a_week():
     # a trace saved before these were kept gets its counts at the next start
     i3 = a.post("/api/draft", json={"title": "from an older release", "content": long_trace("older", asks=3)}, headers=h).json()["id"]
     with A.db() as c:
-        c.execute("update items set n_turns=null, n_tokens=null, prompts=null where pid=?", (i3,))
+        assert c.execute("select n_model_turns from items where pid=?", (i3,)).fetchone()[0] == 3  # the model answered each ask
+        c.execute("update items set n_turns=null, n_tokens=null, n_model_turns=null, prompts=null where pid=?", (i3,))
         assert A.backfill(c) >= 1
-        row = c.execute("select prompts, n_turns, n_tokens from items where pid=?", (i3,)).fetchone()
-    assert row["n_turns"] == 3 and row["n_tokens"] > 50 and len(json.loads(row["prompts"])) == 3
+        row = c.execute("select prompts, n_turns, n_tokens, n_model_turns from items where pid=?", (i3,)).fetchone()
+    assert row["n_turns"] == 3 and row["n_tokens"] > 50 and len(json.loads(row["prompts"])) == 3 and row["n_model_turns"] == 3
+    # one from before the model's turns were counted has the rest, and gets only that
+    with A.db() as c:
+        c.execute("update items set n_model_turns=null, n_tokens=7 where pid=?", (i3,))
+        assert A.backfill(c) == 1 and A.backfill(c) == 0
+        row = c.execute("select n_turns, n_tokens, n_model_turns from items where pid=?", (i3,)).fetchone()
+    assert (row["n_turns"], row["n_tokens"], row["n_model_turns"]) == (3, 7, 3)
 
 
 def test_drafts_uploaded_by_themselves_stop_when_nobody_reads_them(monkeypatch):
@@ -1375,7 +1382,7 @@ def test_the_upload_page_knows_the_same_generic_usernames_as_the_cli():
 
 def test_metrics_count_what_is_public_hour_by_hour():
     import time
-    KEYS = ("traces", "users", "turns", "tokens", "bytes")
+    KEYS = ("traces", "users", "turns", "model_turns", "tokens", "bytes")
     def fresh():
         A._metrics["at"] = 0  # a count is kept for a minute; this asks for a new one
         return A.metrics_data()
@@ -1394,10 +1401,11 @@ def test_metrics_count_what_is_public_hour_by_hour():
     assert total(fresh()) == total(d0)
     a.post(f"/item/{iid}/publish", data={"csrf": ca, "ack": "yes"})
     with A.db() as c:
-        it = c.execute("select id, bytes, n_turns, n_tokens, published from items where pid=?", (iid,)).fetchone()
+        it = c.execute("select id, bytes, n_turns, n_model_turns, n_tokens, published from items where pid=?", (iid,)).fetchone()
     d1 = fresh()
-    assert it["n_turns"] == 1 and it["n_tokens"] > 0 and it["bytes"] > 0
+    assert it["n_turns"] == 1 and it["n_model_turns"] == 1 and it["n_tokens"] > 0 and it["bytes"] > 0
     assert total(d1) == {**total(d0), "traces": total(d0)["traces"] + 1, "turns": total(d0)["turns"] + 1,
+                         "model_turns": total(d0)["model_turns"] + 1,  # what the person asked, and what the model answered
                          "tokens": total(d0)["tokens"] + it["n_tokens"], "bytes": total(d0)["bytes"] + it["bytes"]}
     # it is counted in the hour it was published, to the last moment of that hour
     hour = d1["now"] // 3600 - 3
@@ -1420,6 +1428,9 @@ def test_metrics_count_what_is_public_hour_by_hour():
     assert page.status_code == 200 and '<meta name="robots" content="noindex">' in page.text
     assert json.loads(html.unescape(re.search(r'<script type="application/json" id="metrics-data">(.*?)</script>', page.text, re.S).group(1))) == d3
     assert f'<b>{total(d3)["traces"]:,}</b>' in page.text and "/static/metrics.js?v=" in page.text
+    # turns are two lines in one plot: the person's and the model's
+    assert f'<b>{total(d3)["turns"]:,}</b> user turns' in page.text and f'<b>{total(d3)["model_turns"]:,}</b> model turns' in page.text
+    assert 'data-key="turns" data-also="model_turns"' in page.text
     r = anon.get("/metrics.json")
     assert r.json() == d3 and r.headers["cache-control"] == "no-store"
     assert "/metrics" not in anon.get("/sitemap.xml").text and ">metrics<" not in anon.get("/").text  # nothing links to it

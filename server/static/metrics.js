@@ -1,23 +1,30 @@
 // The charts on /metrics. The page carries what came in during each hour (traces, accounts,
-// turns, tokens and bytes). This adds the hours up, draws them in the reader's own time
-// zone, and asks for fresh counts every minute.
+// the person's turns and the model's, tokens and bytes). This adds the hours up, draws them
+// in the reader's own time zone, and asks for fresh counts every minute.
 (() => {
   "use strict";
   const root = document.getElementById("metrics");
   if (!root) return;
   const NS = "http://www.w3.org/2000/svg", HOUR = 3600, FONT = "11px Verdana, Geneva, sans-serif";
-  const KEYS = ["traces", "users", "turns", "tokens", "bytes"];
+  const KEYS = ["traces", "users", "turns", "model_turns", "tokens", "bytes"];
   const RANGES = { "24h": [24, "in the last 24 hours"], "7d": [168, "in the last 7 days"], all: [Infinity, ""] };
   const EVERY = { 1: "hour", 3: "3 hours", 6: "6 hours", 12: "12 hours", 24: "day", 168: "week" };
   const pen = document.createElement("canvas").getContext("2d");
   pen.font = FONT;
   const wide = (s) => pen.measureText(s).width;
 
-  const cards = [...root.querySelectorAll(".chart")].map((el) => ({
-    key: el.dataset.key, value: el.querySelector(".figure b"), when: el.querySelector(".figure span"),
-    line: el.querySelector(".plot.line"), bars: el.querySelector(".plot.bars"), sub: el.querySelector(".sub"),
-    name: el.querySelector("h2").firstChild.textContent.trim(), marks: [],
-  }));
+  // A plot has one line, or two where the page names a second count beside the first (turns).
+  // Each line has its number over the plot, and a second line also has a short name at its end.
+  const cards = [...root.querySelectorAll(".chart")].map((el) => {
+    const figures = [...el.querySelectorAll(".figure")];
+    return {
+      key: el.dataset.key, keys: [el.dataset.key].concat(el.dataset.also ? [el.dataset.also] : []),
+      values: figures.map((f) => f.querySelector("b")), whens: figures.map((f) => f.querySelector("span")),
+      names: figures.map((f) => f.dataset.name || ""), figures,
+      line: el.querySelector(".plot.line"), bars: el.querySelector(".plot.bars"), sub: el.querySelector(".sub"),
+      name: el.querySelector("h2").firstChild.textContent.trim(), marks: [],
+    };
+  });
   const heard = root.querySelector("#heard"), picked = location.hash.slice(1);
   let data, sums, loaded, range = RANGES[picked] ? picked : "all";
   let hover = null;  // the hour the reader is pointing at, as its place in the arrays
@@ -125,8 +132,8 @@
   }
 
   // The frame every plot shares: lines across with their numbers, times along the bottom.
-  function frame(box, height, left, values, words) {
-    const w = box.clientWidth, top = 8, bottom = 18, right = 10;
+  function frame(box, height, left, values, words, top = 8) {
+    const w = box.clientWidth, bottom = 18, right = 10;
     const pw = Math.max(40, w - left - right), ph = height - top - bottom;
     box.textContent = "";
     const svg = el("svg", { width: w, height, viewBox: `0 0 ${w} ${height}`, tabindex: 0, role: "img" }, box);
@@ -165,30 +172,50 @@
       if (to === undefined) return;
       e.preventDefault();
       point(within(to));
-      heard.textContent = `${card.name}: ${card.value.textContent}, ${card.when.textContent}`;
+      const said = card.figures.map((f, j) => `${card.values[j].textContent} ${card.names[j] ? card.names[j] + " turns" : ""}`.trim());
+      heard.textContent = `${card.name}: ${said.join(", ")}, ${card.whens[0].textContent}`;
     });
   }
 
   function drawLine(card, left, values, words) {
-    const f = frame(card.line, 150, left, values, words), key = card.key;
+    const two = card.keys.length > 1;
+    const f = frame(card.line, 150, left, values, words, two ? 20 : 8);  // room over the top line for its name
     f.svg.setAttribute("aria-label", `${card.name} over time. The left and right arrow keys read it hour by hour.`);
-    let path = `M${f.x(view.t0).toFixed(1)},${f.y(upTo(key, view.i0 - 1)).toFixed(1)}`;
-    for (let i = view.i0; i < view.n; i++) path += `L${f.x(endOf(i)).toFixed(1)},${f.y(sums[key][i]).toFixed(1)}`;
-    if (values[0] === 0)  // a wash under the line only where the axis starts at nothing
-      el("path", { class: "wash", d: `${path}L${f.x(view.t1).toFixed(1)},${f.y(0)}L${f.x(view.t0).toFixed(1)},${f.y(0)}Z` }, f.svg);
-    el("path", { class: "curve", d: path }, f.svg);
+    card.keys.forEach((key, j) => {
+      let path = `M${f.x(view.t0).toFixed(1)},${f.y(upTo(key, view.i0 - 1)).toFixed(1)}`;
+      for (let i = view.i0; i < view.n; i++) path += `L${f.x(endOf(i)).toFixed(1)},${f.y(sums[key][i]).toFixed(1)}`;
+      if (!two && values[0] === 0)  // a wash under a line by itself, and only where the axis starts at nothing
+        el("path", { class: "wash", d: `${path}L${f.x(view.t1).toFixed(1)},${f.y(0)}L${f.x(view.t0).toFixed(1)},${f.y(0)}Z` }, f.svg);
+      el("path", { class: j ? "curve two" : "curve", d: path }, f.svg);
+    });
+    if (two) {
+      // Each line is named where it ends, over the line: nothing is ever drawn there, since a
+      // total only rises. Two that end close together would sit on each other, so the lower one's
+      // name goes under its line, or at the foot of the plot the upper one's name moves up.
+      const ends = card.keys.map((key, j) => ({ j, y: f.y(sums[key][view.n - 1]) })).sort((a, b) => a.y - b.y);
+      const at = ends.map((e) => e.y - 6);
+      if (ends[1].y - ends[0].y < 14) {
+        if (ends[1].y + 16 <= f.top + f.ph) at[1] = ends[1].y + 14;
+        else at[0] = at[1] - 13;
+      }
+      ends.forEach((e, n) => {
+        el("text", { class: "name", x: f.left + f.pw - 2, y: at[n], "text-anchor": "end" }, f.svg).textContent = card.names[e.j];
+      });
+    }
     const hair = el("line", { class: "hair", y1: f.top, y2: f.top + f.ph, visibility: "hidden" }, f.svg);
-    const dot = el("circle", { class: "dot", r: 4, visibility: "hidden" }, f.svg);
+    const dots = card.keys.map((key, j) => el("circle", { class: j ? "dot two" : "dot", r: 4, visibility: "hidden" }, f.svg));
     card.marks.push((i) => {
       const on = i == null ? "hidden" : "visible";
       hair.setAttribute("visibility", on);
-      dot.setAttribute("visibility", on);
+      dots.forEach((dot) => dot.setAttribute("visibility", on));
       if (i == null) return;
       const at = f.x(endOf(i));
       hair.setAttribute("x1", at);
       hair.setAttribute("x2", at);
-      dot.setAttribute("cx", at);
-      dot.setAttribute("cy", f.y(sums[key][i]));
+      dots.forEach((dot, j) => {
+        dot.setAttribute("cx", at);
+        dot.setAttribute("cy", f.y(sums[card.keys[j]][i]));
+      });
     });
     listen(f, (t) => {  // the hour that ends nearest; the one still running ends now
       const i = within(Math.round((t - data.start) / HOUR) - 1);
@@ -226,11 +253,11 @@
         if (i) td.className = "num";
       });
     };
-    row([{ 1: "Hour", 24: "Day", 168: "Week from" }[every] || `${EVERY[every]} from`, "Traces", "New traces", "Accounts", "New accounts", "Turns", "Tokens", "Size"], "th");
+    row([{ 1: "Hour", 24: "Day", 168: "Week from" }[every] || `${EVERY[every]} from`, "Traces", "New traces", "Accounts", "New accounts", "User turns", "Model turns", "Tokens", "Size"], "th");
     for (const g of [...groups].reverse()) {
       const from = data.start + g.a * HOUR, at = (k) => say(k, upTo(k, g.b - 1));
       row([every < 24 ? stamp(from) : day(from), at("traces"), whole(inGroup("traces", g)), at("users"), whole(inGroup("users", g)),
-           at("turns"), at("tokens"), at("bytes")], "td");
+           at("turns"), at("model_turns"), at("tokens"), at("bytes")], "td");
     }
   }
 
@@ -238,10 +265,12 @@
   function point(i) {
     hover = i;
     for (const c of cards) {
-      c.value.textContent = say(c.key, sums[c.key][i == null ? view.n - 1 : i]);
-      const gained = sums[c.key][view.n - 1] - upTo(c.key, view.i0 - 1);
-      c.when.textContent = i != null ? (i === view.n - 1 ? "now" : stamp(endOf(i)))
-        : view.i0 ? `+${say(c.key, gained)} ${RANGES[range][1]}` : "";
+      c.keys.forEach((key, j) => {
+        c.values[j].textContent = say(key, sums[key][i == null ? view.n - 1 : i]);
+        const gained = sums[key][view.n - 1] - upTo(key, view.i0 - 1);
+        c.whens[j].textContent = i != null ? (j ? "" : i === view.n - 1 ? "now" : stamp(endOf(i)))  // the time is said once
+          : view.i0 ? `+${say(key, gained)} ${RANGES[range][1]}` : "";
+      });
       c.marks.forEach((m) => m(i));
     }
   }
@@ -255,7 +284,7 @@
       // An axis runs from the total where the plot starts to the total now, on round numbers:
       // from nothing for all time, and from near the total a day ago for the last day, where
       // an axis from nothing would show a large total as a flat line.
-      const values = steps(upTo(c.key, i0 - 1), sums[c.key][n - 1], 3);
+      const values = steps(Math.min(...c.keys.map((k) => upTo(k, i0 - 1))), Math.max(...c.keys.map((k) => sums[k][n - 1])), 3);
       return { values, words: axisWords(c.key, values) };
     });
     // Every plot starts at the same place from the left, so the times line up down the page.
