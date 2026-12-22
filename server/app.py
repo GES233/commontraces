@@ -647,6 +647,48 @@ def dump():
     return RedirectResponse("/download-data", 301)
 
 
+METRICS_TTL = 60  # seconds one count is reused for, however many people have the page open
+_metrics: dict = {"at": 0.0, "data": None}
+
+
+def metrics_data() -> dict:
+    """What came in during each hour since the first account was made: the traces that are
+    public now, by the hour each was published, with their turns, tokens and bytes, and
+    accounts by the hour each was made. The page adds the hours up. A trace that's deleted
+    or hidden later leaves the hour it came in, so these are counts of what's here now."""
+    now = time.time()
+    if _metrics["data"] is None or not 0 <= now - _metrics["at"] < METRICS_TTL:
+        # Postgres rounds a cast to integer, so it's told to round down; SQLite's cast already does
+        hour = "floor({}/3600)" if db.pg else "cast({}/3600 as integer)"
+        with db() as c:
+            traces = c.execute(f"""select {hour.format('published')} as h, count(*) as n, coalesce(sum(n_turns),0) as turns,
+                coalesce(sum(n_tokens),0) as tokens, coalesce(sum(bytes),0) as size
+                from items where published is not null and dead=0 group by 1""").fetchall()
+            users = c.execute(f"select {hour.format('created')} as h, count(*) as n from users group by 1").fetchall()
+        hours = [int(r["h"]) for r in traces + users]
+        first, last = min(hours + [int(now // 3600)]), max(hours + [int(now // 3600)])
+        d = {k: [0] * (last - first + 1) for k in ("traces", "turns", "tokens", "bytes", "users")}
+        for r in traces:
+            i = int(r["h"]) - first
+            d["traces"][i], d["turns"][i], d["tokens"][i], d["bytes"][i] = int(r["n"]), int(r["turns"]), int(r["tokens"]), int(r["size"])
+        for r in users:
+            d["users"][int(r["h"]) - first] = int(r["n"])
+        _metrics.update(at=now, data={"start": first * 3600, "now": int(now), **d})
+    return _metrics["data"]
+
+
+@app.get("/metrics", response_class=HTMLResponse)
+def metrics_page(request: Request):
+    d = metrics_data()
+    with db() as c:
+        return render(request, "metrics.html", c, data=d, totals={k: sum(d[k]) for k in ("traces", "turns", "tokens", "bytes", "users")})
+
+
+@app.get("/metrics.json")
+def metrics_json():
+    return JSONResponse(metrics_data(), headers={"Cache-Control": "no-store"})
+
+
 def write_export() -> int:
     """Write the index to the store, gzipped. It replaces the last one, so deleted and
     hidden traces drop out."""

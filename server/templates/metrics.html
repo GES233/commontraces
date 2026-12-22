@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block title %}metrics | {{ site }}{% endblock %}
+{% block description %}Traces, accounts, turns, tokens and size on {{ site }} over time.{% endblock %}
+{% block robots %}<meta name="robots" content="noindex">{% endblock %}
+{% macro chart(key, name, total, note="", per=False) %}
+  <section class="chart" data-key="{{ key }}">
+    <h2>{{ name }}{% if note %} <span class="when">({{ note }})</span>{% endif %}</h2>
+    <p class="figure"><b>{{ total }}</b> <span></span></p>
+    <div class="plot line"></div>
+    {% if per %}<p class="sub">New per hour</p>
+    <div class="plot bars"></div>{% endif %}
+  </section>
+{% endmacro %}
+{% block main %}
+<div class="metrics" id="metrics">
+<h1>Metrics</h1>
+<p class="dim">A trace that's still public is counted at the hour it was published, and an account at the hour it was made. Times are in your time zone. The numbers update every minute.</p>
+<div class="tabs" id="range">
+  <input type="radio" name="range" id="range-24h" value="24h"><label for="range-24h">Last 24 hours</label>
+  <input type="radio" name="range" id="range-7d" value="7d"><label for="range-7d">Last 7 days</label>
+  <input type="radio" name="range" id="range-all" value="all" checked><label for="range-all">All time</label>
+</div>
+<div class="charts">
+  {{ chart("traces", "Traces", "{:,}".format(totals.traces), per=True) }}
+  {{ chart("users", "Accounts", "{:,}".format(totals.users), per=True) }}
+  {{ chart("turns", "Turns", "{:,}".format(totals.turns), "things people asked") }}
+  {{ chart("tokens", "Tokens", "{:,}".format(totals.tokens), "estimated: text bytes ÷ 4") }}
+  {{ chart("bytes", "Size", totals.bytes|size, "uncompressed, with pictures") }}
+</div>
+<details id="numbers"><summary>The numbers as a table</summary><div class="scroll"><table class="board"></table></div></details>
+<p class="unseen" id="heard" aria-live="polite"></p>
+<noscript><p class="dim">The charts need JavaScript. The totals above don't.</p></noscript>
+</div>
+<script type="application/json" id="metrics-data">{{ data|tojson }}</script>
+<script src="/static/metrics.js?v={{ v }}" defer></script>
+{% endblock %}

@@ -1371,3 +1371,67 @@ def test_the_upload_page_knows_the_same_generic_usernames_as_the_cli():
     js = (A.ROOT / "static" / "submit.js").read_text()
     listed = re.search(r"const GENERIC_USERS = new Set\(\[(.*?)\]\);", js, re.S).group(1)
     assert set(re.findall(r'"([^"]+)"', listed)) == set(ct.GENERIC_USERS)
+
+
+def test_metrics_count_what_is_public_hour_by_hour():
+    import time
+    KEYS = ("traces", "users", "turns", "tokens", "bytes")
+    def fresh():
+        A._metrics["at"] = 0  # a count is kept for a minute; this asks for a new one
+        return A.metrics_data()
+    total = lambda d: {k: sum(d[k]) for k in KEYS}
+    def during(d, key, hour):  # what a count has for one hour, whichever hour it starts at
+        i = hour - d["start"] // 3600
+        return d[key][i] if 0 <= i < len(d[key]) else 0
+    a, ca = client("meter")
+    d0 = fresh()
+    assert d0["start"] % 3600 == 0 and d0["start"] <= d0["now"] < d0["start"] + 3600 * len(d0["traces"])
+    assert len({len(d0[k]) for k in KEYS}) == 1                       # an entry for every hour from the first to this one
+    with A.db() as c:
+        assert total(d0)["users"] == c.execute("select count(*) from users").fetchone()[0]
+    # a draft is nobody's business but its owner's, so it isn't counted
+    iid = a.post("/api/draft", json={"title": "counted once it is public", "content": trace("metrics one")}, headers={"X-CSRF": ca}).json()["id"]
+    assert total(fresh()) == total(d0)
+    a.post(f"/item/{iid}/publish", data={"csrf": ca, "ack": "yes"})
+    with A.db() as c:
+        it = c.execute("select id, bytes, n_turns, n_tokens, published from items where pid=?", (iid,)).fetchone()
+    d1 = fresh()
+    assert it["n_turns"] == 1 and it["n_tokens"] > 0 and it["bytes"] > 0
+    assert total(d1) == {**total(d0), "traces": total(d0)["traces"] + 1, "turns": total(d0)["turns"] + 1,
+                         "tokens": total(d0)["tokens"] + it["n_tokens"], "bytes": total(d0)["bytes"] + it["bytes"]}
+    # it is counted in the hour it was published, to the last moment of that hour
+    hour = d1["now"] // 3600 - 3
+    with A.db() as c:
+        c.execute("update items set published=? where id=?", (hour * 3600 + 3599.9, it["id"]))
+    d2 = fresh()
+    assert total(d2) == total(d1) and during(d2, "traces", hour) == during(d1, "traces", hour) + 1
+    assert during(d2, "traces", hour + 1) == during(d1, "traces", hour + 1)
+    assert during(d2, "traces", int(it["published"] // 3600)) == during(d1, "traces", int(it["published"] // 3600)) - 1
+    assert during(d2, "bytes", hour) == during(d1, "bytes", hour) + it["bytes"]
+    # an account made before anything else moves the start back, and every hour since is there
+    with A.db() as c:
+        c.execute("update users set created=? where name='meter'", (d2["start"] - 2 * 3600 - 1,))
+    d3 = fresh()
+    assert d3["start"] == d2["start"] - 3 * 3600 and d3["users"][0] == 1
+    assert d3["traces"][:3] == [0, 0, 0] and d3["traces"][3:] == d2["traces"]
+    # the page carries the same counts, and the address that the page asks every minute gives them too
+    anon = TestClient(A.app)
+    page = anon.get("/metrics")
+    assert page.status_code == 200 and '<meta name="robots" content="noindex">' in page.text
+    assert json.loads(html.unescape(re.search(r'<script type="application/json" id="metrics-data">(.*?)</script>', page.text, re.S).group(1))) == d3
+    assert f'<b>{total(d3)["traces"]:,}</b>' in page.text and "/static/metrics.js?v=" in page.text
+    r = anon.get("/metrics.json")
+    assert r.json() == d3 and r.headers["cache-control"] == "no-store"
+    assert "/metrics" not in anon.get("/sitemap.xml").text and ">metrics<" not in anon.get("/").text  # nothing links to it
+    # a count is reused for a minute, however many people ask
+    b, cb = client("meter2")
+    assert A.metrics_data() is d3 and total(fresh())["users"] == total(d3)["users"] + 1
+    # hidden or deleted, a trace leaves the counts
+    with A.db() as c:
+        c.execute("update items set dead=1 where id=?", (it["id"],))
+    assert total(fresh())["traces"] == total(d1)["traces"] - 1
+    with A.db() as c:
+        c.execute("update items set dead=0 where id=?", (it["id"],))
+    assert total(fresh())["traces"] == total(d1)["traces"]
+    a.post(f"/item/{iid}/delete", data={"csrf": ca})
+    assert total(fresh())["traces"] == total(d1)["traces"] - 1 and total(A.metrics_data())["bytes"] == total(d0)["bytes"]
