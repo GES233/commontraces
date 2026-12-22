@@ -104,7 +104,9 @@ RULES = [
 ]
 
 GENERIC_USERS = {"user", "ubuntu", "root", "runner", "admin", "node", "app", "USER",
-                 "shared", "Shared", "ec2-user", "vscode", "codespace", "debian", "you", "me"}
+                 "shared", "Shared", "ec2-user", "vscode", "codespace", "debian", "you", "me",
+                 "cloud-user", "fedora", "core", "centos", "bitnami",
+                 "almalinux", "suse", "alpine", "nobody", "opc", "nonroot"}
 EXAMPLE_DOMAINS = ("example.com", "example.org", "example.net", "anthropic.com",
                    "openai.com", "users.noreply.github.com", "localhost")
 
