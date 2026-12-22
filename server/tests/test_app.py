@@ -1082,6 +1082,26 @@ def test_a_draft_shows_what_you_asked_and_lasts_a_week():
         assert A.backfill(c) == 1 and A.backfill(c) == 0
         row = c.execute("select n_turns, n_tokens, n_model_turns from items where pid=?", (i3,)).fetchone()
     assert (row["n_turns"], row["n_tokens"], row["n_model_turns"]) == (3, 7, 3)
+    # a draft published while it was being counted has moved its file: it waits for the next round, and isn't counted as nothing
+    with A.db() as c:
+        row = c.execute("select id, blob_key from items where pid=?", (i3,)).fetchone()
+        c.execute("update items set n_model_turns=null where id=?", (row["id"],))
+    read = A.storage.get_text
+    def moved(store, key):
+        with A.db() as c:
+            c.execute("update items set blob_key=? where id=?", (key + ".moved", row["id"]))
+        raise FileNotFoundError(key)
+    A.storage.get_text = moved
+    try:
+        with A.db() as c:
+            assert A.backfill(c) == 0
+            assert c.execute("select n_model_turns from items where id=?", (row["id"],)).fetchone()[0] is None
+    finally:
+        A.storage.get_text = read
+    with A.db() as c:
+        c.execute("update items set blob_key=? where id=?", (row["blob_key"], row["id"]))
+        assert A.backfill(c) == 1
+        assert c.execute("select n_model_turns from items where id=?", (row["id"],)).fetchone()[0] == 3
 
 
 def test_drafts_uploaded_by_themselves_stop_when_nobody_reads_them(monkeypatch):

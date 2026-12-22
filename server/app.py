@@ -420,9 +420,10 @@ def model_turns(msgs: list) -> int:
 
 def backfill(c, limit: int = 200) -> int:
     """Traces saved before turns, tokens, prompts and the model's turns were kept get them now,
-    a batch at a time when the site starts."""
+    a batch at a time when the site starts. Says how many it filled in."""
     rows = c.execute("""select id, blob_key, published, n_turns from items
         where kind='trace' and (n_turns is null or n_model_turns is null) order by id desc limit ?""", (limit,)).fetchall()
+    filled = 0
     for r in rows:
         turns, tokens, asked, model = 0, 0, None, 0
         try:
@@ -434,12 +435,14 @@ def backfill(c, limit: int = 200) -> int:
                 asked = json.dumps(ct.asked(msgs), ensure_ascii=False).replace("\x00", "")
         except Exception:  # a file that's gone or unreadable: counted as nothing, and not tried again
             pass
+        # Only while its file is the one that was read: publishing a draft moves the file, and a
+        # draft published in that moment waits for the next round instead of being counted as nothing.
         if r["n_turns"] is None:
-            c.execute("update items set n_turns=?, n_tokens=?, n_model_turns=?, prompts=coalesce(prompts, ?) where id=?",
-                      (turns, tokens, model, asked, r["id"]))
+            filled += c.execute("""update items set n_turns=?, n_tokens=?, n_model_turns=?, prompts=coalesce(prompts, ?)
+                where id=? and blob_key=?""", (turns, tokens, model, asked, r["id"], r["blob_key"])).rowcount
         else:  # it has the rest already
-            c.execute("update items set n_model_turns=? where id=?", (model, r["id"]))
-    return len(rows)
+            filled += c.execute("update items set n_model_turns=? where id=? and blob_key=?", (model, r["id"], r["blob_key"])).rowcount
+    return filled
 
 
 def ref(it) -> str:
@@ -736,9 +739,9 @@ def _housekeeping():
     while True:
         try:  # every round and not only the first: a release still running beside this one saves traces without the newest counts
             n = 0
-            while True:  # a batch in each transaction, until none is left
+            while True:  # a few in each transaction, so a publish never waits long for a row held here
                 with db() as c:
-                    more = backfill(c)
+                    more = backfill(c, 25)
                 n += more
                 if not more:
                     break
