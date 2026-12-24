@@ -3,7 +3,7 @@
 Queries are written once with `?` placeholders. Set DATABASE_URL to a
 postgres:// URL to use Postgres; anything else is a SQLite file path.
 
-Postgres connections come from a small pool (CP_DB_POOL, default 8), however
+Postgres connections come from a small pool (CP_DB_POOL, default 7), however
 many requests are being served at once: a hosted pooler only allows so many.
 A connection the server closed while it sat idle is replaced without the
 request noticing.
@@ -53,7 +53,9 @@ class DB:
         if self.pg:
             import psycopg  # optional dependency
             self.dropped = (psycopg.OperationalError, psycopg.InterfaceError)
-            size = max(1, int(os.environ.get("CP_DB_POOL", "8") or 8))
+            # 7, because two copies of the site run side by side during a deploy, and Supabase's
+            # session pooler takes 15 connections on its smaller databases
+            size = max(1, int(os.environ.get("CP_DB_POOL", "7") or 7))
             self._idle: queue.LifoQueue = queue.LifoQueue()
             self._slots = threading.BoundedSemaphore(size)
 
