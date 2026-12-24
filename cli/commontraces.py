@@ -2014,9 +2014,16 @@ def from_gemini(obj):
     return msgs, model
 
 
-# What pi puts around a summary when it hands it to the model, as a message from the user.
-PI_SUMMARY = {"compaction": "The conversation history before this point was compacted into the following summary:",
-              "branch_summary": "The following is a summary of a branch that this conversation came back from:"}
+# What stands before a summary the harness made of earlier messages, which the model reads as a
+# message from the user. The words are pi's; Antigravity's summaries get the same ones.
+SUMMARY = {"compaction": "The conversation history before this point was compacted into the following summary:",
+           "branch_summary": "The following is a summary of a branch that this conversation came back from:"}
+
+
+def summed_up(kind: str, text: str) -> dict:
+    """The message that keeps a summary where the harness made it. What it sums up is still there, before it."""
+    text = re.sub(r"^<summary>|</summary>$", "", text.strip()).strip()  # Antigravity's come with the tags on
+    return _msg("user", f"{SUMMARY[kind]}\n\n<summary>\n{text}\n</summary>")
 
 
 def pi_branch(rows: list) -> list:
@@ -2038,9 +2045,9 @@ def from_pi_or_sts(rows):
     msgs, model, harness = [], None, None
     seen = 0  # pictures so far: the next one's marker says seen + 1
     for r in pi_branch(rows):
-        said = r.get("summary") if r.get("type") in PI_SUMMARY else None
-        if isinstance(said, str) and said.strip():  # the messages it sums up are still in the file, before it
-            msgs.append(_msg("user", f"{PI_SUMMARY[r['type']]}\n\n<summary>\n{said.strip()}\n</summary>"))
+        said = r.get("summary") if r.get("type") in SUMMARY else None
+        if isinstance(said, str) and said.strip():
+            msgs.append(summed_up(r["type"], said))
             continue
         if r.get("type") == "session":
             harness = r.get("harness")
@@ -2740,13 +2747,14 @@ def from_cursor_cli(path: str, sid: str = ""):
 #   type 14     what the person sent: 19 {2 the text, 3 the same in parts {1 text}, 9 media}
 #   type 15     the model's turn: 20 {1 text, 3 thinking, 5 thinking withheld,
 #               7 tool calls {1 id, 2 name, 3 arguments as JSON}, 20 media}
+#   type 23     its summary of the turns so far, made when it compacts the context: 30 {5 text}
 #   type 132    a tool's result: 140 {2 {1 text, 4 media}}
 #   type 101    a note put into the conversation: 114 {2 {1 heading}, 4 {3 sender, 4 text}, 6 media}
 #   media       1 type, 2 the bytes, or 5 a copy under brain/<id>/, 23 {1 sha256}, 25 the file it came from
 # `trajectory_metadata_blob` has the folder (7) and, for a subagent's conversation,
 # its parent's id (5). `executor_metadata` has each turn's model (9 execution id,
-# 10 {1 {28 name}}). The harness's prompt, its reminders, its own error notes (type
-# 17) and its summaries of earlier turns (type 23) are left out. The app's folder,
+# 10 {1 {28 name}}). The harness's prompt, its reminders and its own error notes (type
+# 17) are left out. The app's folder,
 # ~/.gemini/antigravity/conversations, is looked in too, for databases of this shape.
 def _agy(buf) -> dict:
     """One protobuf message as {field number: [values]}."""
@@ -2893,6 +2901,9 @@ def from_antigravity(path: str, sid: str = ""):
             model = mod or model
             if text or think or calls:
                 msgs.append(_msg("assistant", text, reasoningContent=think, toolCalls=calls, model=mod, attachments=att))
+        elif typ == 23:
+            if _agy_str(step, 30, 5).strip():
+                msgs.append(summed_up("compaction", _agy_str(step, 30, 5)))
         elif typ == 101:
             s = _agy(_agy_get(step, 114))
             sender, text = _agy_str(s, 4, 3), _agy_str(s, 4, 4)
