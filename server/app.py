@@ -62,6 +62,7 @@ ORIGIN_SECRET = os.environ.get("CP_ORIGIN_SECRET", "")
 MAX_BYTES = ct.MAX_UPLOAD  # a whole trace, pictures included: the same number the cli checks before it uploads
 TOO_BIG = "a trace is capped at 25 MB with its pictures, and 10 MB without them"
 ARTIFACT_BYTES = 2 ** 20  # a diff or some notes; nothing that isn't a session needs more
+UPLOADS_AN_HOUR = 500  # for one account
 WAITING_BYTES = 200 * 2 ** 20  # how much one account may have waiting in drafts; what it publishes has no limit
 DRAFT_TTL = ct.DRAFT_DAYS * 86400  # a draft nobody publishes is deleted after this
 AUTO_WAITING = 20  # drafts waiting for their owner: at this many, a machine that uploads by itself is told to stop
@@ -1636,8 +1637,8 @@ def api_upload(request: Request, body: bytes = Depends(body_of)):
         if d.get("auto") is True:  # a draft nobody chose: refused here, before the file travels
             auto_room(c, u, request)
         room_for(c, u, n)
-    if limited(f"upload:{u['id']}", 60, 3600):
-        raise HTTPException(429, "slow down a little: 60 uploads an hour")
+    if limited(f"upload:{u['id']}", UPLOADS_AN_HOUR, 3600):
+        raise HTTPException(429, f"slow down a little: {UPLOADS_AN_HOUR} uploads an hour")
     key = f"incoming/{u['id']}/{secrets.token_urlsafe(18)}.jsonl"
     return {"key": key, "url": store.presign_put(key, n, UPLOAD_TYPE), "headers": {"Content-Type": UPLOAD_TYPE}}
 
@@ -1686,8 +1687,8 @@ def api_draft(request: Request, body: bytes = Depends(body_of)):
         auto = d.get("auto") is True  # the cli sent it by itself: nobody chose this session
         if auto:
             auto_room(c, u, request)
-        if not d.get("key") and limited(f"upload:{u['id']}", 60, 3600):  # sent here and not to the bucket: the same limit
-            raise HTTPException(429, "slow down a little: 60 uploads an hour")
+        if not d.get("key") and limited(f"upload:{u['id']}", UPLOADS_AN_HOUR, 3600):  # sent here and not to the bucket: the same limit
+            raise HTTPException(429, f"slow down a little: {UPLOADS_AN_HOUR} uploads an hour")
     with in_turn(), db() as c:
         content = take_upload(u, str(d["key"])) if d.get("key") else d.get("content")
         if not isinstance(content, str) or not content.strip():

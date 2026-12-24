@@ -872,6 +872,12 @@ def test_not_for_storing_files(monkeypatch):
     import hashlib
     packed = " ".join(hashlib.sha256(str(i).encode()).hexdigest() for i in range(5000))
     assert "packed or random" in ct.not_a_session(packed)
+    # an account may upload so many an hour
+    with monkeypatch.context() as m:
+        m.setattr(A, "UPLOADS_AN_HOUR", 0)
+        r = a.post("/api/draft", json={"title": "one too many", "content": trace("one too many")}, headers=h)
+        assert r.status_code == 429 and "0 uploads an hour" in r.json()["error"]
+    assert A.UPLOADS_AN_HOUR == 500
     # an account may have so many bytes waiting in drafts; what it has published doesn't count, even today's
     monkeypatch.setattr(A, "WAITING_BYTES", 400)
     r = a.post("/api/draft", json={"title": "first of the day", "content": trace("one")}, headers=h)
