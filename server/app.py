@@ -795,13 +795,40 @@ def _housekeeping():
 
 @app.get("/user/{name}", response_class=HTMLResponse)
 def user(request: Request, name: str):
+    """Someone's profile, if they made it public. Its owner sees there what everyone sees, and
+    has the rest at /account. A private one says who it is and nothing about what they've shared."""
     with db() as c:
         u = c.execute("select * from users where name=?", (name,)).fetchone()
         if not u:
             raise HTTPException(404)
+        if u["profile_public"]:
+            s = profile_stats(c, u["id"])
+            return render(request, "profile.html", c, u=u, stats=s, tokens_about=ct.how_big(s["tokens"]))
+        return person(request, u)
+
+
+def profile_stats(c, uid: int) -> dict:
+    """What a public profile counts: the public traces under the account. Anonymous ones aren't in
+    any of it, not even as a number: one more here, just as a trace came out, would say whose it was."""
+    t = c.execute("""select count(*) as n, coalesce(sum(n_turns),0) as turns, coalesce(sum(n_model_turns),0) as model_turns,
+        coalesce(sum(n_tokens),0) as tokens from items where user_id=? and kind='trace' and published is not null and dead=0""", (uid,)).fetchone()
+    return {"traces": int(t["n"]), "turns": int(t["turns"]), "model_turns": int(t["model_turns"]), "tokens": int(t["tokens"])}
+
+
+@app.post("/user/profile")
+def set_profile(request: Request, public: str = Form(""), csrf: str = Form("")):
+    with db() as c:
+        u = require_user(request, c, csrf)
+        c.execute("update users set profile_public=? where id=?", (int(public == "yes"), u["id"]))
+        return RedirectResponse("/account#profile", 303)
+
+
+def person(request: Request, u):
+    """An account's own page, and what's left of it for anyone else."""
+    with db() as c:
         me = current_user(request, c)
         own = bool(me and me["id"] == u["id"])
-        # What someone has shared is theirs to see and nobody else's. There's no setting for it.
+        # Which traces someone has shared is theirs to see and nobody else's. There's no setting for it.
         items = c.execute(item_row_sql("i.user_id=? and i.dead=0").replace("i.dead, i.user_id", "i.dead, i.user_id, i.prompts, i.auto")
                           + " order by i.created desc limit 200", (u["id"],)).fetchall() if own else []
         drafts = [dict(it, asked=asked_below(it)) for it in items if it["published"] is None]
@@ -878,7 +905,7 @@ def account(request: Request):
         u = current_user(request, c)
         if not u:
             return RedirectResponse("/login?next=/account", 303)
-        return user(request, u["name"])
+        return person(request, u)
 
 
 @app.post("/user/password")
@@ -942,7 +969,7 @@ def submit_page():
 @app.get("/robots.txt")
 def robots(request: Request):
     return PlainTextResponse("User-agent: *\n" + "".join(f"Disallow: {x}\n" for x in (
-        "/api/", "/login", "/logout", "/account", "/contribute", "/submit", "/device", "/user/", "/search", "/dl/")) +
+        "/api/", "/login", "/logout", "/account", "/contribute", "/submit", "/device", "/search", "/dl/")) +
         f"Sitemap: {site_url(request)}/sitemap.xml\n")
 
 
@@ -1595,7 +1622,7 @@ def auto_room(c, u, request: Request):
     is reading them: at 20 drafts waiting, or when such drafts have been arriving for two
     weeks and their owner hasn't opened one. Opening your page starts it again. The
     status is 423, which the cli takes to mean "stop for now", not "that one failed"."""
-    page = f"{site_url(request)}/user/{u['name']}"
+    page = f"{site_url(request)}/account"
     waiting = c.execute("select count(*) from items where user_id=? and published is null", (u["id"],)).fetchone()[0]
     if waiting >= AUTO_WAITING:
         raise HTTPException(423, f"{waiting} draft{' is' if waiting == 1 else 's are'} waiting for you at {page}, so automatic "
@@ -1887,7 +1914,7 @@ def delete(request: Request, iid: int = Depends(item_ref), csrf: str = Form(""))
     with db() as c:
         u = require_user(request, c, csrf)
         note(request, "deleted", was="draft" if do_delete(c, u, iid)["published"] is None else "published")
-        return RedirectResponse(f"/user/{u['name']}", 303)
+        return RedirectResponse("/account", 303)
 
 
 @app.post("/api/item/{iid}/delete")

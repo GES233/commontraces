@@ -13,7 +13,10 @@
 <tr><td>under your account</td><td>{{ '{:,}'.format(stats.turns) }} turn{{ '' if stats.turns == 1 else 's' }} and about {{ stats.tokens_about }} tokens{% if stats.anonymous %}
   <div class="dim">The count of traces includes the ones you published anonymously. Their turns and tokens are left out here, so these totals can't give away which traces were yours.</div>{% endif %}</td></tr>
 <tr><td>feedback</td><td>{{ stats.feedback }} note{{ '' if stats.feedback == 1 else 's' }} on other people's traces</td></tr>{% endif %}
-{% if own %}<tr><td>devices</td><td>{% for t in tokens %}<div>{{ t.label }} <span class="dim">added {{ ago(t.created) }}{% if t.last_used %}, last used {{ ago(t.last_used) }}{% endif %} |</span>
+{% if own %}<tr id="profile"><td>profile</td><td><form method="post" action="/user/profile"><input type="hidden" name="csrf" value="{{ csrf }}">
+  {% if u.profile_public %}Public at <a href="/user/{{ u.name }}">{{ site_url }}/user/{{ u.name }}</a> <button name="public" value="no">make it private</button>{% else %}Private <button name="public" value="yes">make it public</button>{% endif %}</form>
+  <div class="dim">{% if u.profile_public %}It shows{% else %}If you make it public, anyone can open {{ site_url }}/user/{{ u.name }}. It shows{% endif %} your username, when you joined, and your totals for traces, turns and estimated tokens. It never lists your traces, and the ones you published anonymously aren't counted. If you've shared only a few, someone could compare the totals with public traces and work out which are yours.</div></td></tr>
+{% endif %}{% if own %}<tr><td>devices</td><td>{% for t in tokens %}<div>{{ t.label }} <span class="dim">added {{ ago(t.created) }}{% if t.last_used %}, last used {{ ago(t.last_used) }}{% endif %} |</span>
     <form class="inline" method="post" action="/user/token/{{ t.id }}/revoke"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">remove</button></form></div>
   {% else %}<span class="dim">None yet. Run <code>commontraces login</code> on the machine with your traces.</span>{% endfor %}
   <div class="dim">Machines that can upload drafts as you and publish them. <form class="inline" method="post" action="/user/token"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">Make a token by hand</button></form> for CI or other places where login won't work.</div></td></tr>
@@ -56,7 +59,7 @@
 </ol>
 {% endif %}
 <h2>Your traces</h2>
-<p class="dim">Only you see this list and the counts above. Deleting a trace takes it off the site and out of the index, but not out of copies people have downloaded.</p>
+<p class="dim">Only you see this list{% if not u.profile_public %} and the counts above{% endif %}. Deleting a trace takes it off the site and out of the index, but not out of copies people have downloaded.</p>
 <ol class="items">
 {% for it in items %}
 <li><a href="/item/{{ ref(it) }}">{{ it.title }}</a>

@@ -161,7 +161,7 @@ A trace is never shown with your username. Your account still records which trac
 
 To leave no link to your account, publish anonymously: tick the box on the draft's page, or pass `--anonymous` to `commontraces upload` or `commontraces publish`. A draft still belongs to your account, because only you may read it. When the trace goes public, the site removes your account from it. After that it isn't in your list, and you can't delete it. Only an admin can.
 
-Your page counts what you've shared, for you alone: the number of traces, and the turns and tokens in the ones under your account. An anonymous trace adds one to the number of traces and nothing else. If its turns and tokens were added too, the totals could be matched against the public traces to work out which one was yours.
+Your page counts what you've shared: the number of traces, and the turns and tokens in the ones under your account. Only you see it, unless you make your profile public there. A public profile, at `/user/<name>`, shows your username and the traces, turns and tokens under your account, without listing the traces or counting anonymous ones. On your own page, an anonymous trace adds one to the number of traces and nothing else. If its turns and tokens were added too, the totals could be matched against the public traces to work out which one was yours.
 
 ## Supported agents
 

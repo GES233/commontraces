@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% macro n(x, one) %}{{ "{:,}".format(x) }} {{ one }}{{ "" if x == 1 else "s" }}{% endmacro %}
+{% block title %}{{ u.name }} | {{ site }}{% endblock %}
+{% block description %}{{ u.name }} on {{ site }}: {{ n(stats.traces, "trace") }}, {{ n(stats.turns, "user turn") }}, {{ n(stats.model_turns, "model turn") }}, about {{ tokens_about }} tokens.{% endblock %}
+{% block robots %}<meta name="robots" content="noindex">{% endblock %}
+{% block main %}
+<h1>{{ u.name }}</h1>
+<p class="dim">Joined {{ ago(u.created) }}{% if me and me.id == u.id %} | This is what everyone sees. <a href="/account#profile">Change it</a>{% endif %}</p>
+<dl class="stats">
+  <div><dt>Traces</dt><dd>{{ "{:,}".format(stats.traces) }}</dd></div>
+  <div><dt>User turns</dt><dd>{{ "{:,}".format(stats.turns) }}</dd></div>
+  <div><dt>Model turns</dt><dd>{{ "{:,}".format(stats.model_turns) }}</dd></div>
+  <div><dt>Estimated Tokens</dt><dd>{{ "{:,}".format(stats.tokens) }}</dd></div>
+</dl>
+{% endblock %}

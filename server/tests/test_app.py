@@ -1180,7 +1180,7 @@ def test_drafts_uploaded_by_themselves_stop_when_nobody_reads_them(monkeypatch):
     assert since and A.time.time() - since < 60
     # three are waiting: the next one sent by a machine is refused with 423, and one she sends herself isn't
     r = a.post("/api/draft", json={"title": "auto 3", "content": long_trace("auto 3"), "auto": True}, headers=h)
-    assert r.status_code == 423 and "3 drafts are waiting for you at http://testserver/user/fern" in r.json()["error"]
+    assert r.status_code == 423 and "3 drafts are waiting for you at http://testserver/account" in r.json()["error"]
     assert a.post("/api/draft", json={"title": "by hand", "content": long_trace("by hand")}, headers=h).status_code == 200
     # her page says which ones arrived by themselves; the draft's page does too
     assert a.get("/user/fern").text.count("by itself") == 3 and "The cli uploaded this one by itself" in a.get(f"/item/{ids[0]}").text
@@ -1462,6 +1462,47 @@ def test_the_upload_page_knows_the_same_generic_usernames_as_the_cli():
     js = (A.ROOT / "static" / "submit.js").read_text()
     listed = re.search(r"const GENERIC_USERS = new Set\(\[(.*?)\]\);", js, re.S).group(1)
     assert set(re.findall(r'"([^"]+)"', listed)) == set(ct.GENERIC_USERS)
+
+
+def test_a_profile_is_public_only_when_its_owner_says_so():
+    A._hits.clear()
+    a, ca = client("petra")
+    anon = TestClient(A.app)
+    h = {"X-CSRF": ca}
+    def share(words, how=""):
+        iid = a.post("/api/draft", json={"title": "title of " + words, "content": trace(words)}, headers=h).json()["id"]
+        a.post(f"/item/{iid}/publish", data={"csrf": ca, "ack": "yes", **({"anonymous": "yes"} if how else {})})
+        return iid
+    iid = share("petra's first")
+    numbers = lambda page: re.findall(r"<dt>([^<]+)</dt><dd>([^<]+)</dd>", page)
+    # an old setting doesn't count, and nobody can turn it on for someone else
+    with A.db() as c:
+        c.execute("update users set show_stats=1, show_traces=1 where name='petra'")
+    assert numbers(anon.get("/user/petra").text) == [] and "make it public" in a.get("/account").text
+    assert anon.post("/user/profile", data={"public": "yes"}, follow_redirects=False).headers["location"] == "/login"
+    assert a.post("/user/profile", data={"public": "yes"}).status_code == 403  # no csrf
+    assert numbers(anon.get("/user/petra").text) == [] and "make it public" not in anon.get("/user/petra").text
+    # public: the numbers, for anyone with the link, and no trace of which traces they are
+    r = a.post("/user/profile", data={"csrf": ca, "public": "yes"}, follow_redirects=False)
+    assert r.headers["location"] == "/account#profile" and "Public at" in a.get("/account").text
+    page = anon.get("/user/petra").text
+    with A.db() as c:
+        it = c.execute("select n_turns, n_model_turns, n_tokens from items where pid=?", (iid,)).fetchone()
+    assert numbers(page) == [("Traces", "1"), ("User turns", str(it["n_turns"])), ("Model turns", str(it["n_model_turns"])),
+                             ("Estimated Tokens", f"{it['n_tokens']:,}")]
+    assert iid not in page and "title of" not in page and "noindex" in page
+    assert '<meta property="og:description" content="petra on ' in page and ": 1 trace, " in page
+    assert "/user/" not in anon.get("/robots.txt").text  # a site that shows a preview of a link has to be let in
+    # its owner sees the same page there, and drafts and the rest at /account
+    assert numbers(a.get("/user/petra").text) == numbers(page) and "This is what everyone sees" in a.get("/user/petra").text
+    assert "title of" in a.get("/account").text and "This is what everyone sees" not in page
+    # a draft and an anonymous trace change nothing on it
+    a.post("/api/draft", json={"title": "not yet", "content": trace("petra's draft")}, headers=h)
+    share("petra's secret", "anonymous")
+    assert numbers(anon.get("/user/petra").text) == numbers(page) and "1 of them anonymously" in a.get("/account").text
+    # and back
+    a.post("/user/profile", data={"csrf": ca, "public": "no"})
+    assert numbers(anon.get("/user/petra").text) == [] and "make it public" in a.get("/account").text
 
 
 def test_metrics_count_what_is_public_hour_by_hour():

@@ -197,7 +197,9 @@ MIGRATE = (("items", "pid", "text"),
            ("users", "auto_from", "double precision"), ("users", "anon_traces", "integer default 0"),
            ("users", "email", "text"), ("users", "email_ok", "integer default 0"), ("users", "email_news", "integer default 0"),
            ("users", "news_at", "double precision"), ("users", "news_n", "integer default 0"),
-           ("users", "terms_version", "text"), ("users", "terms_at", "double precision"))
+           ("users", "terms_version", "text"), ("users", "terms_at", "double precision"),
+           # Off for everyone. show_stats and show_traces are from a setting that is gone, and what was chosen there doesn't count here.
+           ("users", "profile_public", "integer default 0"))
 
 
 class Tx:
