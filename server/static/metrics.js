@@ -1,12 +1,12 @@
-// The charts on /progress. The page carries what came in during each hour (traces, accounts,
-// the person's turns and the model's, tokens and bytes). This adds the hours up, draws them
+// The charts on /progress. The page carries what came in during each hour (the person's
+// turns and the model's, tokens, traces and accounts). This adds the hours up, draws them
 // in the reader's own time zone, and asks for fresh counts every minute.
 (() => {
   "use strict";
   const root = document.getElementById("metrics");
   if (!root) return;
   const NS = "http://www.w3.org/2000/svg", HOUR = 3600, FONT = "11px Verdana, Geneva, sans-serif";
-  const KEYS = ["traces", "users", "turns", "model_turns", "tokens", "bytes"];
+  const KEYS = ["turns", "model_turns", "tokens", "traces", "users"];
   const RANGES = { "24h": [24, "in the last 24 hours"], "7d": [168, "in the last 7 days"], all: [Infinity, ""] };
   const EVERY = { 1: "hour", 3: "3 hours", 6: "6 hours", 12: "12 hours", 24: "day", 168: "week" };
   const pen = document.createElement("canvas").getContext("2d");
@@ -45,15 +45,6 @@
 
   // ---- words -------------------------------------------------------------------------
   const whole = (n) => n.toLocaleString("en-US");
-  function size(n) {  // as the rest of the site says a size: 512 bytes, 3.4 KB, 1.2 MB
-    if (n < 1000) return n + (n === 1 ? " byte" : " bytes");
-    for (const unit of ["KB", "MB", "GB"]) {
-      n /= 1000;
-      if (n < 999.95) return n.toFixed(1) + " " + unit;
-    }
-    return (n / 1000).toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + " TB";
-  }
-  const say = (key, n) => (key === "bytes" ? size(n) : whole(n));
   const day = (t) => new Date(t * 1000).toLocaleDateString([], { month: "short", day: "numeric" });
   const month = (d, year) => d.toLocaleDateString([], year ? { month: "short", year: "numeric" } : { month: "short" });
   const clock = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: "numeric" });
@@ -61,10 +52,9 @@
 
   // What an axis says beside its lines, in one style from bottom to top: 0, 20M, 40M, or
   // 6.25B, 6.30B where the steps are fine, or the numbers in full where no short form is exact.
-  function axisWords(key, values) {
-    const top = values[values.length - 1], bytes = key === "bytes";
-    const units = bytes ? [[1e12, " TB", 3], [1e9, " GB", 3], [1e6, " MB", 3], [1e3, " KB", 3], [1, " B", 0]]
-      : [[1e9, "B", 3], [1e6, "M", 3], [1e4, "K", 1]];
+  function axisWords(values) {
+    const top = values[values.length - 1];
+    const units = [[1e9, "B", 3], [1e6, "M", 3], [1e4, "K", 1]];
     const [unit, name, most] = units.find(([u]) => top >= u) || [1, "", 0];
     const div = name === "K" ? 1e3 : unit;
     const exact = (places) => values.every((v) => Math.abs(v / div * 10 ** places - Math.round(v / div * 10 ** places)) < 1e-6);
@@ -237,7 +227,7 @@
     card.marks.push((i) => {
       const g = i == null ? -1 : groups.findIndex((b) => i >= b.a && i < b.b);
       drawn.forEach((bar, j) => bar && bar.classList.toggle("on", j === g));
-      card.sub.textContent = `New per ${EVERY[every]}` + (g < 0 ? "" : `: ${say(key, inGroup(key, groups[g]))}`);
+      card.sub.textContent = `New per ${EVERY[every]}` + (g < 0 ? "" : `: ${whole(inGroup(key, groups[g]))}`);
     });
     listen(f, (t) => within(Math.floor((t - data.start) / HOUR)), card);  // the hour under the pointer
   }
@@ -253,11 +243,11 @@
         if (i) td.className = "num";
       });
     };
-    row([{ 1: "Hour", 24: "Day", 168: "Week from" }[every] || `${EVERY[every]} from`, "Traces", "New traces", "User turns", "Model turns", "Accounts", "New accounts", "Tokens", "Size"], "th");
+    row([{ 1: "Hour", 24: "Day", 168: "Week from" }[every] || `${EVERY[every]} from`, "User turns", "Model turns", "Tokens", "Traces", "New traces", "Accounts", "New accounts"], "th");
     for (const g of [...groups].reverse()) {
-      const from = data.start + g.a * HOUR, at = (k) => say(k, upTo(k, g.b - 1));
-      row([every < 24 ? stamp(from) : day(from), at("traces"), whole(inGroup("traces", g)), at("turns"), at("model_turns"),
-           at("users"), whole(inGroup("users", g)), at("tokens"), at("bytes")], "td");
+      const from = data.start + g.a * HOUR, at = (k) => whole(upTo(k, g.b - 1));
+      row([every < 24 ? stamp(from) : day(from), at("turns"), at("model_turns"), at("tokens"),
+           at("traces"), whole(inGroup("traces", g)), at("users"), whole(inGroup("users", g))], "td");
     }
   }
 
@@ -266,10 +256,10 @@
     hover = i;
     for (const c of cards) {
       c.keys.forEach((key, j) => {
-        c.values[j].textContent = say(key, sums[key][i == null ? view.n - 1 : i]);
+        c.values[j].textContent = whole(sums[key][i == null ? view.n - 1 : i]);
         const gained = sums[key][view.n - 1] - upTo(key, view.i0 - 1);
         c.whens[j].textContent = i != null ? (j ? "" : i === view.n - 1 ? "now" : stamp(endOf(i)))  // the time is said once
-          : view.i0 ? `+${say(key, gained)} ${RANGES[range][1]}` : "";
+          : view.i0 ? `+${whole(gained)} ${RANGES[range][1]}` : "";
       });
       c.marks.forEach((m) => m(i));
     }
@@ -285,7 +275,7 @@
       // from nothing for all time, and from near the total a day ago for the last day, where
       // an axis from nothing would show a large total as a flat line.
       const values = steps(Math.min(...c.keys.map((k) => upTo(k, i0 - 1))), Math.max(...c.keys.map((k) => sums[k][n - 1])), 3);
-      return { values, words: axisWords(c.key, values) };
+      return { values, words: axisWords(values) };
     });
     // Every plot starts at the same place from the left, so the times line up down the page.
     let left = Math.max(...plans.map((p) => Math.max(...p.words.map(wide)))) + 12;
@@ -293,7 +283,7 @@
     const tall = cards.map((c) => {
       if (!c.bars) return null;
       const values = steps(0, Math.max(1, ...groups.map((g) => inGroup(c.key, g))), 2);
-      return { values, words: axisWords(c.key, values) };
+      return { values, words: axisWords(values) };
     });
     left = Math.max(left, ...tall.filter(Boolean).map((p) => Math.max(...p.words.map(wide)) + 12));
     cards.forEach((c, i) => {

@@ -1465,7 +1465,7 @@ def test_the_upload_page_knows_the_same_generic_usernames_as_the_cli():
 
 def test_metrics_count_what_is_public_hour_by_hour():
     import time
-    KEYS = ("traces", "users", "turns", "model_turns", "tokens", "bytes")
+    KEYS = ("turns", "model_turns", "tokens", "traces", "users")
     def fresh():
         A._metrics["at"] = 0  # a count is kept for a minute; this asks for a new one
         return A.metrics_data()
@@ -1484,12 +1484,12 @@ def test_metrics_count_what_is_public_hour_by_hour():
     assert total(fresh()) == total(d0)
     a.post(f"/item/{iid}/publish", data={"csrf": ca, "ack": "yes"})
     with A.db() as c:
-        it = c.execute("select id, bytes, n_turns, n_model_turns, n_tokens, published from items where pid=?", (iid,)).fetchone()
+        it = c.execute("select id, n_turns, n_model_turns, n_tokens, published from items where pid=?", (iid,)).fetchone()
     d1 = fresh()
-    assert it["n_turns"] == 1 and it["n_model_turns"] == 1 and it["n_tokens"] > 0 and it["bytes"] > 0
+    assert it["n_turns"] == 1 and it["n_model_turns"] == 1 and it["n_tokens"] > 0
     assert total(d1) == {**total(d0), "traces": total(d0)["traces"] + 1, "turns": total(d0)["turns"] + 1,
                          "model_turns": total(d0)["model_turns"] + 1,  # what the person asked, and what the model answered
-                         "tokens": total(d0)["tokens"] + it["n_tokens"], "bytes": total(d0)["bytes"] + it["bytes"]}
+                         "tokens": total(d0)["tokens"] + it["n_tokens"]}
     # it is counted in the hour it was published, to the last moment of that hour
     hour = d1["now"] // 3600 - 3
     with A.db() as c:
@@ -1498,7 +1498,7 @@ def test_metrics_count_what_is_public_hour_by_hour():
     assert total(d2) == total(d1) and during(d2, "traces", hour) == during(d1, "traces", hour) + 1
     assert during(d2, "traces", hour + 1) == during(d1, "traces", hour + 1)
     assert during(d2, "traces", int(it["published"] // 3600)) == during(d1, "traces", int(it["published"] // 3600)) - 1
-    assert during(d2, "bytes", hour) == during(d1, "bytes", hour) + it["bytes"]
+    assert during(d2, "tokens", hour) == during(d1, "tokens", hour) + it["n_tokens"]
     # an account made before anything else moves the start back, and every hour since is there
     with A.db() as c:
         c.execute("update users set created=? where name='meter'", (d2["start"] - 2 * 3600 - 1,))
@@ -1512,6 +1512,7 @@ def test_metrics_count_what_is_public_hour_by_hour():
     assert page.status_code == 200 and "noindex" not in page.text and re.search(r'<link rel="canonical" href="[^"]*/progress">', page.text)
     assert json.loads(html.unescape(re.search(r'<script type="application/json" id="metrics-data">(.*?)</script>', page.text, re.S).group(1))) == d3
     assert f'<b>{total(d3)["traces"]:,}</b>' in page.text and "/static/metrics.js?v=" in page.text
+    assert re.findall(r'<section class="chart" data-key="(\w+)"', page.text) == ["turns", "tokens", "traces", "users"]
     # turns are two lines in one plot: the person's and the model's
     assert f'<b>{total(d3)["turns"]:,}</b> user turns' in page.text and f'<b>{total(d3)["model_turns"]:,}</b> model turns' in page.text
     assert 'data-key="turns" data-also="model_turns"' in page.text
@@ -1529,4 +1530,4 @@ def test_metrics_count_what_is_public_hour_by_hour():
         c.execute("update items set dead=0 where id=?", (it["id"],))
     assert total(fresh())["traces"] == total(d1)["traces"]
     a.post(f"/item/{iid}/delete", data={"csrf": ca})
-    assert total(fresh())["traces"] == total(d1)["traces"] - 1 and total(A.metrics_data())["bytes"] == total(d0)["bytes"]
+    assert total(fresh())["traces"] == total(d1)["traces"] - 1 and total(A.metrics_data())["tokens"] == total(d0)["tokens"]

@@ -669,13 +669,13 @@ def dump():
 
 
 METRICS_TTL = 60  # seconds one count is reused for, however many people have the page open
-METRICS = ("traces", "turns", "model_turns", "tokens", "bytes", "users")  # turns are the person's; model_turns the model's
+METRICS = ("turns", "model_turns", "tokens", "traces", "users")  # turns are the person's; model_turns the model's
 _metrics: dict = {"at": 0.0, "data": None}
 
 
 def metrics_data() -> dict:
     """What came in during each hour since the first account was made: the traces that are
-    public now, by the hour each was published, with their turns, tokens and bytes, and
+    public now, by the hour each was published, with their turns and tokens, and
     accounts by the hour each was made. The page adds the hours up. A trace that's deleted
     or hidden later leaves the hour it came in, so these are counts of what's here now."""
     now = time.time()
@@ -684,7 +684,7 @@ def metrics_data() -> dict:
         hour = "floor({}/3600)" if db.pg else "cast({}/3600 as integer)"
         with db() as c:
             traces = c.execute(f"""select {hour.format('published')} as h, count(*) as n, coalesce(sum(n_turns),0) as turns,
-                coalesce(sum(n_model_turns),0) as model_turns, coalesce(sum(n_tokens),0) as tokens, coalesce(sum(bytes),0) as size
+                coalesce(sum(n_model_turns),0) as model_turns, coalesce(sum(n_tokens),0) as tokens
                 from items where published is not null and dead=0 group by 1""").fetchall()
             users = c.execute(f"select {hour.format('created')} as h, count(*) as n from users group by 1").fetchall()
         hours = [int(r["h"]) for r in traces + users]
@@ -693,7 +693,7 @@ def metrics_data() -> dict:
         for r in traces:
             i = int(r["h"]) - first
             d["traces"][i], d["turns"][i], d["model_turns"][i] = int(r["n"]), int(r["turns"]), int(r["model_turns"])
-            d["tokens"][i], d["bytes"][i] = int(r["tokens"]), int(r["size"])
+            d["tokens"][i] = int(r["tokens"])
         for r in users:
             d["users"][int(r["h"]) - first] = int(r["n"])
         _metrics.update(at=now, data={"start": first * 3600, "now": int(now), **d})

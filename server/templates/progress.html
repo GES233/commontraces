@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block title %}progress | {{ site }}{% endblock %}
-{% block description %}Traces, accounts, turns, tokens and size on {{ site }} over time.{% endblock %}
+{% block description %}Turns, tokens, traces and accounts on {{ site }} over time.{% endblock %}
 {% macro chart(key, name, total, note="", per=False) %}
   <section class="chart" data-key="{{ key }}">
     <h2>{{ name }}{% if note %} <span class="when">({{ note }})</span>{% endif %}</h2>
@@ -19,7 +19,6 @@
   <input type="radio" name="range" id="range-all" value="all" checked><label for="range-all">All time</label>
 </div>
 <div class="charts">
-  {{ chart("traces", "Traces", "{:,}".format(totals.traces), per=True) }}
   <section class="chart" data-key="turns" data-also="model_turns">
     <h2>Turns</h2>
     <div class="figures">
@@ -28,9 +27,9 @@
     </div>
     <div class="plot line"></div>
   </section>
-  {{ chart("users", "Accounts", "{:,}".format(totals.users), per=True) }}
   {{ chart("tokens", "Tokens", "{:,}".format(totals.tokens), "estimated: text bytes ÷ 4") }}
-  {{ chart("bytes", "Size", totals.bytes|size, "uncompressed, with pictures") }}
+  {{ chart("traces", "Traces", "{:,}".format(totals.traces), per=True) }}
+  {{ chart("users", "Accounts", "{:,}".format(totals.users), per=True) }}
 </div>
 <details id="numbers"><summary>The numbers as a table</summary><div class="scroll"><table class="board"></table></div></details>
 <p class="unseen" id="heard" aria-live="polite"></p>
