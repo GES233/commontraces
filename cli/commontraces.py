@@ -25,6 +25,7 @@ import argparse
 import base64
 import glob
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -39,7 +40,7 @@ import urllib.error
 import urllib.request
 import zlib
 
-__version__ = "0.4.9"
+__version__ = "0.4.10"
 
 # ---------------------------------------------------------------------------
 # Redaction rules. The server serves these as /rules.json and the browser
@@ -3338,6 +3339,8 @@ def call(site: str, method: str, path: str, body=None, token: str | None = None,
             reason += (". Python can't find your system's certificates. On a Mac with Python from python.org, "
                        "run 'Install Certificates.command' in its Applications folder, or install with uv.")
         raise SiteError(0, f"couldn't reach {site}: {reason}") from None
+    except (OSError, http.client.HTTPException) as e:  # it took the request, and the answer never came or was cut off
+        raise SiteError(0, f"{site} didn't answer: {e or type(e).__name__}") from None
 
 
 def device_start(site: str) -> dict:
@@ -3418,12 +3421,18 @@ def need_token(site: str, arg: str | None) -> str:
     return login(site)["token"]
 
 
+UPLOAD_WAITS = (3, 10)  # seconds before the second try of an upload, and before the third
+
+
 def upload_draft(site: str, token: str, content: str, title: str, notes: str = "", outcome: str = "unsure",
                  anonymous: bool = False, auto: bool = False) -> dict:
     """Save a private draft. With a bucket, the file goes straight to it and only the
     metadata goes to the site. anonymous marks the draft to be published without your account on it. auto says
     nobody chose this session (`commontraces auto on`): the draft's page says so, and
-    the site refuses it when earlier ones are going unread."""
+    the site refuses it when earlier ones are going unread.
+
+    When the site or the bucket can't be reached, or fails (a 5xx), the upload is tried twice
+    more from the start. What the site refuses isn't tried again: it would refuse it again."""
     meta = {"title": title, "notes": notes, "outcome": outcome, "kind": "trace"}
     if auto:
         meta["auto"] = True
@@ -3435,22 +3444,40 @@ def upload_draft(site: str, token: str, content: str, title: str, notes: str = "
         ask["sha"] = msgs_sha(detect_and_convert(content)[2])
     except (ValueError, KeyError, TypeError):
         pass
-    try:
-        up = call(site, "POST", "/api/upload", ask, token)
-    except SiteError as e:
-        if e.status != 404:
-            raise
-        meta["content"] = content
-    else:
-        put = urllib.request.Request(up["url"], data=data, method="PUT", headers=up["headers"])
+    asked = False  # an earlier try got as far as asking the site to save the draft
+    for wait in (*UPLOAD_WAITS, None):
+        up, saving = None, False
         try:
-            urllib.request.urlopen(put, timeout=300).close()
-        except urllib.error.URLError as e:
-            raise SiteError(0, f"the upload to storage failed: {getattr(e, 'reason', e)}") from None
-        meta["key"] = up["key"]
-    res = call(site, "POST", "/api/draft", meta, token, timeout=300)
-    res["review_url"] = site + res["review_url"]
-    return res
+            try:
+                up = call(site, "POST", "/api/upload", ask, token)
+            except SiteError as e:
+                if e.status != 404:
+                    raise
+            if up:
+                send_file(up, data)
+            saving = True
+            res = call(site, "POST", "/api/draft", {**meta, **({"key": up["key"]} if up else {"content": content})}, token, timeout=300)
+            res["review_url"] = site + res["review_url"]
+            return res
+        except SiteError as e:
+            # The site had saved it, and only its answer was lost: the next try hears that it's there.
+            there = re.search(r"already uploaded this one: \S*/item/([A-Za-z0-9]+)$", str(e))
+            if asked and e.status == 409 and there:
+                return {"id": there.group(1), "review_url": f"{site}/item/{there.group(1)}"}
+            if wait is None or 0 < e.status < 500:
+                raise
+            asked = asked or saving
+            print(f"The upload didn't go through ({e}). Trying again in {wait} seconds.", file=sys.stderr, flush=True)
+            time.sleep(wait)
+
+
+def send_file(up: dict, data: bytes) -> None:
+    """Send the file to the address in the bucket that the site gave for it."""
+    put = urllib.request.Request(up["url"], data=data, method="PUT", headers=up["headers"])
+    try:
+        urllib.request.urlopen(put, timeout=300).close()
+    except (OSError, http.client.HTTPException) as e:
+        raise SiteError(0, f"the upload to storage failed: {getattr(e, 'reason', e)}") from None
 
 
 def trace_id(said: str):
