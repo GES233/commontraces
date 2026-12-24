@@ -483,7 +483,8 @@ def api_id(request: Request, it):
 
 
 def item_row_sql(where: str) -> str:
-    # No author here: a trace is never shown with a name. Its owner sees "yours".
+    # No author here: a trace is never shown with a name. Its owner sees "yours". A profile lists the ones
+    # under it if its owner chose that, and it's the only page that does.
     return f"""select i.id, i.pid, i.title, i.kind, i.harness, i.model, i.outcome, i.n_msgs, i.published, i.created,
       i.dead, i.user_id, i.flags, (select count(*) from comments c where c.item_id=i.id and c.dead=0) as n_comments
       from items i where {where}"""
@@ -793,17 +794,28 @@ def _housekeeping():
             time.sleep(300)  # several takedowns in a row make one export
 
 
+PROFILE_PAGE = 30  # traces on a page of a profile that lists them
+
+
 @app.get("/user/{name}", response_class=HTMLResponse)
-def user(request: Request, name: str):
-    """Someone's profile, if they made it public. Its owner sees there what everyone sees, and
-    has the rest at /account. A private one says who it is and nothing about what they've shared."""
+def user(request: Request, name: str, p: int = 1):
+    """Someone's profile, if they made it public, with a list of their traces if they turned that
+    on too. Its owner sees there what everyone sees, and has the rest at /account. A private one
+    says who it is and nothing about what they've shared. This page is the only place that says
+    whose a trace is: the trace's own page, the lists and the download never do."""
     with db() as c:
         u = c.execute("select * from users where name=?", (name,)).fetchone()
         if not u:
             raise HTTPException(404)
         if u["profile_public"]:
             s = profile_stats(c, u["id"])
-            return render(request, "profile.html", c, u=u, stats=s, tokens_about=ct.how_big(s["tokens"]))
+            p, rows = min(max(p, 1), 10_000), []
+            if u["profile_traces"]:
+                rows = c.execute(item_row_sql("i.user_id=? and i.kind='trace' and i.published is not null and i.dead=0") +
+                                 " order by i.published desc, i.id desc limit ? offset ?",
+                                 (u["id"], PROFILE_PAGE + 1, (p - 1) * PROFILE_PAGE)).fetchall()
+            return render(request, "profile.html", c, u=u, stats=s, tokens_about=ct.how_big(s["tokens"]), items=rows[:PROFILE_PAGE],
+                          page=p, more=len(rows) > PROFILE_PAGE, start=(p - 1) * PROFILE_PAGE)
         return person(request, u)
 
 
@@ -816,10 +828,14 @@ def profile_stats(c, uid: int) -> dict:
 
 
 @app.post("/user/profile")
-def set_profile(request: Request, public: str = Form(""), csrf: str = Form("")):
+def set_profile(request: Request, public: str = Form(""), traces: str = Form(""), csrf: str = Form("")):
+    """Two switches: the profile, and the list of traces on it. A profile that's made private
+    loses its list too, so making it public again later doesn't bring the list back with it."""
     with db() as c:
         u = require_user(request, c, csrf)
-        c.execute("update users set profile_public=? where id=?", (int(public == "yes"), u["id"]))
+        on = public == "yes" if public else bool(u["profile_public"])
+        listed = traces == "yes" if traces else bool(u["profile_traces"])
+        c.execute("update users set profile_public=?, profile_traces=? where id=?", (int(on), int(on and listed), u["id"]))
         return RedirectResponse("/account#profile", 303)
 
 
@@ -828,7 +844,7 @@ def person(request: Request, u):
     with db() as c:
         me = current_user(request, c)
         own = bool(me and me["id"] == u["id"])
-        # Which traces someone has shared is theirs to see and nobody else's. There's no setting for it.
+        # Which traces someone has shared is theirs to see here. A public profile can list them (see user).
         items = c.execute(item_row_sql("i.user_id=? and i.dead=0").replace("i.dead, i.user_id", "i.dead, i.user_id, i.prompts, i.auto")
                           + " order by i.created desc limit 200", (u["id"],)).fetchall() if own else []
         drafts = [dict(it, asked=asked_below(it)) for it in items if it["published"] is None]

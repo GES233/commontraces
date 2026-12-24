@@ -1505,6 +1505,47 @@ def test_a_profile_is_public_only_when_its_owner_says_so():
     assert numbers(anon.get("/user/petra").text) == [] and "make it public" in a.get("/account").text
 
 
+def test_a_profile_lists_traces_only_when_its_owner_says_so(monkeypatch):
+    A._hits.clear()
+    a, ca = client("quill")
+    anon, h = TestClient(A.app), {"X-CSRF": ca}
+    def draft(words):
+        return a.post("/api/draft", json={"title": "title of " + words, "content": trace(words)}, headers=h).json()["id"]
+    def publish(iid, **how):
+        a.post(f"/item/{iid}/publish", data={"csrf": ca, "ack": "yes", **how})
+        return iid
+    turn = lambda **what: a.post("/user/profile", data={"csrf": ca, **what})
+    listed = lambda q="": re.findall(r'<a href="/item/([a-z0-9]+)">', anon.get("/user/quill" + q).text)
+    one, two = publish(draft("quill one")), publish(draft("quill two"))
+    secret, waiting = publish(draft("quill secret"), anonymous="yes"), draft("quill waiting")
+    # the list needs a public profile, and a public profile doesn't have one by itself
+    turn(traces="yes")
+    assert listed() == [] and "list my traces" not in a.get("/account").text
+    turn(public="yes")
+    assert listed() == [] and "list my traces" in a.get("/account").text and "Your public profile lists" not in a.get(f"/item/{waiting}").text
+    turn(traces="yes")
+    assert listed() == [two, one] and "stop listing them" in a.get("/account").text     # newest first; no draft, nothing anonymous
+    assert "Your public profile lists your traces" in a.get(f"/item/{waiting}").text     # said before one more is published
+    # and nowhere else says whose they are
+    for path in (f"/item/{one}", f"/item/{one}.jsonl", "/browse", "/", "/search?q=title", "/data/index.jsonl"):
+        r = anon.get(path)
+        assert r.status_code == 200 and "/user/quill" not in r.text and '"quill"' not in r.text and ">quill<" not in r.text, path
+    # a page at a time
+    monkeypatch.setattr(A, "PROFILE_PAGE", 1)
+    assert listed() == [two] and listed("?p=2") == [one] and listed("?p=3") == [] and listed("?p=-4") == [two]
+    assert 'href="?p=2"' in anon.get("/user/quill").text and "More" not in anon.get("/user/quill?p=2").text
+    monkeypatch.undo()
+    # hidden or deleted, a trace leaves it
+    with A.db() as c:
+        c.execute("update items set dead=1 where pid=?", (one,))
+    assert listed() == [two]
+    # private takes the list away for good: public again doesn't bring it back
+    turn(public="no")
+    assert listed() == []
+    turn(public="yes")
+    assert listed() == [] and "list my traces" in a.get("/account").text
+
+
 def test_metrics_count_what_is_public_hour_by_hour():
     import time
     KEYS = ("turns", "model_turns", "tokens", "traces", "users")
