@@ -872,11 +872,15 @@ def test_not_for_storing_files(monkeypatch):
     import hashlib
     packed = " ".join(hashlib.sha256(str(i).encode()).hexdigest() for i in range(5000))
     assert "packed or random" in ct.not_a_session(packed)
-    # and an account has so many bytes a day
-    monkeypatch.setattr(A, "DAILY_BYTES", 400)
-    assert a.post("/api/draft", json={"title": "first of the day", "content": trace("one")}, headers=h).status_code == 200
-    r = a.post("/api/draft", json={"title": "second of the day", "content": trace("two")}, headers=h)
-    assert r.status_code == 429 and "in the last day" in r.json()["error"]
+    # an account may have so many bytes waiting in drafts; what it has published doesn't count, even today's
+    monkeypatch.setattr(A, "WAITING_BYTES", 400)
+    r = a.post("/api/draft", json={"title": "first of the day", "content": trace("one")}, headers=h)
+    assert r.status_code == 200
+    second = {"title": "second of the day", "content": trace("two")}
+    no = a.post("/api/draft", json=second, headers=h)
+    assert no.status_code == 429 and "of drafts waiting" in no.json()["error"]
+    a.post(f"/item/{r.json()['id']}/publish", data={"csrf": ca, "ack": "yes"})
+    assert a.post("/api/draft", json=second, headers=h).status_code == 200
 
 
 def test_an_upload_full_of_unclosed_tags_does_not_hold_the_site_up():
@@ -1189,7 +1193,7 @@ def test_drafts_uploaded_by_themselves_stop_when_nobody_reads_them(monkeypatch):
     with A.db() as c:
         c.execute("update items set created=? where user_id=(select id from users where name='fern')", (A.time.time() - 2 * 86400,))
         waiting = c.execute("select sum(bytes) from items where user_id=(select id from users where name='fern')").fetchone()[0]
-    monkeypatch.setattr(A, "DAILY_BYTES", waiting + 100)   # room for today's upload by itself, but not on top of what waits
+    monkeypatch.setattr(A, "WAITING_BYTES", waiting + 100)   # room for this upload by itself, but not on top of what waits
     r = a.post("/api/draft", json={"title": "one too many", "content": long_trace("one too many")}, headers=h)
     assert r.status_code == 429 and "of drafts waiting" in r.json()["error"]
 

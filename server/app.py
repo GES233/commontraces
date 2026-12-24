@@ -62,7 +62,7 @@ ORIGIN_SECRET = os.environ.get("CP_ORIGIN_SECRET", "")
 MAX_BYTES = ct.MAX_UPLOAD  # a whole trace, pictures included: the same number the cli checks before it uploads
 TOO_BIG = "a trace is capped at 25 MB with its pictures, and 10 MB without them"
 ARTIFACT_BYTES = 2 ** 20  # a diff or some notes; nothing that isn't a session needs more
-DAILY_BYTES = 200 * 2 ** 20  # what one account may upload in a day, drafts included
+WAITING_BYTES = 200 * 2 ** 20  # how much one account may have waiting in drafts; what it publishes has no limit
 DRAFT_TTL = ct.DRAFT_DAYS * 86400  # a draft nobody publishes is deleted after this
 AUTO_WAITING = 20  # drafts waiting for their owner: at this many, a machine that uploads by itself is told to stop
 AUTO_IDLE = 14 * 86400  # and it's told to stop when its drafts have gone this long without their owner opening one
@@ -1576,21 +1576,17 @@ UPLOAD_TYPE = "application/x-ndjson"
 
 
 def room_for(c, u, n: int):
-    """Refuse an upload that would take an account past its bytes for the day. The site
-    is free and public, so it mustn't be worth using as storage: a draft is gone in a
-    week, and this bounds how much one account can park here in the meantime."""
+    """Refuse an upload that would leave an account with too much waiting in drafts. The
+    site is free and public, so it mustn't be worth using as storage: a draft is gone in a
+    week, and this bounds how much one account can park here in the meantime. Published
+    traces don't count, however many arrive in a day."""
     if u["is_admin"]:
         return
-    used = c.execute("select coalesce(sum(bytes), 0) from items where user_id=? and created > ?",
-                     (u["id"], time.time() - 86400)).fetchone()[0]
-    if used + n > DAILY_BYTES:
-        raise HTTPException(429, f"you've uploaded {used / 2 ** 20:.0f} MB in the last day, and the limit is "
-                                 f"{DAILY_BYTES // 2 ** 20} MB. Try again tomorrow.")
     waiting = c.execute("select coalesce(sum(bytes), 0) from items where user_id=? and published is null",
                         (u["id"],)).fetchone()[0]
-    if waiting + n > DAILY_BYTES:  # a draft lasts a week, and this keeps a week of them from adding up
+    if waiting + n > WAITING_BYTES:
         raise HTTPException(429, f"you have {waiting / 2 ** 20:.0f} MB of drafts waiting, and the limit is "
-                                 f"{DAILY_BYTES // 2 ** 20} MB. Publish or delete some first.")
+                                 f"{WAITING_BYTES // 2 ** 20} MB. Publish or delete some first.")
 
 
 def auto_room(c, u, request: Request):
@@ -1845,8 +1841,8 @@ def do_publish(c, u, iid: int, anonymous: bool | None = None) -> bool:
     tell who the owner was; an admin still can. None means the way the draft was
     marked when it was uploaded.
 
-    There's no count of how many an account may publish in a day. What an account can
-    send is bounded in bytes, when it uploads (room_for)."""
+    There's no limit on how much an account may publish in a day. What it can have
+    waiting in drafts is bounded in bytes, when it uploads (room_for)."""
     it = c.execute("select * from items where id=? and user_id=?", (iid, u["id"])).fetchone()
     if not it or it["published"]:
         raise HTTPException(404, "no draft with that id")
