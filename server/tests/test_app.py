@@ -1513,6 +1513,7 @@ def test_metrics_count_what_is_public_hour_by_hour():
     assert json.loads(html.unescape(re.search(r'<script type="application/json" id="metrics-data">(.*?)</script>', page.text, re.S).group(1))) == d3
     assert f'<b>{total(d3)["traces"]:,}</b>' in page.text and "/static/metrics.js?v=" in page.text
     assert re.findall(r'<section class="chart" data-key="(\w+)"', page.text) == ["turns", "tokens", "traces", "users"]
+    assert "<h2>Estimated Tokens</h2>" in page.text
     # turns are two lines in one plot: the person's and the model's
     assert f'<b>{total(d3)["turns"]:,}</b> user turns' in page.text and f'<b>{total(d3)["model_turns"]:,}</b> model turns' in page.text
     assert 'data-key="turns" data-also="model_turns"' in page.text

@@ -1,9 +1,9 @@
 {% extends "base.html" %}
 {% block title %}progress | {{ site }}{% endblock %}
 {% block description %}Turns, tokens, traces and accounts on {{ site }} over time.{% endblock %}
-{% macro chart(key, name, total, note="", per=False) %}
+{% macro chart(key, name, total, per=False) %}
   <section class="chart" data-key="{{ key }}">
-    <h2>{{ name }}{% if note %} <span class="when">({{ note }})</span>{% endif %}</h2>
+    <h2>{{ name }}</h2>
     <div class="figures"><p class="figure"><b>{{ total }}</b> <span></span></p></div>
     <div class="plot line"></div>
     {% if per %}<p class="sub">New per hour</p>
@@ -27,7 +27,7 @@
     </div>
     <div class="plot line"></div>
   </section>
-  {{ chart("tokens", "Tokens", "{:,}".format(totals.tokens), "estimated: text bytes ÷ 4") }}
+  {{ chart("tokens", "Estimated Tokens", "{:,}".format(totals.tokens)) }}
   {{ chart("traces", "Traces", "{:,}".format(totals.traces), per=True) }}
   {{ chart("users", "Accounts", "{:,}".format(totals.users), per=True) }}
 </div>
