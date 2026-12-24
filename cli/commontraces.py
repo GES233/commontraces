@@ -40,7 +40,7 @@ import urllib.error
 import urllib.request
 import zlib
 
-__version__ = "0.4.11"
+__version__ = "0.4.12"
 
 # ---------------------------------------------------------------------------
 # Redaction rules. The server serves these as /rules.json and the browser
@@ -2014,10 +2014,34 @@ def from_gemini(obj):
     return msgs, model
 
 
+# What pi puts around a summary when it hands it to the model, as a message from the user.
+PI_SUMMARY = {"compaction": "The conversation history before this point was compacted into the following summary:",
+              "branch_summary": "The following is a summary of a branch that this conversation came back from:"}
+
+
+def pi_branch(rows: list) -> list:
+    """The rows on a pi session's final branch. Going back in pi (/tree) and trying something
+    else keeps both attempts in the file, each row naming the one before it. pi goes on
+    from the last row, so the conversation is what leads to that one. Files without those
+    names (pi's first version, and the shared format) are one conversation already."""
+    by_id = {r["id"]: r for r in rows if r.get("type") != "session" and isinstance(r.get("id"), str)}
+    if not by_id or not all(isinstance(r.get("id"), str) and "parentId" in r for r in rows if r.get("type") != "session"):
+        return rows
+    on, at = set(), [r for r in rows if r.get("type") != "session"][-1]
+    while at and at["id"] not in on:
+        on.add(at["id"])
+        at = by_id.get(at["parentId"]) if isinstance(at["parentId"], str) else None
+    return [r for r in rows if r.get("type") == "session" or r["id"] in on]
+
+
 def from_pi_or_sts(rows):
     msgs, model, harness = [], None, None
     seen = 0  # pictures so far: the next one's marker says seen + 1
-    for r in rows:
+    for r in pi_branch(rows):
+        said = r.get("summary") if r.get("type") in PI_SUMMARY else None
+        if isinstance(said, str) and said.strip():  # the messages it sums up are still in the file, before it
+            msgs.append(_msg("user", f"{PI_SUMMARY[r['type']]}\n\n<summary>\n{said.strip()}\n</summary>"))
+            continue
         if r.get("type") == "session":
             harness = r.get("harness")
             model = r.get("model") or model
