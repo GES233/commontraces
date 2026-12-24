@@ -40,7 +40,7 @@ import urllib.error
 import urllib.request
 import zlib
 
-__version__ = "0.4.10"
+__version__ = "0.4.11"
 
 # ---------------------------------------------------------------------------
 # Redaction rules. The server serves these as /rules.json and the browser
@@ -3546,8 +3546,8 @@ def pii_model_of(cleaned: str) -> str | None:
 
 def offer_model() -> None:
     """Once, at the keyboard, before the first upload: put the privacy model in, for anyone
-    whose install didn't. Ours goes in without a question, as the installer does it. A
-    model of the torch kind is gigabytes, so that one is asked about. It's one try: if it
+    whose install didn't, unless they chose to go without (`model skip`). Ours goes in
+    without a question, as the installer does it. A model of the torch kind is gigabytes, so that one is asked about. It's one try: if it
     fails or you stop it, the rules run alone until `commontraces model install`."""
     cfg = load_config()
     if model_ready() or cfg.get("model_asked") or not sys.stdin.isatty():
@@ -5791,8 +5791,9 @@ def main(argv=None):
     rd.add_argument("text", nargs="+", help="the exact text to take out. Several are fine")
     rd.add_argument("--as", dest="label", default="PRIVATE", help="what to call it: PERSON, COMPANY, ... (default PRIVATE)")
     rd.add_argument("--json", **J)
-    md = sub.add_parser("model", help="the privacy model that reads sessions on this machine: status, install, use, remove")
-    md.add_argument("action", nargs="?", default="status", choices=["status", "install", "use", "remove"])
+    md = sub.add_parser("model", help="the privacy model that reads sessions on this machine: status, install, skip, use, remove. "
+                        "`skip` goes without it, so the first upload doesn't install it")
+    md.add_argument("action", nargs="?", default="status", choices=["status", "install", "skip", "use", "remove"])
     md.add_argument("name", nargs="?", help="for `use`: a Hugging Face repo or a folder; `default` goes back to " + DEFAULT_MODEL)
     md.add_argument("--json", **J)
     gk = sub.add_parser("gitleaks", help="the secret scanner that reads sessions on this machine after the rules: status, install, remove")
@@ -6092,6 +6093,8 @@ def run(a, site: str) -> int:
         elif a.action == "install":
             if not model_install(print):
                 return 1
+        elif a.action == "skip":  # what the installers run for --no-model: see offer_model
+            save_config({**load_config(), "model_asked": True})
         elif a.action == "remove":
             import shutil
             shutil.rmtree(model_env(), ignore_errors=True)

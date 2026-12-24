@@ -423,6 +423,7 @@ def test_install_files():
         assert "Share a session:" in text and "setup" not in text.replace("astral-sh/setup-uv", "")
         # and both put the privacy model in by default, with a way to skip it
         assert "model install" in text and "COMMONTRACES_NO_MODEL" in text and "Installing the privacy model" in text
+        assert "To skip the download, rerun with -" in text and "model skip" in text
         assert "gitleaks install" in text  # and the secret scanner, so the first clean doesn't wait for it
     skill = c.get("/skill.md").text
     assert "name: commontraces" in skill
@@ -1513,7 +1514,7 @@ def test_metrics_count_what_is_public_hour_by_hour():
     assert json.loads(html.unescape(re.search(r'<script type="application/json" id="metrics-data">(.*?)</script>', page.text, re.S).group(1))) == d3
     assert f'<b>{total(d3)["traces"]:,}</b>' in page.text and "/static/metrics.js?v=" in page.text
     assert re.findall(r'<section class="chart" data-key="(\w+)"', page.text) == ["turns", "tokens", "traces", "users"]
-    assert "<h2>Estimated Tokens</h2>" in page.text
+    assert "<h2>Estimated Tokens</h2>" in page.text and "<table" not in page.text
     # turns are two lines in one plot: the person's and the model's
     assert f'<b>{total(d3)["turns"]:,}</b> user turns' in page.text and f'<b>{total(d3)["model_turns"]:,}</b> model turns' in page.text
     assert 'data-key="turns" data-also="model_turns"' in page.text
