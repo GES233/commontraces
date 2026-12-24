@@ -695,11 +695,16 @@ def metrics_data() -> dict:
     return _metrics["data"]
 
 
-@app.get("/metrics", response_class=HTMLResponse)
-def metrics_page(request: Request):
+@app.get("/progress", response_class=HTMLResponse)
+def progress_page(request: Request):
     d = metrics_data()
     with db() as c:
-        return render(request, "metrics.html", c, data=d, totals={k: sum(d[k]) for k in METRICS})
+        return render(request, "progress.html", c, data=d, totals={k: sum(d[k]) for k in METRICS})
+
+
+@app.get("/metrics")
+def old_metrics_page():
+    return RedirectResponse("/progress", 301)  # what the page was called before
 
 
 @app.get("/metrics.json")
@@ -942,7 +947,7 @@ def sitemap(request: Request):
     with db() as c:
         rows = c.execute("""select id, pid, published from items where published is not null and dead=0
             order by published desc limit 45000""").fetchall()
-    urls = [f"<url><loc>{base}{x}</loc></url>" for x in ("/", "/browse", "/faq", "/download-data", "/terms")]
+    urls = [f"<url><loc>{base}{x}</loc></url>" for x in ("/", "/browse", "/progress", "/faq", "/download-data", "/terms")]
     urls += [f"<url><loc>{base}/item/{ref(r)}</loc><lastmod>{time.strftime('%Y-%m-%d', time.gmtime(r['published']))}</lastmod></url>"
              for r in rows]
     return Response('<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'

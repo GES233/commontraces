@@ -1,4 +1,4 @@
-// The charts on /metrics. The page carries what came in during each hour (traces, accounts,
+// The charts on /progress. The page carries what came in during each hour (traces, accounts,
 // the person's turns and the model's, tokens and bytes). This adds the hours up, draws them
 // in the reader's own time zone, and asks for fresh counts every minute.
 (() => {

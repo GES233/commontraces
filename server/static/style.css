@@ -100,7 +100,7 @@ footer p { margin: 4px 0 6px; }
 .asked a { color: var(--fg); text-decoration: none; }
 .asked a:hover { text-decoration: underline; }
 
-/* /metrics: a number and a plot for each thing counted */
+/* /progress: a number and a plot for each thing counted */
 .metrics .tabs { margin: 12px 0 0; }
 .charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 40px; margin: 20px 0 0; }
 @media (max-width: 640px) { .charts { grid-template-columns: minmax(0, 1fr); } }

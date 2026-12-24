@@ -1,7 +1,6 @@
 {% extends "base.html" %}
-{% block title %}metrics | {{ site }}{% endblock %}
+{% block title %}progress | {{ site }}{% endblock %}
 {% block description %}Traces, accounts, turns, tokens and size on {{ site }} over time.{% endblock %}
-{% block robots %}<meta name="robots" content="noindex">{% endblock %}
 {% macro chart(key, name, total, note="", per=False) %}
   <section class="chart" data-key="{{ key }}">
     <h2>{{ name }}{% if note %} <span class="when">({{ note }})</span>{% endif %}</h2>
@@ -13,7 +12,7 @@
 {% endmacro %}
 {% block main %}
 <div class="metrics" id="metrics">
-<h1>Metrics</h1>
+<h1>Progress</h1>
 <div class="tabs" id="range">
   <input type="radio" name="range" id="range-24h" value="24h"><label for="range-24h">Last 24 hours</label>
   <input type="radio" name="range" id="range-7d" value="7d"><label for="range-7d">Last 7 days</label>

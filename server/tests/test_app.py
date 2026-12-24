@@ -56,7 +56,7 @@ def test_flow():
     assert b.get("/download", follow_redirects=False).headers["location"] == "/download-data"
     assert b.get("/data", follow_redirects=False).headers["location"] == "/download-data"   # its address until now
     nav = b.get("/").text.split("<header>")[1].split("</header>")[0]
-    assert [x.split("<")[0] for x in nav.split('">')[2:6]] == ["browse", "download data", "contribute", "faq"]
+    assert [x.split("<")[0] for x in nav.split('">')[2:7]] == ["browse", "download data", "contribute", "progress", "faq"]
     assert b.post(f"/vote/i/{iid}", data={"csrf": cb}).status_code in (404, 405)  # no voting
     b.post(f"/item/{iid}/comment", data={"csrf": cb, "text": "step 2 skipped the tests", "step": "2", "verdict": "bad"})
     page = b.get(f"/item/{iid}").text
@@ -1494,8 +1494,9 @@ def test_metrics_count_what_is_public_hour_by_hour():
     assert d3["traces"][:3] == [0, 0, 0] and d3["traces"][3:] == d2["traces"]
     # the page carries the same counts, and the address that the page asks every minute gives them too
     anon = TestClient(A.app)
-    page = anon.get("/metrics")
-    assert page.status_code == 200 and '<meta name="robots" content="noindex">' in page.text
+    page = anon.get("/progress")
+    assert anon.get("/metrics", follow_redirects=False).headers["location"] == "/progress"  # what it was called before
+    assert page.status_code == 200 and "noindex" not in page.text and re.search(r'<link rel="canonical" href="[^"]*/progress">', page.text)
     assert json.loads(html.unescape(re.search(r'<script type="application/json" id="metrics-data">(.*?)</script>', page.text, re.S).group(1))) == d3
     assert f'<b>{total(d3)["traces"]:,}</b>' in page.text and "/static/metrics.js?v=" in page.text
     # turns are two lines in one plot: the person's and the model's
@@ -1503,7 +1504,7 @@ def test_metrics_count_what_is_public_hour_by_hour():
     assert 'data-key="turns" data-also="model_turns"' in page.text
     r = anon.get("/metrics.json")
     assert r.json() == d3 and r.headers["cache-control"] == "no-store"
-    assert "/metrics" not in anon.get("/sitemap.xml").text and ">metrics<" not in anon.get("/").text  # nothing links to it
+    assert "/progress</loc>" in anon.get("/sitemap.xml").text and '<a href="/progress">progress</a>' in anon.get("/").text
     # a count is reused for a minute, however many people ask
     b, cb = client("meter2")
     assert A.metrics_data() is d3 and total(fresh())["users"] == total(d3)["users"] + 1
