@@ -232,25 +232,6 @@
     listen(f, (t) => within(Math.floor((t - data.start) / HOUR)), card);  // the hour under the pointer
   }
 
-  function table() {
-    const t = root.querySelector("#numbers table");
-    t.textContent = "";
-    const row = (cells, tag) => {
-      const tr = t.insertRow();
-      cells.forEach((c, i) => {
-        const td = tr.appendChild(document.createElement(tag));
-        td.textContent = c;
-        if (i) td.className = "num";
-      });
-    };
-    row([{ 1: "Hour", 24: "Day", 168: "Week from" }[every] || `${EVERY[every]} from`, "User turns", "Model turns", "Tokens", "Traces", "New traces", "Accounts", "New accounts"], "th");
-    for (const g of [...groups].reverse()) {
-      const from = data.start + g.a * HOUR, at = (k) => whole(upTo(k, g.b - 1));
-      row([every < 24 ? stamp(from) : day(from), at("turns"), at("model_turns"), at("tokens"),
-           at("traces"), whole(inGroup("traces", g)), at("users"), whole(inGroup("users", g))], "td");
-    }
-  }
-
   // The number over each plot: the total now, or the total at the hour being pointed at.
   function point(i) {
     hover = i;
@@ -291,7 +272,6 @@
       drawLine(c, left, plans[i].values, plans[i].words);
       if (c.bars) drawBars(c, left, tall[i].values, tall[i].words);
     });
-    table();
     point(hover);
   }
 
