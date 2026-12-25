@@ -7,7 +7,7 @@
 
 commontraces is a crowdsourced collection of real coding agent traces. Contributors upload their agent traces under CC0 (public domain), after which any person or organization can [download and use](https://commontraces.org/download-data) them for free.
 
-Traces in any language are welcome: Chinese, English, any other language, or a mix of them with code. More languages are better — you don't need to translate a session into English, and titles and notes can be in the session's language too.
+Traces in any language are welcome: English, Chinese, any other language, or a mix of them with code. More languages are better — you don't need to translate whole session into English, and titles and notes can be in the session's language too.
 
 Current closed-source AI labs see an enormous number of real sessions through their own products, and can mine them for training data. The open-source community and the open-weight labs have almost none of these real sessions. The goal of commontraces is to give everyone access to that data to accelerate open-source LLM research.
 
